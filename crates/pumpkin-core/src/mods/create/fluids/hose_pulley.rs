@@ -85,6 +85,12 @@ impl HosePulleyBlockEntity {
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .offset = off.get_float("Value").unwrap_or(0.0).max(0.0);
         }
+        if let Some(infinite) = nbt.get_bool("Infinite") {
+            be.state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .infinite = infinite;
+        }
         if let Some(t) = nbt.get_compound("Tank") {
             be.tank.read_nbt(t);
         }
@@ -270,7 +276,7 @@ fn pull_fluid_block(
         if visited.len() >= INFINITE_THRESHOLD {
             return Some((fluid_id, allow_infinite));
         }
-        if visited.len() >= 4096 {
+        if !allow_infinite && visited.len() >= 4096 {
             break;
         }
         for dir in [

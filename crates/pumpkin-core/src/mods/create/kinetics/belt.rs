@@ -2644,8 +2644,9 @@ pub fn same_controller(from: &Arc<dyn BlockEntity>, to: &Arc<dyn BlockEntity>) -
     let (Some(from), Some(to)) = (as_belt(from), as_belt(to)) else {
         return false;
     };
-    let (from, to) = (from.lock_chain().controller, to.lock_chain().controller);
-    from.is_some() && from == to
+    let from_controller = from.lock_chain().controller;
+    let to_controller = to.lock_chain().controller;
+    from_controller.is_some() && from_controller == to_controller
 }
 
 /// Applies an andesite or brass casing to the belt segment at `position` if uncased.

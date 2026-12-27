@@ -158,6 +158,15 @@ pub(super) fn attach_contraption(
     crate::mods::offroad::borehead::attach(world, entity, contraption);
 }
 
+/// `IControlContraptionExtension.sable$disassemble`: resets a bearing or
+/// contraption controller after its contraption was disassembled for sub-level
+/// assembly or disassembly.
+pub(super) fn disassemble_controller(world: &Arc<World>, entity: &dyn BlockEntity) {
+    bearing::disassemble_for_sublevel(world, entity);
+    propeller::disassemble_for_sublevel(world, entity);
+    crate::mods::offroad::borehead::disassemble_for_sublevel(world, entity);
+}
+
 /// `ControlledContraptionEntity.isController`'s question of the block
 /// entity at `ControllerRelative`: whether it is a bearing, piston or pulley
 /// holding `contraption` (`IControlContraption.isAttachedTo`).

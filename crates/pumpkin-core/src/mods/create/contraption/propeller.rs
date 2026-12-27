@@ -255,12 +255,12 @@ impl PropellerBlockEntity {
         let target = if mods::state_prop(state, "ceiling") == Some("true") {
             180.0
         } else {
-            // The sub-level's up, in the block's frame: how far it is
-            // tipped about the hinge.
+            // The world's up, transformed into the block's frame: how far the
+            // sub-level is tipped about the hinge.
             let up = world.sublevel_orientation_at(&self.position).map_or(
                 Vector3::new(0.0, 1.0, 0.0),
                 |orientation| {
-                    crate::world::sublevel::rotate(orientation, Vector3::new(0.0, 1.0, 0.0))
+                    crate::world::sublevel::rotate_inverse(orientation, Vector3::new(0.0, 1.0, 0.0))
                 },
             );
             let hinge_axis_z = mods::state_prop(state, "axis") == Some("x");
@@ -336,6 +336,10 @@ impl Propeller for PropellerBlockEntity {
 impl KineticEntity for PropellerBlockEntity {
     fn kinetic(&self) -> &KineticCell {
         &self.kinetic
+    }
+
+    fn stress_impact(&self, _world: &Arc<World>, _entity: &Arc<dyn BlockEntity>) -> f32 {
+        4.0
     }
 }
 
@@ -585,6 +589,10 @@ pub struct PropellerBearingBlockEntity {
     slowdown: Mutex<Slowdown>,
     /// The gyroscopic bearing's `tiltVector`, in its block's frame.
     tilt: Mutex<Vector3<f64>>,
+    /// Whether `tilt` has been initialised to the block's facing normal.
+    tilt_initialized: AtomicBool,
+    /// `lastGeneratedSpeed` saved/synced by `PropellerBearingBlockEntity`.
+    last_generated_speed: Mutex<f32>,
     /// The gyroscopic bearing's `powered`.
     powered: AtomicBool,
 }
@@ -608,6 +616,8 @@ impl PropellerBearingBlockEntity {
             slowing_down: AtomicBool::new(false),
             slowdown: Mutex::new(Slowdown::default()),
             tilt: Mutex::new(Vector3::new(0.0, 1.0, 0.0)),
+            tilt_initialized: AtomicBool::new(false),
+            last_generated_speed: Mutex::new(0.0),
             powered: AtomicBool::new(false),
         }
     }
@@ -626,6 +636,11 @@ impl PropellerBearingBlockEntity {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) =
             nbt.get_float("RotationSpeed").unwrap_or(0.0);
+        *bearing
+            .last_generated_speed
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) =
+            nbt.get_float("LastGenerated").unwrap_or(0.0);
         *bearing
             .thrust_direction
             .lock()
@@ -688,6 +703,7 @@ impl PropellerBearingBlockEntity {
         contraption.set_position(anchor.0.to_f64());
         self.running.store(true, Ordering::Relaxed);
         self.find_sails();
+        kinetics::refresh_stress(world, &self.position);
         self.tell(world);
     }
 
@@ -821,8 +837,9 @@ impl PropellerBearingBlockEntity {
     }
 
     /// `updateSignal` and `updateTilt`: the gyroscopic bearing's thrust
-    /// follows the way its sub-level is tipped, within 12 degrees of the
-    /// block's facing, and its facing while powered.
+    /// follows opposite world gravity transformed into the sub-level's frame,
+    /// clamped within 12 degrees of the block's facing, and locked to the
+    /// block's facing while powered.
     fn update_tilt(&self, world: &Arc<World>) {
         if !self.gyroscopic {
             return;
@@ -835,6 +852,12 @@ impl PropellerBearingBlockEntity {
             f64::from(facing.to_offset().y),
             f64::from(facing.to_offset().z),
         );
+        if !self.tilt_initialized.swap(true, Ordering::Relaxed) {
+            *self
+                .tilt
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = normal;
+        }
         self.powered.store(
             crate::block::blocks::redstone::block_receives_redstone_power(world, &self.position),
             Ordering::Relaxed,
@@ -845,47 +868,50 @@ impl PropellerBearingBlockEntity {
             world
                 .sublevel_orientation_at(&self.position)
                 .map_or(normal, |orientation| {
-                    // `updateTilt`: up, against the world's gravity, in the
-                    // block's frame.
-                    let up =
-                        crate::world::sublevel::rotate(orientation, Vector3::new(0.0, 1.0, 0.0))
-                            .normalize();
-                    // `clampIntoCone` at 12 degrees about the normal.
-                    let cone = 12f64.to_radians().cos();
-                    let dot = up.dot(&normal);
-                    let clamped = if dot < cone {
-                        (up.sub(&normal) * dot).normalize() * (1.0 - cone * cone).sqrt()
-                            + normal * cone
+                    // `GyroscopicPropellerBearingBlockEntity.updateTilt`:
+                    // opposite gravity rotated by the inverse sub-level pose.
+                    let up = crate::world::sublevel::rotate_inverse(
+                        orientation,
+                        Vector3::new(0.0, 1.0, 0.0),
+                    );
+                    let clamped = clamp_into_cone(up, normal, 12f64.to_radians());
+                    // `getLerpDistance`.
+                    let mut lerp_distance = if self.contraption().is_some() {
+                        1.0
                     } else {
-                        up
+                        0.0
                     };
                     let speed = f64::from(self.lock_kinetic().speed.abs());
-                    let mut leave = f64::from(u8::from(self.running()));
                     if speed < 1.0 {
-                        leave *= speed;
+                        lerp_distance *= speed;
                     }
                     if self.slowing_down.load(Ordering::Relaxed) {
-                        leave *= f64::from(
+                        lerp_distance *= f64::from(
                             self.slowdown
                                 .lock()
                                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                                 .progress(),
                         );
                     }
-                    clamped * leave + normal * (1.0 - leave)
+                    clamped * lerp_distance + normal * (1.0 - lerp_distance)
                 })
         };
         let mut tilt = self
             .tilt
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        // `setTilt`'s `maxStep` of 0.05 a tick, towards the target.
+        // `setTilt`'s `maxStep` of 0.05 a tick, towards the target, then `applyTilt` normalizes.
         let difference = target.sub(&tilt);
         let step = difference.length();
         if step > 0.05 {
             *tilt += difference * (0.05 / step);
         } else {
             *tilt = target;
+        }
+        if tilt.length_squared() > 1e-12 {
+            *tilt = tilt.normalize();
+        } else {
+            *tilt = normal;
         }
     }
 
@@ -948,6 +974,7 @@ impl PropellerBearingBlockEntity {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = 0.0;
         self.find_sails();
+        kinetics::refresh_stress(world, &self.position);
         self.tell(world);
     }
 
@@ -996,6 +1023,7 @@ impl PropellerBearingBlockEntity {
         }
         self.running.store(false, Ordering::Relaxed);
         self.assemble_next_tick.store(false, Ordering::Relaxed);
+        kinetics::refresh_stress(world, &self.position);
         self.tell(world);
     }
 
@@ -1116,6 +1144,15 @@ pub(super) fn attach(
     }
 }
 
+pub(super) fn disassemble_for_sublevel(world: &Arc<World>, entity: &dyn BlockEntity) {
+    if let Some(bearing) = entity
+        .as_any()
+        .downcast_ref::<PropellerBearingBlockEntity>()
+    {
+        bearing.disassemble(world);
+    }
+}
+
 /// The propeller behind `entity`, in the thrust's terms.
 #[must_use]
 pub(crate) fn propeller_of(entity: &Arc<dyn BlockEntity>) -> Option<&dyn Propeller> {
@@ -1185,7 +1222,7 @@ impl BlockEntity for PropellerBearingBlockEntity {
                     self.disassemble(world);
                     return;
                 }
-            } else if !stopped {
+            } else if !stopped && !world.is_in_assembling_region(&self.position) {
                 self.assemble(world);
             }
         }
@@ -1237,6 +1274,13 @@ impl BlockEntity for PropellerBearingBlockEntity {
         if let Some(contraption) = self.contraption() {
             self.apply_rotation(world, &contraption);
         }
+        let speed = self.lock_kinetic().speed;
+        if speed != 0.0 {
+            *self
+                .last_generated_speed
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = speed;
+        }
         // `lazyTick`: every 3 ticks clients hear the angle.
         if self.sync_countdown.fetch_add(1, Ordering::Relaxed) >= SYNC_TICKS - 1 {
             self.sync_countdown.store(0, Ordering::Relaxed);
@@ -1255,6 +1299,13 @@ impl BlockEntity for PropellerBearingBlockEntity {
     fn write_nbt(&self, nbt: &mut NbtCompound) {
         nbt.put_bool("Running", self.running());
         nbt.put_float("Angle", self.angle());
+        nbt.put_float(
+            "LastGenerated",
+            *self
+                .last_generated_speed
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        );
         nbt.put_float("RotationSpeed", self.rotation_speed());
         nbt.put_int(
             "ScrollValue",
@@ -1545,9 +1596,24 @@ impl<const GYROSCOPIC: bool> BlockBehaviour for PropellerBearingBlock<GYROSCOPIC
     }
 }
 
+/// `SimMathUtils.clampIntoCone`: clamps `v` within `cone_angle` radians of
+/// `cone_axis`, returning a unit vector.
+fn clamp_into_cone(v: Vector3<f64>, cone_axis: Vector3<f64>, cone_angle: f64) -> Vector3<f64> {
+    let vv = v.dot(&v);
+    let vn = v.dot(&cone_axis);
+    let nn = cone_axis.dot(&cone_axis);
+    let disc = (nn * vv * 1.01 - vn * vn).max(0.0);
+    let offset_distance = (-vn + disc.sqrt() / cone_angle.tan()) / nn;
+    if (offset_distance < 0.0) ^ (cone_angle < 0.0) {
+        return v;
+    }
+    (v + cone_axis * offset_distance).normalize()
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{SMOOTHING, Slowdown};
+    use super::{SMOOTHING, Slowdown, clamp_into_cone};
+    use pumpkin_util::math::vector3::Vector3;
 
     #[test]
     fn a_slowdown_ends_where_its_sails_look_the_same() {
@@ -1563,5 +1629,30 @@ mod tests {
         assert_eq!(slowdown.angle(), slowdown.target_stopping_point);
         assert_eq!(slowdown.speed(), 0.0);
         assert!((SMOOTHING - 2.5).abs() < f32::EPSILON);
+    }
+
+    #[test]
+    fn gyro_clamp_into_cone_stabilizes_and_handles_antiparallel_facing() {
+        let cone = 12f64.to_radians();
+        let up = Vector3::new(0.0, 1.0, 0.0);
+        let down = Vector3::new(0.0, -1.0, 0.0);
+
+        // Tilted 30 degrees toward +X from +Y: clamped to ~12 degrees toward +X.
+        let tilted = Vector3::new(30f64.to_radians().sin(), 30f64.to_radians().cos(), 0.0);
+        let clamped = clamp_into_cone(tilted, up, cone);
+        assert!((clamped.length() - 1.0).abs() < 1e-6);
+        assert!(clamped.x > 0.0);
+        assert!((clamped.dot(&up) - cone.cos()).abs() < 0.01);
+
+        // Antiparallel (facing down while world up is +Y): stays unit-length along -Y, no NaN.
+        let anti = clamp_into_cone(up, down, cone);
+        assert!((anti.length() - 1.0).abs() < 1e-6);
+        assert!(anti.y < -0.99);
+
+        // Inverse quaternion rotation transforms world +Y into tilted body frame.
+        let half = 15f32.to_radians() * 0.5;
+        let rolled_right = [0.0, 0.0, -half.sin(), half.cos()];
+        let local_up = crate::world::sublevel::rotate_inverse(rolled_right, up);
+        assert!(local_up.x < 0.0 && local_up.y > 0.0);
     }
 }

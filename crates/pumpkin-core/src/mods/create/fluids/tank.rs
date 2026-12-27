@@ -6,26 +6,32 @@
 //! `BoilerData`, `BoilerHeaters`) (Create 6.0.10, MIT licensed).
 
 use std::any::Any;
+use std::collections::{BinaryHeap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex};
 
+use pumpkin_data::item_stack::ItemStack;
 use pumpkin_data::mods::{self, HeatLevel};
-use pumpkin_data::{Block, BlockDirection, BlockId};
+use pumpkin_data::sound::{Sound, SoundCategory};
+use pumpkin_data::{Block, BlockDirection, BlockId, BlockState};
 use pumpkin_nbt::compound::NbtCompound;
 use pumpkin_util::GameMode;
 use pumpkin_util::math::position::BlockPos;
+use pumpkin_util::math::vector3::Vector3;
 use pumpkin_world::world::BlockFlags;
 
 use super::{
     FluidHandler, FluidStack, FluidTank, canonical_fluid, fill_item_with_fluid, fluid_from_item,
 };
 use crate::block::entities::BlockEntity;
-use crate::block::registry::BlockActionResult;
+use crate::block::registry::{BlockActionResult, BlockRegistry};
 use crate::block::{
-    BlockBehaviour, BlockMetadata, GetComparatorOutputArgs, OnNeighborUpdateArgs,
-    OnStateReplacedArgs, PlacedArgs, UseWithItemArgs,
+    BlockBehaviour, BlockMetadata, GetComparatorOutputArgs, OnNeighborUpdateArgs, PlacedArgs,
+    UseWithItemArgs,
 };
 use crate::entity::EntityBase;
-use crate::mods::create::decoration::{bool_str, set_props};
+use crate::entity::player::Player;
+use crate::item::{ItemBehaviour, ItemMetadata};
+use crate::mods::create::decoration::{bool_str, is_replaceable, set_props};
 use crate::mods::create::kinetics::machines::burner;
 use crate::mods::create::logistics::inventory;
 use crate::mods::create::wrench;
@@ -45,8 +51,8 @@ const MAX_HEIGHT: i32 = 32;
 /// `BoilerData.SAMPLE_RATE` (ticks per water supply sample).
 const SAMPLE_RATE: i32 = 5;
 
-/// `BoilerData`: tracks steam engines, whistles, active/passive heat and
-/// sliding-window water supply on a fluid tank controller.
+/// `BoilerData`: tracks steam engines, whistles, Aeronautics steam vents,
+/// active/passive heat and sliding-window water supply on a fluid tank controller.
 #[derive(Debug, Clone)]
 pub struct BoilerData {
     pub water_supply: f32,
@@ -54,6 +60,7 @@ pub struct BoilerData {
     pub passive_heat: bool,
     pub attached_engines: i32,
     pub attached_whistles: i32,
+    pub attached_vents: i32,
     pub needs_heat_update: bool,
     gathered_supply: f32,
     supply_over_time: [f32; 10],
@@ -69,6 +76,7 @@ impl Default for BoilerData {
             passive_heat: false,
             attached_engines: 0,
             attached_whistles: 0,
+            attached_vents: 0,
             needs_heat_update: true,
             gathered_supply: 0.0,
             supply_over_time: [0.0; 10],
@@ -81,7 +89,7 @@ impl Default for BoilerData {
 impl BoilerData {
     #[must_use]
     pub const fn is_active(&self) -> bool {
-        self.attached_engines > 0 || self.attached_whistles > 0
+        self.attached_engines > 0 || self.attached_whistles > 0 || self.attached_vents > 0
     }
 
     #[must_use]
@@ -108,23 +116,25 @@ impl BoilerData {
             && self.max_heat_for_water() > 0
     }
 
-    /// `BoilerData.getEngineEfficiency(boilerSize)`.
+    /// `BoilerData.getEngineEfficiency(boilerSize)` (with Aeronautics `BoilerDataMixin`
+    /// counting attached `aeronautics:steam_vent` blocks alongside steam engines).
     #[must_use]
     pub fn engine_efficiency(&self, boiler_size: i32) -> f32 {
-        if self.attached_engines <= 0 {
+        let consumers = self.attached_engines + self.attached_vents;
+        if consumers <= 0 {
             return 0.0;
         }
         if self.is_passive(boiler_size) {
-            return (1.0 / 8.0) / self.attached_engines as f32;
+            return (1.0 / 8.0) / consumers as f32;
         }
         if self.active_heat == 0 {
             return 0.0;
         }
         let actual = self.actual_heat(boiler_size);
-        if self.attached_engines <= actual {
+        if consumers <= actual {
             1.0
         } else {
-            actual as f32 / self.attached_engines as f32
+            actual as f32 / consumers as f32
         }
     }
 
@@ -135,6 +145,7 @@ impl BoilerData {
         c.put_bool("PassiveHeat", self.passive_heat);
         c.put_int("Engines", self.attached_engines);
         c.put_int("Whistles", self.attached_whistles);
+        c.put_int("SimVents", self.attached_vents);
         c.put_bool("Update", self.needs_heat_update);
         c
     }
@@ -146,14 +157,20 @@ impl BoilerData {
             passive_heat: c.get_bool("PassiveHeat").unwrap_or(false),
             attached_engines: c.get_int("Engines").unwrap_or(0),
             attached_whistles: c.get_int("Whistles").unwrap_or(0),
+            attached_vents: c.get_int("SimVents").unwrap_or(0),
             needs_heat_update: c.get_bool("Update").unwrap_or(true),
             ..Self::default()
         }
     }
 }
 
+/// Serializes multiblock connectivity updates across parallel chunk ticks so
+/// neighbouring tank blocks cannot race inside `form_multiblock` / `split_multiblock`.
+static TANK_CONNECTIVITY_LOCK: Mutex<()> = Mutex::new(());
+
 struct TankState {
     controller: Option<BlockPos>,
+    last_known_pos: Option<BlockPos>,
     width: i32,
     height: i32,
     window: bool,
@@ -166,6 +183,7 @@ impl Default for TankState {
     fn default() -> Self {
         Self {
             controller: None,
+            last_known_pos: None,
             width: 1,
             height: 1,
             window: true,
@@ -203,6 +221,7 @@ impl FluidTankBlockEntity {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         s.controller = inventory::read_block_pos(nbt, "Controller");
+        s.last_known_pos = inventory::read_block_pos(nbt, "LastKnownPos");
         s.update_connectivity = nbt.get_bool("Uninitialized").unwrap_or(false);
         if s.controller.is_none() {
             s.width = nbt.get_int("Size").unwrap_or(1).clamp(1, MAX_WIDTH);
@@ -375,6 +394,7 @@ impl FluidTankBlockEntity {
         };
         let mut engines = 0i32;
         let mut whistles = 0i32;
+        let mut vents = 0i32;
         for dx in 0..w {
             for dz in 0..w {
                 for dy in 0..h {
@@ -394,6 +414,10 @@ impl FluidTankBlockEntity {
                             && super::steam::whistle_attached_dir(st.id) == dir.opposite()
                         {
                             whistles += 1;
+                        } else if dir == BlockDirection::Up
+                            && b.name == crate::mods::aeronautics::heater::VENT
+                        {
+                            vents += 1;
                         }
                     }
                 }
@@ -418,7 +442,7 @@ impl FluidTankBlockEntity {
         if active_heat > 0 {
             passive_heat = false;
         }
-        let now_active = engines > 0 || whistles > 0;
+        let now_active = engines > 0 || whistles > 0 || vents > 0;
         {
             let mut s = self
                 .state
@@ -426,6 +450,7 @@ impl FluidTankBlockEntity {
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             s.boiler.attached_engines = engines;
             s.boiler.attached_whistles = whistles;
+            s.boiler.attached_vents = vents;
             s.boiler.active_heat = active_heat;
             s.boiler.passive_heat = passive_heat;
             s.boiler.needs_heat_update = false;
@@ -492,130 +517,205 @@ impl FluidTankBlockEntity {
         }
     }
 
-    /// `ConnectivityHandler.formMulti`: searches for the largest rectangular
-    /// vertical multiblock (`1x1`, `2x2`, or `3x3` by height up to 32) containing
+    /// `ConnectivityHandler.formMulti`: searches for the largest vertical
+    /// multiblocks (`1x1`, `2x2`, or `3x3` by height up to 32) reachable from
     /// this tank block.
+    #[expect(clippy::too_many_lines)]
     fn form_multiblock(&self, world: &Arc<World>) {
+        let _guard = TANK_CONNECTIVITY_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let block_name = if self.creative {
             CREATIVE_FLUID_TANK
         } else {
             FLUID_TANK
         };
-        // Find lowest Y in our column first.
-        let mut base_y = self.position.0.y;
-        while base_y > world.get_bottom_y() {
-            let below = BlockPos::new(self.position.0.x, base_y - 1, self.position.0.z);
-            if world.get_block(&below).name != block_name {
-                break;
-            }
-            base_y -= 1;
-        }
-        // Try widths 1..=3 and origins covering self.position.x / z.
-        let mut best: Option<(BlockPos, i32, i32)> = None;
-        for w in 1..=MAX_WIDTH {
-            for ox in (self.position.0.x - w + 1)..=self.position.0.x {
-                for oz in (self.position.0.z - w + 1)..=self.position.0.z {
-                    let origin = BlockPos::new(ox, base_y, oz);
-                    let Some(height) = measure_valid_multiblock(world, origin, w, block_name)
-                    else {
-                        continue;
-                    };
-                    let total = w * w * height;
-                    let better = best.is_none_or(|(_, bw, bh)| {
-                        let btotal = bw * bw * bh;
-                        total > btotal || (total == btotal && w > bw)
-                    });
-                    if better {
-                        best = Some((origin, w, height));
-                    }
-                }
-            }
-        }
-        let Some((origin, w, h)) = best else {
-            return;
-        };
+        let min_x = self.position.0.x - MAX_WIDTH;
+        let min_z = self.position.0.z - MAX_WIDTH;
+        let bottom_y = world.get_bottom_y();
+        let mut frontier = VecDeque::new();
+        frontier.push_back(self.position);
+        let mut visited = HashSet::new();
+        let mut creation_queue: BinaryHeap<(i32, i32, i32, i32)> = BinaryHeap::new();
 
-        // Gather existing fluid across all parts before reconfiguring.
-        let mut total_fluid = FluidStack::EMPTY;
-        let mut window = true;
-        for dx in 0..w {
-            for dz in 0..w {
-                for dy in 0..h {
-                    let p = BlockPos::new(origin.0.x + dx, origin.0.y + dy, origin.0.z + dz);
-                    let Some(part) = tank_at(world, &p) else {
-                        continue;
-                    };
-                    if !part.is_controller() {
-                        continue;
-                    }
-                    let f = part.tank.fluid();
-                    if !f.is_empty() {
-                        if total_fluid.is_empty() {
-                            total_fluid = f;
-                        } else if total_fluid.same_fluid(&f) {
-                            total_fluid.amount = total_fluid.amount.saturating_add(f.amount);
+        while let Some(part_pos) = frontier.pop_front() {
+            if !visited.insert(part_pos) {
+                continue;
+            }
+            if let Some(part) = tank_at(world, &part_pos)
+                && part.creative == self.creative
+                && part.is_controller()
+            {
+                let mut best_amount = -1;
+                for w in 1..=MAX_WIDTH {
+                    if let Some(h) =
+                        measure_valid_multiblock(world, part_pos, w, block_name, self.creative)
+                    {
+                        let amount = w * w * h;
+                        if amount >= best_amount {
+                            best_amount = amount;
                         }
                     }
-                    window &= part
-                        .state
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .window;
+                }
+                if best_amount > 1 {
+                    creation_queue.push((best_amount, part_pos.0.x, part_pos.0.y, part_pos.0.z));
+                }
+            }
+            for delta in [(-1, 0, 0), (0, -1, 0), (0, 0, -1)] {
+                let next = BlockPos::new(
+                    part_pos.0.x + delta.0,
+                    part_pos.0.y + delta.1,
+                    part_pos.0.z + delta.2,
+                );
+                if next.0.x <= min_x
+                    || next.0.z <= min_z
+                    || next.0.y < bottom_y
+                    || visited.contains(&next)
+                {
+                    continue;
+                }
+                if world.get_block(&next).name == block_name {
+                    frontier.push_back(next);
                 }
             }
         }
 
-        // Apply controller & part states.
-        let cap = w * w * h * CAPACITY_PER_BLOCK;
-        for dx in 0..w {
-            for dz in 0..w {
-                for dy in 0..h {
-                    let p = BlockPos::new(origin.0.x + dx, origin.0.y + dy, origin.0.z + dz);
-                    if let Some(part) = tank_at(world, &p) {
-                        let mut s = part
+        visited.clear();
+        while let Some((_, ox, oy, oz)) = creation_queue.pop() {
+            let origin = BlockPos::new(ox, oy, oz);
+            if !visited.insert(origin) {
+                continue;
+            }
+            let Some(ctrl) = tank_at(world, &origin) else {
+                continue;
+            };
+            if ctrl.creative != self.creative || !ctrl.is_controller() {
+                continue;
+            }
+            let mut best_w = 1;
+            let mut best_h = 0;
+            let mut best_amount = -1;
+            for w in 1..=MAX_WIDTH {
+                if let Some(h) =
+                    measure_valid_multiblock(world, origin, w, block_name, self.creative)
+                {
+                    let amount = w * w * h;
+                    if amount >= best_amount {
+                        best_w = w;
+                        best_h = h;
+                        best_amount = amount;
+                    }
+                }
+            }
+            if best_amount <= 0 {
+                continue;
+            }
+            let already_formed = {
+                let s = ctrl
+                    .state
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                s.width == best_w && s.height == best_h
+            };
+            if already_formed {
+                continue;
+            }
+
+            // Gather existing fluid and window flag from every controller being merged.
+            let mut total_fluid = FluidStack::EMPTY;
+            let mut window = true;
+            for dx in 0..best_w {
+                for dz in 0..best_w {
+                    for dy in 0..best_h {
+                        let p = BlockPos::new(origin.0.x + dx, origin.0.y + dy, origin.0.z + dz);
+                        let Some(part) = tank_at(world, &p) else {
+                            continue;
+                        };
+                        if !part.is_controller() {
+                            continue;
+                        }
+                        let f = part.tank.fluid();
+                        if !f.is_empty() {
+                            if total_fluid.is_empty() {
+                                total_fluid = f;
+                            } else if total_fluid.same_fluid(&f) {
+                                total_fluid.amount = total_fluid.amount.saturating_add(f.amount);
+                            }
+                        }
+                        window &= part
                             .state
                             .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner);
-                        s.update_connectivity = false;
-                        if p == origin {
-                            s.controller = None;
-                            s.width = w;
-                            s.height = h;
-                            s.window = window;
-                            s.boiler.needs_heat_update = true;
-                            drop(s);
-                            part.tank.set_capacity(cap);
-                            part.tank.set_fluid(&total_fluid);
-                        } else {
-                            s.controller = Some(origin);
-                            s.width = 1;
-                            s.height = 1;
-                            drop(s);
-                            part.tank.set_capacity(CAPACITY_PER_BLOCK);
-                            part.tank.set_fluid(&FluidStack::EMPTY);
-                        }
-                        part.sync(world);
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .window;
                     }
                 }
             }
+
+            // Apply controller & part states, then blockstate shapes.
+            let cap = best_w * best_w * best_h * CAPACITY_PER_BLOCK;
+            for dx in 0..best_w {
+                for dz in 0..best_w {
+                    for dy in 0..best_h {
+                        let p = BlockPos::new(origin.0.x + dx, origin.0.y + dy, origin.0.z + dz);
+                        if let Some(part) = tank_at(world, &p) {
+                            let mut s = part
+                                .state
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner);
+                            s.update_connectivity = false;
+                            s.last_known_pos = Some(p);
+                            if p == origin {
+                                s.controller = None;
+                                s.width = best_w;
+                                s.height = best_h;
+                                s.window = window;
+                                s.boiler.needs_heat_update = true;
+                                drop(s);
+                                part.tank.set_capacity(cap);
+                                part.tank.set_fluid(&total_fluid);
+                            } else {
+                                s.controller = Some(origin);
+                                s.width = 1;
+                                s.height = 1;
+                                drop(s);
+                                part.tank.set_capacity(CAPACITY_PER_BLOCK);
+                                part.tank.set_fluid(&FluidStack::EMPTY);
+                            }
+                            part.sync(world);
+                        }
+                    }
+                }
+            }
+            apply_multiblock_shapes(world, origin, best_w, best_h, window);
         }
-        apply_multiblock_shapes(world, origin, w, h, window);
     }
 
     /// `ConnectivityHandler.splitMulti`: resets every remaining part of this
-    /// multiblock to 1x1x1 and distributes stored fluid so they reform next tick.
+    /// multiblock to 1x1x1 (including its blockstate shape), distributes
+    /// stored fluid, and schedules re-formation on the next tick.
     fn split_multiblock(&self, world: &Arc<World>) {
+        let _guard = TANK_CONNECTIVITY_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let ctrl_pos = self.controller_pos();
-        let Some(ctrl) = tank_at(world, &ctrl_pos) else {
-            return;
-        };
-        let (w, h, mut remaining_fluid) = {
+        let (w, h, window, mut remaining_fluid) = if ctrl_pos == self.position {
+            let s = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            (s.width, s.height, s.window, self.tank.fluid())
+        } else if let Some(ctrl) = tank_at(world, &ctrl_pos) {
             let s = ctrl
                 .state
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            (s.width, s.height, ctrl.tank.fluid())
+            (s.width, s.height, s.window, ctrl.tank.fluid())
+        } else {
+            return;
         };
+        if w <= 1 && h <= 1 {
+            return;
+        }
         for dx in 0..w {
             for dz in 0..w {
                 for dy in 0..h {
@@ -631,8 +731,9 @@ impl FluidTankBlockEntity {
                         s.controller = None;
                         s.width = 1;
                         s.height = 1;
+                        s.window = window;
                         s.update_connectivity = true;
-                        s.boiler.needs_heat_update = true;
+                        s.boiler = BoilerData::default();
                         drop(s);
                         part.tank.set_capacity(CAPACITY_PER_BLOCK);
                         if self.creative {
@@ -648,6 +749,7 @@ impl FluidTankBlockEntity {
                         } else {
                             part.tank.set_fluid(&FluidStack::EMPTY);
                         }
+                        apply_multiblock_shapes(world, p, 1, 1, window);
                         part.sync(world);
                     }
                 }
@@ -661,6 +763,7 @@ fn measure_valid_multiblock(
     origin: BlockPos,
     w: i32,
     block_name: &str,
+    creative: bool,
 ) -> Option<i32> {
     let mut fluid_kind: Option<String> = None;
     let mut h = 0i32;
@@ -677,8 +780,37 @@ fn measure_valid_multiblock(
                     layer_ok = false;
                     break;
                 }
-                if let Some(part) = tank_at(world, &p) {
-                    let f = part.tank.fluid();
+                let Some(part) = tank_at(world, &p) else {
+                    layer_ok = false;
+                    break;
+                };
+                if part.creative != creative {
+                    layer_ok = false;
+                    break;
+                }
+                let ctrl_pos = part.controller_pos();
+                if let Some(ctrl) = tank_at(world, &ctrl_pos) {
+                    let (other_w, other_h) = {
+                        let s = ctrl
+                            .state
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        (s.width, s.height)
+                    };
+                    if other_w > w || (other_w == w && other_h == MAX_HEIGHT) {
+                        layer_ok = false;
+                        break;
+                    }
+                    if ctrl_pos != origin
+                        && (ctrl_pos.0.x < origin.0.x
+                            || ctrl_pos.0.z < origin.0.z
+                            || ctrl_pos.0.x + other_w > origin.0.x + w
+                            || ctrl_pos.0.z + other_w > origin.0.z + w)
+                    {
+                        layer_ok = false;
+                        break;
+                    }
+                    let f = ctrl.tank.fluid();
                     if !f.is_empty() {
                         if let Some(ref existing) = fluid_kind {
                             if canonical_fluid(existing) != canonical_fluid(&f.id) {
@@ -888,6 +1020,32 @@ impl BlockEntity for FluidTankBlockEntity {
     }
 
     fn tick(&self, world: &Arc<World>) {
+        let position_changed = {
+            let mut s = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            match s.last_known_pos {
+                None => {
+                    s.last_known_pos = Some(self.position);
+                    false
+                }
+                Some(prev) if prev != self.position => {
+                    s.controller = None;
+                    s.width = 1;
+                    s.height = 1;
+                    s.update_connectivity = true;
+                    s.boiler = BoilerData::default();
+                    s.last_known_pos = Some(self.position);
+                    true
+                }
+                Some(_) => false,
+            }
+        };
+        if position_changed {
+            self.sync(world);
+            return;
+        }
         let needs_form = {
             let mut s = self
                 .state
@@ -924,6 +1082,9 @@ impl BlockEntity for FluidTankBlockEntity {
             nbt.put_bool("Uninitialized", true);
         }
         nbt.put_compound("Boiler", s.boiler.write_nbt());
+        if let Some(pos) = s.last_known_pos {
+            inventory::write_block_pos(nbt, "LastKnownPos", pos);
+        }
         if let Some(ctrl) = s.controller {
             inventory::write_block_pos(nbt, "Controller", ctrl);
         } else {
@@ -946,6 +1107,136 @@ impl BlockEntity for FluidTankBlockEntity {
         let mut nbt = NbtCompound::new();
         self.write_nbt(&mut nbt);
         Some(nbt)
+    }
+
+    fn on_block_replaced(self: Arc<Self>, world: &Arc<World>, _position: &BlockPos) {
+        self.split_multiblock(world);
+    }
+
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+}
+
+/// Create's `FluidTankItem`: clicking top or bottom of a `width > 1` tank
+/// places the whole `width x width` layer at once (`tryMultiPlace`).
+pub struct FluidTankItem;
+
+impl ItemMetadata for FluidTankItem {
+    fn ids() -> Box<[u16]> {
+        crate::mods::ported_items("create", &[FLUID_TANK, CREATIVE_FLUID_TANK])
+    }
+}
+
+impl ItemBehaviour for FluidTankItem {
+    fn use_on_block(
+        &self,
+        item: &mut ItemStack,
+        player: &Player,
+        location: BlockPos,
+        face: BlockDirection,
+        _cursor_pos: Vector3<f32>,
+        _block: &Block,
+        _server: &crate::server::Server,
+    ) -> BlockActionResult {
+        if !player.may_build() || player.get_entity().is_sneaking() {
+            return BlockActionResult::Pass;
+        }
+        if !matches!(face, BlockDirection::Up | BlockDirection::Down) {
+            return BlockActionResult::Pass;
+        }
+        let Some(tank_block) = Block::from_item_id(item.item.id) else {
+            return BlockActionResult::Pass;
+        };
+        let creative_tank = tank_block.name == CREATIVE_FLUID_TANK;
+        let world = player.world();
+        if world.get_block(&location).name != tank_block.name {
+            return BlockActionResult::Pass;
+        }
+        let Some(tank) = tank_at(&world, &location) else {
+            return BlockActionResult::Pass;
+        };
+        if tank.creative != creative_tank {
+            return BlockActionResult::Pass;
+        }
+        let ctrl_pos = tank.controller_pos();
+        let Some(ctrl) = tank_at(&world, &ctrl_pos) else {
+            return BlockActionResult::Pass;
+        };
+        let (width, height) = {
+            let s = ctrl
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            (s.width, s.height)
+        };
+        if width <= 1 {
+            return BlockActionResult::Pass;
+        }
+        let clicked_pos = location.offset(face.to_offset());
+        let start_pos = if face == BlockDirection::Down {
+            BlockPos::new(ctrl_pos.0.x, ctrl_pos.0.y - 1, ctrl_pos.0.z)
+        } else {
+            BlockPos::new(ctrl_pos.0.x, ctrl_pos.0.y + height, ctrl_pos.0.z)
+        };
+        if start_pos.0.y != clicked_pos.0.y {
+            return BlockActionResult::Pass;
+        }
+
+        let mut positions = Vec::with_capacity((width * width) as usize);
+        for dx in 0..width {
+            for dz in 0..width {
+                let offset_pos =
+                    BlockPos::new(start_pos.0.x + dx, start_pos.0.y, start_pos.0.z + dz);
+                if world.get_block(&offset_pos).name == tank_block.name {
+                    continue;
+                }
+                if !world.is_in_build_limit(offset_pos)
+                    || world.is_in_spawn_protection(player, &offset_pos)
+                    || !is_replaceable(&world, &offset_pos)
+                {
+                    return BlockActionResult::Pass;
+                }
+                positions.push(offset_pos);
+            }
+        }
+        if positions.is_empty() {
+            return BlockActionResult::Pass;
+        }
+        let creative_player = player.gamemode.load() == GameMode::Creative;
+        if !creative_player && usize::from(item.item_count) < positions.len() {
+            return BlockActionResult::Pass;
+        }
+        let new_state_id = tank_block.default_state.id;
+        let new_state = BlockState::from_id(new_state_id);
+        for pos in &positions {
+            for shape in new_state.get_block_collision_shapes_at(pos) {
+                if BlockRegistry::has_blocking_entity_in_box(world.as_ref(), &shape.at_pos(*pos)) {
+                    return BlockActionResult::Pass;
+                }
+            }
+        }
+        for pos in &positions {
+            world.set_block_state(pos, new_state_id, BlockFlags::NOTIFY_ALL);
+        }
+        // `CBlockUpdate` packets for all newly placed tanks are queued; now
+        // form the multiblock so `CBlockEntityData` arrives after them.
+        if let Some(&last_pos) = positions.last()
+            && let Some(placed) = tank_at(&world, &last_pos)
+        {
+            placed.form_multiblock(&world);
+        }
+        world.play_sound_fine(
+            Sound::BlockCopperPlace,
+            SoundCategory::Blocks,
+            &clicked_pos.to_centered_f64(),
+            1.0,
+            0.8,
+        );
+        if !creative_player {
+            item.decrement(positions.len() as u8);
+        }
+        BlockActionResult::Success
     }
 
     fn as_any(&self) -> &dyn Any {
@@ -986,15 +1277,6 @@ impl<const CREATIVE: bool> BlockBehaviour for FluidTankBlock<CREATIVE> {
     fn on_neighbor_update(&self, args: OnNeighborUpdateArgs<'_>) {
         if let Some(tank) = tank_at(args.world, args.position) {
             tank.notify_boiler_changed(args.world);
-        }
-    }
-
-    fn on_state_replaced(&self, args: OnStateReplacedArgs<'_>) {
-        let new_block = Block::from_state_id(args.world.get_block_state_id(args.position));
-        if new_block.id != args.block.id
-            && let Some(tank) = tank_at(args.world, args.position)
-        {
-            tank.split_multiblock(args.world);
         }
     }
 

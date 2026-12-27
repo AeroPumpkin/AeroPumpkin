@@ -638,8 +638,9 @@ pub fn register_blocks(blocks: &mut crate::block::registry::BlockRegistry) {
     blocks.register(steam::SteamWhistleExtensionBlock);
 }
 
-/// Registers Create fluid bucket items (`create:honey_bucket`, `create:chocolate_bucket`).
+/// Registers Create fluid tank and bucket items.
 pub fn register_items(items: &mut crate::item::registry::ItemRegistry) {
+    items.register(tank::FluidTankItem);
     items.register(processing::CreateBucketItem);
 }
 

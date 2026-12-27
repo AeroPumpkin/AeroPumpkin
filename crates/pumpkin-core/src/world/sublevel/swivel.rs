@@ -15,7 +15,7 @@ use pumpkin_world::world::BlockFlags;
 use tracing::warn;
 
 use super::lay::Into;
-use super::sable::{Pose, conjugate};
+use super::sable::Pose;
 use super::{World, rotate};
 use crate::block::entities::BlockEntity;
 use crate::mods::simulated::directional_axis::{direction_name, facing, with};
@@ -70,7 +70,22 @@ impl World {
         } else {
             // `assembleFromSingleBlock(level, pos, toAssemble, false, false)`:
             // the bearing stays where it is, whatever holds it.
-            let (blocks, glue) = self.gathered(front.0, Some(bearing.0), true)?;
+            let (mut blocks, mut glue) = self.gathered(front.0, Some(bearing.0), true)?;
+            let mut include: FxHashSet<BlockPos> = blocks.iter().copied().map(BlockPos).collect();
+            let (extra_blocks, extra_glue) =
+                crate::mods::create::contraption::entity::disassemble_contraptions_at(
+                    self, &include,
+                );
+            for pos in extra_blocks {
+                if include.insert(BlockPos(pos)) {
+                    blocks.push(pos);
+                }
+            }
+            for id in extra_glue {
+                if !glue.contains(&id) {
+                    glue.push(id);
+                }
+            }
             let (mut min, mut max) = (blocks[0], blocks[0]);
             for block in &blocks {
                 min.x = min.x.min(block.x);
@@ -80,7 +95,6 @@ impl World {
                 max.y = max.y.max(block.y);
                 max.z = max.z.max(block.z);
             }
-            let include: FxHashSet<BlockPos> = blocks.iter().copied().map(BlockPos).collect();
             let id = self.assemble_region_about(min, max, Some(include), glue, Some(pivot))?;
             // The plate at the bearing's own place in the plot: one block
             // behind the pivot, which is the front block's centre.
@@ -299,12 +313,8 @@ const fn axis(vector: Vector3<f64>) -> [f32; 3] {
     [vector.x as f32, vector.y as f32, vector.z as f32]
 }
 
-/// A point of the frame `pose` shows, in the body's own coordinates.
+/// A parked point of `pose`'s plot, in the body's own local coordinates.
 fn local(pose: Pose, point: Vector3<f64>) -> [f32; 3] {
     let [rx, ry, rz] = pose.rotation_point;
-    let back = rotate(
-        conjugate(pose.orientation),
-        point - Vector3::new(rx, ry, rz),
-    );
-    axis(back)
+    axis(point - Vector3::new(rx, ry, rz))
 }

@@ -457,6 +457,15 @@ impl World {
         let (first, last) = sublevel::SubLevelManager::plotyard_chunks();
         level.set_void_chunks(first, last);
 
+        let mut level_time = LevelTime::new();
+        level_time.load_from(level_info.load().day_time.saturating_abs(), 0);
+        let mut sublevels = sublevel::SubLevelManager::with_air(sublevel_air);
+        sublevels.load_from_disk(
+            &level.level_folder.dim_folder,
+            i32::from(generation_settings.shape.min_y),
+        );
+        let has_sublevels = !sublevels.is_empty();
+
         Self {
             uuid: Uuid::new_v4(),
             level,
@@ -474,7 +483,7 @@ impl World {
                 5,
                 300,
             )),
-            level_time: std::sync::Mutex::new(LevelTime::new()),
+            level_time: std::sync::Mutex::new(level_time),
             dimension,
             weather: std::sync::Mutex::new(Weather::new()),
             block_registry,
@@ -487,7 +496,7 @@ impl World {
             phantom_spawner: phantom_spawner::PhantomSpawner::default(),
             village_siege: village_siege::VillageSiege::default(),
             raids: std::sync::Mutex::new(raid::Raids::default()),
-            sublevels: std::sync::Mutex::new(sublevel::SubLevelManager::with_air(sublevel_air)),
+            sublevels: std::sync::Mutex::new(sublevels),
             ropes: std::sync::Mutex::new(sublevel::rope::RopeManager::default()),
             multi_mining: std::sync::Mutex::new(crate::mods::offroad::borehead::MultiMining::new()),
             kinetics: std::sync::Mutex::new(crate::mods::create::kinetics::Kinetics::default()),
@@ -500,7 +509,7 @@ impl World {
             elevator_columns: std::sync::Mutex::new(
                 crate::mods::create::contraption::elevator::Columns::default(),
             ),
-            has_sublevels: std::sync::atomic::AtomicBool::new(false),
+            has_sublevels: std::sync::atomic::AtomicBool::new(has_sublevels),
             has_handles: std::sync::atomic::AtomicBool::new(false),
             dimension_data_save_lock: tokio::sync::Mutex::new(()),
             dragon_fight,
@@ -590,6 +599,10 @@ impl World {
                 forced_chunks.extend(fight.arena_chunks());
             }
         }
+        // Ready Sable sub-levels keep their parked plot chunks active so block
+        // entities inside them (bearings, engines, wheel mounts, propellers,
+        // swivels) tick and their parked entity chunks stay live.
+        forced_chunks.extend(self.lock_sublevels().active_plot_chunks());
         let mut tracker = self
             .active_chunk_tracker
             .lock()
@@ -704,7 +717,8 @@ impl World {
                             .lock()
                             .unwrap_or_else(std::sync::PoisonError::into_inner);
                         fight.has_players() && fight.arena_chunks().any(|chunk| chunk == pos)
-                    });
+                    })
+                    || world.lock_sublevels().is_active_plot_chunk(pos);
                 if still_forced {
                     world.activate_entity_chunk(&chunk);
                 }
@@ -826,6 +840,7 @@ impl World {
             );
             crate::mods::create::trains::save_saved_data(&self.level.level_folder.root_folder);
         }
+        self.save_sublevels();
 
         // Save portal POI to disk
         let save_result = self
@@ -852,7 +867,11 @@ impl World {
         let mut groups: FxHashMap<Vector2<i32>, (bool, Vec<NbtCompound>)> = FxHashMap::default();
         for entity in entities {
             let base_entity = entity.get_entity();
-            if base_entity.is_removed() {
+            if base_entity.is_removed()
+                || crate::mods::create::trains::train::is_carriage_contraption(
+                    base_entity.entity_type,
+                )
+            {
                 continue;
             }
             // Vanilla `EntitySectionStorage`: a passenger riding a saved vehicle is
@@ -2981,14 +3000,10 @@ impl World {
         }
         let source_id = source.get_entity().entity_id;
         let source_root = source.get_entity().root_vehicle_id();
-        self.get_entities_at_box(&bounding_box)
-            .iter()
-            .all(|other| {
-                let e = other.get_entity();
-                e.entity_id == source_id
-                    || e.root_vehicle_id() == source_root
-                    || !e.blocks_building
-            })
+        self.get_entities_at_box(&bounding_box).iter().all(|other| {
+            let e = other.get_entity();
+            e.entity_id == source_id || e.root_vehicle_id() == source_root || !e.blocks_building
+        })
     }
 
     /// The collision boxes `block`'s behaviour gives `entity` in `state` at
@@ -3079,7 +3094,8 @@ impl World {
                 let difficulty = crate::entity::mob::equipment::RegionalDifficulty::at(self, pos);
                 if self.level_info.load().game_rules.spawn_mobs
                     && rng().random::<f64>() < f64::from(difficulty.effective_difficulty) * 0.01
-                    && self.get_block(&random_pos.to_block_pos().down()) != &pumpkin_data::Block::LIGHTNING_ROD
+                    && self.get_block(&random_pos.to_block_pos().down())
+                        != &pumpkin_data::Block::LIGHTNING_ROD
                 {
                     let horse = crate::entity::r#type::from_type(
                         &EntityType::SKELETON_HORSE,
@@ -3885,6 +3901,12 @@ impl World {
             ))
             .await;
 
+        // Sync track graphs and trains right after `CLogin` and BEFORE pairing
+        // tracked entities so `CarriageContraptionEntity` spawns find their
+        // `Train` and `TrackGraph` already present on the client.
+        crate::mods::create::trains::on_player_join(player);
+        self.send_staff_data(player);
+
         self.pair_new_player_with_tracked_entities(player);
 
         // Send the current ticking state to the new player so they are in sync.
@@ -3921,6 +3943,7 @@ impl World {
             for &key in pumpkin_data::tag::RegistryKey::NETWORK_KEYS {
                 if pumpkin_data::tag::get_registry_key_tags(version, key)
                     .is_some_and(|map| !map.is_empty())
+                    || pumpkin_data::mods::has_registry_tags(key)
                 {
                     tags.push(key);
                 }
@@ -4900,6 +4923,9 @@ impl World {
         // Pos is zero since it will be read from nbt.
         let entity = from_type(entity_type, Vector3::new(0.0, 0.0, 0.0), self, uuid);
         entity.read_nbt_non_mut(entity_nbt);
+        if entity.get_entity().is_removed() {
+            return None;
+        }
         entity.init_data_tracker();
 
         let base_entity = entity.get_entity();
@@ -5377,8 +5403,6 @@ impl World {
         });
         self.entity_tracker
             .add_entity(&(player.clone() as Arc<dyn EntityBase>), self);
-        self.send_staff_data(player);
-        crate::mods::create::trains::on_player_join(player);
         Ok(())
     }
 
@@ -5611,7 +5635,10 @@ impl World {
                 .map(|vehicle| vehicle.get_mob_entity().take_pending_riders())
                 .unwrap_or_default();
             // A jockey can mount a mob that is already in the world.
-            if self.get_entity_by_id(own_vehicle.get_entity().entity_id).is_none() {
+            if self
+                .get_entity_by_id(own_vehicle.get_entity().entity_id)
+                .is_none()
+            {
                 own_vehicle.init_data_tracker();
                 self.add_entity_silent(own_vehicle.clone());
             }
@@ -8111,6 +8138,7 @@ impl World {
             );
             crate::mods::create::trains::save_saved_data(&self.level.level_folder.root_folder);
         }
+        self.save_sublevels();
 
         if let Ok(mut portal_poi) = self.portal_poi.try_lock() {
             let _ = portal_poi.save_all();
@@ -8667,9 +8695,7 @@ mod tests {
     use pumpkin_util::math::position::BlockPos;
     use uuid::Uuid;
 
-    use super::{
-        bedrock_block_breaking_rate, bedrock_chest_block_actor, merge_entity_records,
-    };
+    use super::{bedrock_block_breaking_rate, bedrock_chest_block_actor, merge_entity_records};
 
     fn record(uuid: Option<Uuid>, id: &str) -> NbtCompound {
         let mut nbt = NbtCompound::new();

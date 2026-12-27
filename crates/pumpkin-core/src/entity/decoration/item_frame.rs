@@ -340,9 +340,10 @@ impl EntityBase for ItemFrameEntity {
     }
 
     fn send_java_spawn_packet(&self, client: &crate::net::java::JavaClient) {
+        let mut packets = Vec::with_capacity(3);
         let spawn_packet = self.entity.create_spawn_packet();
         if let Ok(data) = client.serialize_packet(&spawn_packet) {
-            client.try_enqueue_packet(data);
+            packets.push(data);
         }
 
         let ver = pumpkin_data::packet::CURRENT_MC_VERSION;
@@ -365,9 +366,10 @@ impl EntityBase for ItemFrameEntity {
             data.push(255);
             let meta_packet = CSetEntityMetadata::new(self.entity.entity_id.into(), data.into());
             if let Ok(meta_data) = client.serialize_packet(&meta_packet) {
-                client.try_enqueue_packet(meta_data);
+                packets.push(meta_data);
             }
         }
+        client.enqueue_entity_spawn(&self.entity, packets);
     }
 
     fn interact(&self, player: &Arc<Player>, item_stack: &mut ItemStack) -> bool {

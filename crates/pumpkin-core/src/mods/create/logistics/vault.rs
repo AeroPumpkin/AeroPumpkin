@@ -494,12 +494,18 @@ impl BlockEntity for ItemVaultBlockEntity {
         let state = self.multi();
         if let Some(last) = state.last_known_pos {
             if last != self.position {
-                self.remove_controller(world);
-                self.multi
+                let _guard = CONNECTIVITY_LOCK
                     .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .last_known_pos = Some(self.position);
-                return;
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let current = self.multi();
+                if current.last_known_pos != Some(self.position) {
+                    self.remove_controller(world);
+                    self.multi
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .last_known_pos = Some(self.position);
+                    return;
+                }
             }
         } else {
             self.multi
@@ -602,11 +608,21 @@ pub fn vault_at(world: &World, position: &BlockPos) -> Option<Arc<ItemVaultBlock
     inventory::downcast_block_entity(&world.get_block_entity(position)?)
 }
 
+/// Serializes vault multiblock connectivity changes across parallel BE ticks
+/// (`World::tick` runs block entities via Rayon `par_chunks`).
+static CONNECTIVITY_LOCK: Mutex<()> = Mutex::new(());
+
 /// `ConnectivityHandler.formMulti` for horizontal-axis item vaults.
 fn form_multi(world: &Arc<World>, start_pos: BlockPos) {
+    let _guard = CONNECTIVITY_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let Some(start_vault) = vault_at(world, &start_pos) else {
         return;
     };
+    if !start_vault.is_controller() {
+        return;
+    }
     let Some(main_axis) = start_vault.axis(world) else {
         return;
     };
@@ -769,6 +785,10 @@ fn try_form_multi_of_width(
                 split_multi(world, &part);
                 part.set_controller(world, origin);
                 part.set_dimensions(width, height);
+                part.multi
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .last_known_pos = Some(part.position);
                 part.notify_multi_updated(world);
             }
         }
@@ -862,6 +882,10 @@ impl ItemMetadata for ItemVaultItem {
 }
 
 impl ItemBehaviour for ItemVaultItem {
+    #[expect(
+        clippy::too_many_lines,
+        reason = "mirrors ItemVaultItem.tryMultiPlace validation and batch placement"
+    )]
     fn use_on_block(
         &self,
         item: &mut ItemStack,
@@ -954,13 +978,21 @@ impl ItemBehaviour for ItemVaultItem {
         let new_state = BlockState::from_id(new_state_id);
         for pos in &positions {
             for shape in new_state.get_block_collision_shapes_at(pos) {
-                if !world.get_entities_at_box(&shape.at_pos(*pos)).is_empty() {
+                if crate::block::registry::BlockRegistry::has_blocking_entity_in_box(
+                    world.as_ref(),
+                    &shape.at_pos(*pos),
+                ) {
                     return BlockActionResult::Pass;
                 }
             }
         }
         for pos in &positions {
             world.set_block_state(pos, new_state_id, BlockFlags::NOTIFY_ALL);
+        }
+        // All `CBlockUpdate` packets have been queued; now form the multiblock
+        // so `CBlockEntityData` arrives after the client has the new blocks.
+        if let Some(&last_pos) = positions.last() {
+            form_multi(&world, last_pos);
         }
         world.play_sound_fine(
             Sound::BlockNetheriteBlockPlace,
@@ -1013,13 +1045,18 @@ impl BlockBehaviour for ItemVaultBlock {
         )
     }
 
-    /// `ItemVaultBlock.onPlace`.
+    /// `ItemVaultBlock.onPlace`: defers connectivity to the next tick so the
+    /// client receives `CBlockUpdate` before `CBlockEntityData`.
     fn placed(&self, args: PlacedArgs<'_>) {
         if args.notify || Block::from_state_id(args.old_state_id).id == args.block.id {
             return;
         }
         if let Some(vault) = vault_at(args.world, args.position) {
-            vault.update_connectivity(args.world);
+            vault
+                .multi
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .update_connectivity = true;
         }
     }
 

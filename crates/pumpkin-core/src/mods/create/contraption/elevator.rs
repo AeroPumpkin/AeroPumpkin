@@ -1677,6 +1677,10 @@ impl KineticEntity for ElevatorPulleyBlockEntity {
         &self.kinetic
     }
 
+    fn stress_impact(&self, _world: &Arc<World>, _entity: &Arc<dyn BlockEntity>) -> f32 {
+        4.0
+    }
+
     /// `onSpeedChanged`: the elevator starts by a click only.
     fn speed_changed(&self, _world: &Arc<World>, _previous: f32) {}
 }

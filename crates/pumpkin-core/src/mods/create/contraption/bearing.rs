@@ -310,8 +310,8 @@ impl MechanicalBearingBlockEntity {
         };
         let anchor = self.position.offset(facing.to_offset());
         let min_sails = if self.windmill { MIN_WINDMILL_SAILS } else { 0 };
-        let assembled =
-            super::gather::search(world, anchor.0, self.position.0).and_then(|gathered| {
+        let assembled = super::gather::search_bearing(world, anchor.0, self.position.0, facing)
+            .and_then(|gathered| {
                 gathered.map_or(Ok(None), |gathered| {
                     ControlledContraptionEntity::assemble(
                         world,
@@ -470,6 +470,19 @@ pub(super) fn attach(
     super::clockwork::attach(world, entity, contraption);
 }
 
+/// `IControlContraptionExtension.sable$disassemble`: clears the bearing's
+/// running state after its contraption was disassembled for sub-level assembly
+/// or disassembly.
+pub(super) fn disassemble_for_sublevel(world: &Arc<World>, entity: &dyn BlockEntity) {
+    if let Some(bearing) = entity
+        .as_any()
+        .downcast_ref::<MechanicalBearingBlockEntity>()
+    {
+        bearing.disassemble(world);
+    }
+    super::clockwork::disassemble_for_sublevel(world, entity);
+}
+
 impl KineticEntity for MechanicalBearingBlockEntity {
     fn kinetic(&self) -> &KineticCell {
         &self.kinetic
@@ -489,6 +502,10 @@ impl KineticEntity for MechanicalBearingBlockEntity {
         } else {
             0.0
         }
+    }
+
+    fn stress_impact(&self, _world: &Arc<World>, _entity: &Arc<dyn BlockEntity>) -> f32 {
+        if self.windmill { 0.0 } else { 4.0 }
     }
 
     fn request_reactivation(&self) {
@@ -581,7 +598,7 @@ impl BlockEntity for MechanicalBearingBlockEntity {
                     self.disassemble(world);
                     return;
                 }
-            } else if !stopped {
+            } else if !stopped && !world.is_in_assembling_region(&self.position) {
                 self.assemble(world);
             }
         }

@@ -319,6 +319,12 @@ pub(crate) fn attach(
     }
 }
 
+pub(crate) fn disassemble_for_sublevel(world: &Arc<World>, entity: &dyn BlockEntity) {
+    if let Some(bearing) = entity.as_any().downcast_ref::<BoreheadBearingBlockEntity>() {
+        bearing.disassemble(world);
+    }
+}
+
 /// `IControlContraption.isAttachedTo`.
 pub(crate) fn holds(
     entity: &dyn BlockEntity,
@@ -806,6 +812,7 @@ impl BoreheadBearingBlockEntity {
         *self.angle() = 0.0;
         *self.rotation_speed() = 0.0;
         self.initialize_contraption();
+        kinetics::refresh_stress(world, &self.position);
         self.tell(world);
     }
 
@@ -849,6 +856,7 @@ impl BoreheadBearingBlockEntity {
         self.initialized.store(false, Ordering::Relaxed);
         self.stalled.store(false, Ordering::Relaxed);
         self.slowing_down.store(false, Ordering::Relaxed);
+        kinetics::refresh_stress(world, &self.position);
         self.tell(world);
     }
 
@@ -873,6 +881,7 @@ impl BoreheadBearingBlockEntity {
         contraption.set_position(anchor.0.to_f64());
         self.running.store(true, Ordering::Relaxed);
         self.initialize_contraption();
+        kinetics::refresh_stress(world, &self.position);
         self.tell(world);
     }
 
@@ -1062,7 +1071,7 @@ impl BlockEntity for BoreheadBearingBlockEntity {
                     self.disassemble(world);
                     return;
                 }
-            } else if !stopped {
+            } else if !stopped && !world.is_in_assembling_region(&self.position) {
                 self.assemble(world);
             }
         }

@@ -87,6 +87,17 @@ const DATA_STALLED: TrackedData = TrackedData::new(TrackedId(8), MetaDataType::B
 const DATA_INITIAL_ORIENTATION: TrackedData =
     TrackedData::new(TrackedId(11), MetaDataType::DIRECTION);
 
+/// Snapshot of a live contraption's geometry and motion for sub-level physics.
+pub(crate) struct SublevelContraptionSnapshot {
+    pub id: i32,
+    pub controller_pos: BlockPos,
+    pub origin: Vector3<f64>,
+    pub axis: Axis,
+    pub angle_deg: f32,
+    pub angle_delta_deg: f32,
+    pub blocks: Vec<(BlockPos, BlockStateId)>,
+}
+
 /// One block carried by a contraption, relative to its anchor.
 struct ContraptionBlock {
     local_pos: BlockPos,
@@ -891,6 +902,9 @@ pub(crate) enum ContraptionKind {
         rotation_mode: CartMovementMode,
         initial_orientation: BlockDirection,
     },
+    /// `create:stabilized`: a counter-rotating sub-contraption mounted on an
+    /// inner mechanical bearing (`OrientedContraptionEntity` riding its parent).
+    Stabilized { facing: BlockDirection },
 }
 
 /// `ClockworkContraption.HandType`.
@@ -922,6 +936,7 @@ impl ContraptionKind {
             Self::Pulley { .. } => "create:pulley",
             Self::Gantry { .. } => "create:gantry",
             Self::Mounted { .. } => "create:mounted",
+            Self::Stabilized { .. } => "create:stabilized",
         }
     }
 
@@ -931,7 +946,7 @@ impl ContraptionKind {
             Self::PropellerBearing => super::propeller::PROPELLER_CONTRAPTION_ENTITY,
             Self::BoreheadBearing => crate::mods::offroad::BOREHEAD_CONTRAPTION_ENTITY,
             Self::Gantry { .. } => GANTRY_CONTRAPTION_ENTITY,
-            Self::Mounted { .. } => ORIENTED_CONTRAPTION_ENTITY,
+            Self::Mounted { .. } | Self::Stabilized { .. } => ORIENTED_CONTRAPTION_ENTITY,
             Self::Bearing
             | Self::Clockwork { .. }
             | Self::Elevator { .. }
@@ -1077,6 +1092,8 @@ struct ContraptionData {
     tanks: Vec<Arc<MountedTank>>,
     seats: Vec<BlockPos>,
     seat_mapping: FxHashMap<Uuid, usize>,
+    /// `Contraption.stabilizedSubContraptions`: `(sub_entity_uuid, bearing_local_pos, face)`.
+    stabilized_sub_contraptions: Vec<(Uuid, BlockPos, BlockDirection)>,
     glue: Vec<[f64; 6]>,
     bounds: [f32; 6],
     sail_blocks: i32,
@@ -1298,6 +1315,27 @@ impl ControlledContraptionEntity {
         let glue = take_super_glue(world, &gathered.glue, anchor);
         remove_blocks_from_world(world, &blocks, anchor);
 
+        // `Contraption.startMoving`: assemble any stabilized sub-contraptions
+        // attached to inner mechanical bearings after removing our own blocks.
+        let mut sub_entities: Vec<Arc<Self>> = Vec::new();
+        let mut stabilized_sub_contraptions = Vec::new();
+        for &(bearing_world_pos, face) in &gathered.stabilized_bearings {
+            let connected = BlockPos(bearing_world_pos + face.to_offset());
+            let Ok(Some(sub_gathered)) =
+                super::gather::search(world, connected.0, bearing_world_pos)
+            else {
+                continue;
+            };
+            if let Some(sub) = Self::build_stabilized(world, connected, face, &sub_gathered) {
+                stabilized_sub_contraptions.push((
+                    sub.entity.entity_uuid,
+                    BlockPos(bearing_world_pos - anchor.0),
+                    face,
+                ));
+                sub_entities.push(sub);
+            }
+        }
+
         let bounds = if kind.is_translating() {
             tight_bounds(&blocks)
         } else {
@@ -1336,6 +1374,7 @@ impl ControlledContraptionEntity {
                 tanks,
                 seats,
                 seat_mapping: FxHashMap::default(),
+                stabilized_sub_contraptions,
                 glue,
                 bounds,
                 sail_blocks,
@@ -1344,8 +1383,147 @@ impl ControlledContraptionEntity {
             shared: shared.clone(),
         });
         world.spawn_entity(contraption.clone());
+        for sub in sub_entities {
+            world.spawn_entity(sub.clone());
+            let vehicle_base: Arc<dyn EntityBase> = contraption.clone();
+            let passenger_base: Arc<dyn EntityBase> = sub;
+            contraption
+                .entity
+                .add_passenger(vehicle_base, passenger_base);
+        }
         mount_initial_riders(world, &contraption, initial_riders);
         Ok(Some(contraption))
+    }
+
+    /// Builds an unspawned `OrientedContraptionEntity` (`create:stabilized`)
+    /// for an inner mechanical bearing's sub-contraption.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "mirrors StabilizedContraption.assemble block, glue, and actor collection"
+    )]
+    fn build_stabilized(
+        world: &Arc<World>,
+        anchor: BlockPos,
+        facing: BlockDirection,
+        gathered: &Gathered,
+    ) -> Option<Arc<Self>> {
+        let entity_type = EntityType::from_name(ORIENTED_CONTRAPTION_ENTITY)?;
+        let mut blocks = Vec::with_capacity(gathered.blocks.len());
+        let mut actors = Vec::new();
+        let mut storages = Vec::new();
+        let mut tanks = Vec::new();
+        let mut seen = FxHashSet::default();
+        for &world_pos in &gathered.blocks {
+            let pos = BlockPos(world_pos);
+            let local = BlockPos(world_pos - anchor.0);
+            if !seen.insert(local) {
+                continue;
+            }
+            let (block, state) = world.get_block_and_state(&pos);
+            let (nbt, update_tag) = world.get_block_entity(&pos).map_or((None, None), |be| {
+                if is_mountable_storage(block)
+                    && let Some(inv) = Arc::clone(&be).get_inventory()
+                    && let Some(mounted) =
+                        MountedInventory::from_inventory(local, block, inv.as_ref())
+                {
+                    storages.push(Arc::new(mounted));
+                }
+                if let Some(tank) = MountedTank::from_block_entity(local, block, &be) {
+                    tanks.push(Arc::new(tank));
+                }
+                let mut full = NbtCompound::new();
+                be.write_internal(&mut full);
+                full.child_tags
+                    .retain(|k, _| !matches!(&**k, "x" | "y" | "z"));
+                let update = be.chunk_data_nbt();
+                (Some(full), update)
+            });
+            if let Some(actor_kind) = ActorKind::from_block(block) {
+                actors.push(ActorState::from_nbt(
+                    local,
+                    state.id,
+                    actor_kind,
+                    nbt.as_ref(),
+                ));
+            }
+            blocks.push(ContraptionBlock {
+                local_pos: local,
+                state_id: state.id,
+                nbt,
+                update_tag,
+            });
+        }
+        if blocks.is_empty() {
+            return None;
+        }
+        let seats: Vec<BlockPos> = gathered
+            .seats
+            .iter()
+            .map(|&pos| BlockPos(pos - anchor.0))
+            .collect();
+        let controls = extract_controls(&blocks);
+        let mut disabled_actors = Vec::new();
+        apply_initial_controls(&controls, &mut disabled_actors, &mut actors);
+        let glue = take_super_glue(world, &gathered.glue, anchor);
+        remove_blocks_from_world(world, &blocks, anchor);
+
+        let bounds = tight_bounds(&blocks);
+        let pos = Vector3::new(
+            f64::from(anchor.0.x) + 0.5,
+            f64::from(anchor.0.y),
+            f64::from(anchor.0.z) + 0.5,
+        );
+        let entity = Entity::new(Arc::clone(world), pos, entity_type);
+        entity
+            .no_physics
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        entity
+            .invulnerable
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        entity.synched_data.set(
+            DATA_INITIAL_ORIENTATION,
+            VarInt(super::direction_3d(facing)),
+        );
+        let initial_yaw = direction_y_rot(facing);
+        let mounted = MountedRuntime {
+            yaw: initial_yaw,
+            prev_yaw: initial_yaw,
+            pitch: 0.0,
+            motion_before_stall: Vector3::default(),
+            manually_placed: false,
+        };
+        Some(Arc::new_cyclic(|shared| Self {
+            entity,
+            data: Mutex::new(ContraptionData {
+                controller_pos: anchor,
+                anchor,
+                facing,
+                rotation_axis: Axis::Y,
+                angle: 0.0,
+                prev_angle: 0.0,
+                angle_delta: 0.0,
+                stalled: false,
+                disassembled: false,
+                arrived: false,
+                kind: ContraptionKind::Stabilized { facing },
+                gantry: GantryRuntime::default(),
+                mounted,
+                blocks,
+                actors,
+                controls,
+                disabled_actors,
+                storages,
+                tanks,
+                seats,
+                seat_mapping: FxHashMap::default(),
+                stabilized_sub_contraptions: Vec::new(),
+                glue,
+                bounds,
+                sail_blocks: 0,
+            }),
+            collider: Mutex::new(ColliderState::default()),
+            shared: shared.clone(),
+        }))
     }
 
     /// `MechanicalPistonBlockEntity.assemble`: validates world collision before
@@ -1453,6 +1631,7 @@ impl ControlledContraptionEntity {
                 tanks,
                 seats,
                 seat_mapping: FxHashMap::default(),
+                stabilized_sub_contraptions: Vec::new(),
                 glue,
                 bounds,
                 sail_blocks,
@@ -1546,6 +1725,7 @@ impl ControlledContraptionEntity {
                 tanks,
                 seats,
                 seat_mapping: FxHashMap::default(),
+                stabilized_sub_contraptions: Vec::new(),
                 glue,
                 bounds,
                 sail_blocks,
@@ -1642,6 +1822,7 @@ impl ControlledContraptionEntity {
                 tanks,
                 seats,
                 seat_mapping: FxHashMap::default(),
+                stabilized_sub_contraptions: Vec::new(),
                 glue,
                 bounds,
                 sail_blocks,
@@ -1757,6 +1938,7 @@ impl ControlledContraptionEntity {
                 tanks,
                 seats,
                 seat_mapping: FxHashMap::default(),
+                stabilized_sub_contraptions: Vec::new(),
                 glue,
                 bounds,
                 sail_blocks,
@@ -1939,13 +2121,7 @@ impl ControlledContraptionEntity {
             .map(|r| r.get_entity().entity_uuid)
             .collect();
 
-        let (removed_any, origin, angle, axis, seat_positions): (
-            bool,
-            Vector3<f64>,
-            f32,
-            Axis,
-            Vec<(Uuid, BlockPos)>,
-        ) = {
+        let (removed_any, origin, angle, axis, seat_positions, sub_positions) = {
             let mut data = self
                 .data
                 .lock()
@@ -1955,15 +2131,42 @@ impl ControlledContraptionEntity {
                 .retain(|uuid, _| rider_uuids.contains(uuid));
             let removed = data.seat_mapping.len() != before;
             let origin = contraption_origin(&data, self.entity.pos.load());
-            let positions = data
+            let positions: Vec<(Uuid, BlockPos)> = data
                 .seat_mapping
                 .iter()
                 .filter_map(|(&uuid, &idx)| Some((uuid, *data.seats.get(idx)?)))
                 .collect();
-            (removed, origin, data.angle, data.rotation_axis, positions)
+            let subs: Vec<(Uuid, BlockPos)> = data
+                .stabilized_sub_contraptions
+                .iter()
+                .map(|&(uuid, local_pos, face)| (uuid, local_pos.offset(face.to_offset())))
+                .collect();
+            (
+                removed,
+                origin,
+                data.angle,
+                data.rotation_axis,
+                positions,
+                subs,
+            )
         };
         if removed_any {
             self.send_seat_mapping(world, -1);
+        }
+
+        // `AbstractContraptionEntity.positionRider` for stabilized sub-contraptions.
+        for (uuid, connected_local) in sub_positions {
+            let Some(rider) = riders.iter().find(|r| r.get_entity().entity_uuid == uuid) else {
+                continue;
+            };
+            let center = Vector3::new(
+                f64::from(connected_local.0.x) + 0.5,
+                f64::from(connected_local.0.y) + 0.5,
+                f64::from(connected_local.0.z) + 0.5,
+            );
+            let global = to_global_vec(origin, f64::from(angle), axis, center)
+                .sub(&Vector3::new(0.0, 0.5, 0.0));
+            rider.get_entity().set_pos(global);
         }
 
         for (uuid, local_seat) in seat_positions {
@@ -2490,7 +2693,74 @@ impl ControlledContraptionEntity {
     /// `AbstractContraptionEntity.disassemble`: snaps the contraption to the
     /// nearest quarter turn, places all blocks and glue back into `world`,
     /// notifies tracking clients, and removes the entity immediately.
+    /// Controller block position that owns this contraption, if any.
+    #[must_use]
+    pub fn controller_pos(&self) -> Option<BlockPos> {
+        let data = self
+            .data
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if data.disassembled
+            || matches!(
+                data.kind,
+                ContraptionKind::Gantry { .. } | ContraptionKind::Mounted { .. }
+            )
+        {
+            return None;
+        }
+        Some(data.controller_pos)
+    }
+
+    /// Returns this contraption's geometry, local pose, and per-tick rotation
+    /// delta when it should collide as part of a containing sub-level.
+    pub(crate) fn sublevel_physics_snapshot(&self) -> Option<SublevelContraptionSnapshot> {
+        if self.entity.is_removed() {
+            return None;
+        }
+        let data = self
+            .data
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if data.disassembled
+            || data.blocks.is_empty()
+            || matches!(data.kind, ContraptionKind::PropellerBearing)
+        {
+            return None;
+        }
+        let origin = contraption_origin(&data, self.entity.pos.load());
+        let (angle_deg, angle_delta_deg) = if data.kind.is_translating() {
+            (0.0, 0.0)
+        } else if data.stalled {
+            (data.angle, 0.0)
+        } else {
+            let wrapped = (data.angle_delta + 180.0).rem_euclid(360.0) - 180.0;
+            (data.angle, wrapped)
+        };
+        let blocks = data
+            .blocks
+            .iter()
+            .map(|entry| (entry.local_pos, entry.state_id))
+            .collect();
+        Some(SublevelContraptionSnapshot {
+            id: self.entity.entity_id,
+            controller_pos: data.controller_pos,
+            origin,
+            axis: data.rotation_axis,
+            angle_deg,
+            angle_delta_deg,
+            blocks,
+        })
+    }
+
     pub fn disassemble(&self, world: &Arc<World>) {
+        let _ = self.disassemble_inner(world);
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "mirrors Contraption.addBlocksToWorld disassembly sequence"
+    )]
+    fn disassemble_inner(&self, world: &Arc<World>) -> (Vec<Vector3<i32>>, Vec<i32>) {
         let (
             transform,
             blocks,
@@ -2503,13 +2773,14 @@ impl ControlledContraptionEntity {
             anchor,
             seats,
             seat_mapping,
+            stabilized_sub_contraptions,
         ) = {
             let mut data = self
                 .data
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             if data.disassembled {
-                return;
+                return (Vec::new(), Vec::new());
             }
             data.disassembled = true;
             cancel_all_actors(world, &mut data.actors);
@@ -2531,6 +2802,14 @@ impl ControlledContraptionEntity {
                     axis: Axis::Y,
                     rotation: Rotation::None,
                 }
+            } else if matches!(data.kind, ContraptionKind::Stabilized { .. }) {
+                let pos = self.entity.pos.load();
+                let anchor_pos = BlockPos(Vector3::new(
+                    pos.x.floor() as i32,
+                    (pos.y + 0.5).floor() as i32,
+                    pos.z.floor() as i32,
+                ));
+                StructureTransform::from_angle(anchor_pos, Axis::Y, 0.0)
             } else if matches!(data.kind, ContraptionKind::Mounted { .. }) {
                 let pos = self.entity.pos.load();
                 let anchor_pos = BlockPos(Vector3::new(
@@ -2552,6 +2831,7 @@ impl ControlledContraptionEntity {
             let glue = std::mem::take(&mut data.glue);
             let seats = std::mem::take(&mut data.seats);
             let seat_mapping = std::mem::take(&mut data.seat_mapping);
+            let stabilized_sub_contraptions = std::mem::take(&mut data.stabilized_sub_contraptions);
             (
                 transform,
                 blocks,
@@ -2564,6 +2844,7 @@ impl ControlledContraptionEntity {
                 data.anchor,
                 seats,
                 seat_mapping,
+                stabilized_sub_contraptions,
             )
         };
 
@@ -2574,11 +2855,60 @@ impl ControlledContraptionEntity {
             }
             _ => None,
         };
+        let placed: Vec<Vector3<i32>> = blocks
+            .iter()
+            .filter(|entry| {
+                Block::from_state_id(entry.state_id).name != super::cart::MINECART_ANCHOR
+            })
+            .map(|entry| transform.apply_pos(entry.local_pos).0)
+            .collect();
         place_blocks_into_world(world, &blocks, &storages, &tanks, transform, piston_pos);
-        restore_glue(world, &glue, transform);
+        let restored_glue = restore_glue(world, &glue, transform);
+        self.disassemble_stabilized_sub_contraptions(
+            world,
+            transform,
+            &stabilized_sub_contraptions,
+        );
         self.restore_seated_passengers(world, transform, &seats, &seat_mapping);
         self.move_collided_entities_on_disassembly(world, transform, axis, angle);
         world.remove_entity(self);
+        (placed, restored_glue)
+    }
+
+    /// `AbstractContraptionEntity.disassemble`: places each stabilized
+    /// sub-contraption at its transformed bearing anchor before dismounting it.
+    fn disassemble_stabilized_sub_contraptions(
+        &self,
+        world: &Arc<World>,
+        transform: StructureTransform,
+        subs: &[(Uuid, BlockPos, BlockDirection)],
+    ) {
+        if subs.is_empty() {
+            return;
+        }
+        let riders = self
+            .entity
+            .passengers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        for rider in riders {
+            let uuid = rider.get_entity().entity_uuid;
+            let Some(&(_, local_pos, face)) = subs.iter().find(|(id, _, _)| *id == uuid) else {
+                continue;
+            };
+            self.entity
+                .remove_passenger_sync(rider.get_entity().entity_id);
+            let transformed = transform.apply_pos(local_pos.offset(face.to_offset()));
+            rider.get_entity().set_pos(Vector3::new(
+                f64::from(transformed.0.x),
+                f64::from(transformed.0.y),
+                f64::from(transformed.0.z),
+            ));
+            if let Some(sub) = rider.cast_any().downcast_ref::<Self>() {
+                sub.disassemble(world);
+            }
+        }
     }
 
     /// `Contraption.addPassengersToWorld`: re-seats passengers from the
@@ -2885,6 +3215,9 @@ impl ControlledContraptionEntity {
         } else if let ContraptionKind::Mounted {
             initial_orientation,
             ..
+        }
+        | ContraptionKind::Stabilized {
+            facing: initial_orientation,
         } = data.kind
         {
             // `OrientedContraptionEntity.writeAdditional`.
@@ -2894,6 +3227,9 @@ impl ControlledContraptionEntity {
                     "InitialOrientation",
                     super::elevator::enum_name(initial_orientation).to_owned(),
                 );
+            }
+            if spawn && matches!(data.kind, ContraptionKind::Stabilized { .. }) {
+                root.put_float("ForceYaw", data.mounted.yaw);
             }
             root.put_bool("Placed", data.mounted.manually_placed);
             root.put_float("Yaw", data.mounted.yaw);
@@ -2959,6 +3295,10 @@ impl ControlledContraptionEntity {
                 // `MountedContraption.writeNBT`.
                 contraption.put_string("RotationMode", rotation_mode.nbt_name().to_owned());
             }
+            ContraptionKind::Stabilized { facing } => {
+                // `StabilizedContraption.writeNBT`.
+                contraption.put_int("Facing", super::direction_3d(facing));
+            }
             ContraptionKind::Clockwork { hand, offset } => {
                 // `ClockworkContraption.writeNBT` extends `Contraption` directly (not `BearingContraption`).
                 contraption.put_int("facing", super::direction_3d(data.facing));
@@ -3023,6 +3363,7 @@ impl ControlledContraptionEntity {
             glue,
             disabled_actors,
             seat_mapping,
+            stabilized_sub_contraptions,
         } = read_kept(saved, &blocks);
         let (controller_pos, anchor) = (
             controller_pos.unwrap_or_else(|| anchor.unwrap_or(BlockPos(at))),
@@ -3079,6 +3420,9 @@ impl ControlledContraptionEntity {
         if let ContraptionKind::Mounted {
             initial_orientation,
             ..
+        }
+        | ContraptionKind::Stabilized {
+            facing: initial_orientation,
         } = kind
         {
             self.entity.synched_data.set(
@@ -3114,6 +3458,7 @@ impl ControlledContraptionEntity {
             tanks,
             seats,
             seat_mapping,
+            stabilized_sub_contraptions,
             glue,
             bounds,
             sail_blocks,
@@ -3154,6 +3499,7 @@ impl ControlledContraptionEntity {
                 tanks: Vec::new(),
                 seats: Vec::new(),
                 seat_mapping: FxHashMap::default(),
+                stabilized_sub_contraptions: Vec::new(),
                 glue: Vec::new(),
                 bounds: [0.0; 6],
                 sail_blocks: 0,
@@ -3253,7 +3599,20 @@ fn write_kept(contraption: &mut NbtCompound, data: &ContraptionData, spawn: bool
         })
         .collect();
     contraption.put("Passengers", NbtTag::List(passengers));
-    contraption.put("SubContraptions", NbtTag::List(Vec::new()));
+    let sub_contraptions: Vec<NbtTag> = data
+        .stabilized_sub_contraptions
+        .iter()
+        .map(|&(uuid, local_pos, face)| {
+            let mut loc = NbtCompound::new();
+            inventory::write_block_pos(&mut loc, "Pos", local_pos);
+            loc.put_string("Face", super::elevator::enum_name(face).to_owned());
+            let mut c = NbtCompound::new();
+            c.put_uuid("Id", uuid);
+            c.put_compound("Location", loc);
+            NbtTag::Compound(c)
+        })
+        .collect();
+    contraption.put("SubContraptions", NbtTag::List(sub_contraptions));
     contraption.put("CapturedMultiblocks", NbtTag::List(Vec::new()));
     let disabled: Vec<NbtTag> = data
         .disabled_actors
@@ -3372,6 +3731,10 @@ fn write_kept(contraption: &mut NbtCompound, data: &ContraptionData, spawn: bool
 /// `Contraption.readNBT`'s `Type` with what the kind says of itself, and the
 /// `Facing` a bearing's contraption turns about; `propeller` is whether the
 /// entity is Aeronautics' own, which carries a `create:bearing` too.
+#[expect(
+    clippy::too_many_lines,
+    reason = "dispatches all Create contraption NBT types"
+)]
 fn read_kind(
     root: &NbtCompound,
     saved: &NbtCompound,
@@ -3472,6 +3835,13 @@ fn read_kind(
                 initial_orientation,
             ))
         }
+        Some("create:stabilized") => {
+            let facing = saved
+                .get_int("Facing")
+                .and_then(super::direction_from_3d)
+                .unwrap_or(BlockDirection::North);
+            Some((ContraptionKind::Stabilized { facing }, facing))
+        }
         _ => None,
     }
 }
@@ -3486,6 +3856,7 @@ struct Kept {
     glue: Vec<[f64; 6]>,
     disabled_actors: Vec<ItemStack>,
     seat_mapping: FxHashMap<Uuid, usize>,
+    stabilized_sub_contraptions: Vec<(Uuid, BlockPos, BlockDirection)>,
 }
 
 #[expect(clippy::too_many_lines)]
@@ -3599,6 +3970,19 @@ fn read_kept(saved: &NbtCompound, blocks: &[ContraptionBlock]) -> Kept {
             seat_mapping.insert(uuid, idx);
         }
     }
+    let mut stabilized_sub_contraptions = Vec::new();
+    for tag in saved.get_list("SubContraptions").unwrap_or(&[]) {
+        if let Some(comp) = tag.extract_compound()
+            && let Some(uuid) = comp.get_uuid("Id")
+            && let Some(loc) = comp.get_compound("Location")
+            && let Some(pos) = nbt_block_pos(loc, "Pos")
+            && let Some(face) = loc
+                .get_string("Face")
+                .and_then(super::elevator::direction_enum)
+        {
+            stabilized_sub_contraptions.push((uuid, pos, face));
+        }
+    }
     Kept {
         storages,
         tanks,
@@ -3606,6 +3990,7 @@ fn read_kept(saved: &NbtCompound, blocks: &[ContraptionBlock]) -> Kept {
         glue,
         disabled_actors,
         seat_mapping,
+        stabilized_sub_contraptions,
     }
 }
 
@@ -3648,6 +4033,11 @@ impl EntityBase for ControlledContraptionEntity {
         }
         if let ContraptionKind::Mounted { rotation_mode, .. } = kind {
             self.tick_mounted(&world, rotation_mode);
+            self.tick_seats(&world);
+            return;
+        }
+        if matches!(kind, ContraptionKind::Stabilized { .. }) {
+            self.tick_actors(&world);
             self.tick_seats(&world);
             return;
         }
@@ -4917,7 +5307,8 @@ fn place_blocks_into_world(
 }
 
 /// Brings super glue boxes back into the world, turned by `transform`.
-fn restore_glue(world: &Arc<World>, glue: &[[f64; 6]], transform: StructureTransform) {
+fn restore_glue(world: &Arc<World>, glue: &[[f64; 6]], transform: StructureTransform) -> Vec<i32> {
+    let mut ids = Vec::with_capacity(glue.len());
     for &b in glue {
         let c0 = transform.apply_vec(Vector3::new(b[0], b[1], b[2]));
         let c1 = transform.apply_vec(Vector3::new(b[3], b[4], b[5]));
@@ -4929,8 +5320,97 @@ fn restore_glue(world: &Arc<World>, glue: &[[f64; 6]], transform: StructureTrans
             c0.y.max(c1.y).round(),
             c0.z.max(c1.z).round(),
         ];
-        GlueEntity::spawn(world, GlueKind::Super, bounds);
+        if let Some(spawned) = GlueEntity::spawn(world, GlueKind::Super, bounds) {
+            ids.push(spawned.id());
+        }
     }
+    ids
+}
+
+/// Disassembles every live contraption whose controller is in `controllers`.
+///
+/// Mirrors `SimAssemblyHelper.disassembleAndAddCreateContraptions`, returning
+/// all restored block positions and super-glue entity IDs.
+pub fn disassemble_contraptions_at<S: std::hash::BuildHasher>(
+    world: &Arc<World>,
+    controllers: &std::collections::HashSet<BlockPos, S>,
+) -> (Vec<Vector3<i32>>, Vec<i32>) {
+    let targets: Vec<(Arc<dyn EntityBase>, BlockPos)> = world
+        .entities
+        .load()
+        .iter()
+        .filter_map(|entity| {
+            let cce = entity
+                .cast_any()
+                .downcast_ref::<ControlledContraptionEntity>()?;
+            let controller = cce.controller_pos()?;
+            controllers
+                .contains(&controller)
+                .then(|| (Arc::clone(entity), controller))
+        })
+        .collect();
+    let mut placed_blocks = Vec::new();
+    let mut restored_glue = Vec::new();
+    for (entity, controller) in targets {
+        if let Some(cce) = entity
+            .cast_any()
+            .downcast_ref::<ControlledContraptionEntity>()
+        {
+            let (blocks, glue) = cce.disassemble_inner(world);
+            placed_blocks.extend(blocks);
+            restored_glue.extend(glue);
+        }
+        if let Some(be) = world.get_block_entity(&controller) {
+            super::disassemble_controller(world, be.as_ref());
+        }
+    }
+    (placed_blocks, restored_glue)
+}
+
+/// Disassembles running contraptions whose controller sits inside `bounds`.
+///
+/// Mirrors `SimAssemblyHelper.disassembleAndAddCreateContraptions` over a
+/// sub-level's parked plot `bounds` and returns `bounds` expanded to include
+/// every restored block.
+pub fn disassemble_contraptions_in_bounds(world: &Arc<World>, mut bounds: [i32; 6]) -> [i32; 6] {
+    let targets: Vec<(Arc<dyn EntityBase>, BlockPos)> = world
+        .entities
+        .load()
+        .iter()
+        .filter_map(|entity| {
+            let cce = entity
+                .cast_any()
+                .downcast_ref::<ControlledContraptionEntity>()?;
+            let controller = cce.controller_pos()?;
+            let in_bounds = controller.0.x >= bounds[0]
+                && controller.0.x <= bounds[3]
+                && controller.0.y >= bounds[1]
+                && controller.0.y <= bounds[4]
+                && controller.0.z >= bounds[2]
+                && controller.0.z <= bounds[5];
+            in_bounds.then(|| (Arc::clone(entity), controller))
+        })
+        .collect();
+    for (entity, controller) in targets {
+        if let Some(cce) = entity
+            .cast_any()
+            .downcast_ref::<ControlledContraptionEntity>()
+        {
+            let (blocks, _) = cce.disassemble_inner(world);
+            for pos in blocks {
+                bounds[0] = bounds[0].min(pos.x);
+                bounds[1] = bounds[1].min(pos.y);
+                bounds[2] = bounds[2].min(pos.z);
+                bounds[3] = bounds[3].max(pos.x);
+                bounds[4] = bounds[4].max(pos.y);
+                bounds[5] = bounds[5].max(pos.z);
+            }
+        }
+        if let Some(be) = world.get_block_entity(&controller) {
+            super::disassemble_controller(world, be.as_ref());
+        }
+    }
+    bounds
 }
 
 /// `Contraption.writeBlocksCompound` (paletted). A spawn packet carries each
@@ -5022,7 +5502,7 @@ const fn quarter_turn(at: &Vector3<i32>, axis: Axis) -> Vector3<i32> {
 }
 
 /// `NbtUtils.writeBlockState`.
-pub(in crate::mods) fn block_state_to_nbt(id: BlockStateId) -> NbtTag {
+pub(crate) fn block_state_to_nbt(id: BlockStateId) -> NbtTag {
     let block = Block::from_state_id(id);
     let mut comp = NbtCompound::new();
     let name = if block.name.contains(':') {
@@ -5055,7 +5535,7 @@ pub(in crate::mods) fn block_state_to_nbt(id: BlockStateId) -> NbtTag {
 
 /// `NbtUtils.readBlockState`: resolves `Name` and applies known valid
 /// `Properties` without panicking on partial, extra, or unknown keys.
-pub(in crate::mods) fn nbt_to_block_state(nbt: &NbtCompound) -> Option<BlockStateId> {
+pub(crate) fn nbt_to_block_state(nbt: &NbtCompound) -> Option<BlockStateId> {
     let name = nbt.get_string("Name")?;
     let block = Block::from_registry_key(name)
         .or_else(|| name.strip_prefix("minecraft:").and_then(Block::from_name))?;
@@ -5583,10 +6063,23 @@ fn remove_blocks_with_custom(
 fn contraption_origin(data: &ContraptionData, entity_pos: Vector3<f64>) -> Vector3<f64> {
     if data.kind.is_translating() {
         entity_pos
-    } else if matches!(data.kind, ContraptionKind::Mounted { .. }) {
+    } else if matches!(
+        data.kind,
+        ContraptionKind::Mounted { .. } | ContraptionKind::Stabilized { .. }
+    ) {
         Vector3::new(entity_pos.x - 0.5, entity_pos.y, entity_pos.z - 0.5)
     } else {
         data.anchor.0.to_f64()
+    }
+}
+
+/// `Direction.toYRot` for horizontal directions; `0.0` (`SOUTH`) otherwise.
+const fn direction_y_rot(dir: BlockDirection) -> f32 {
+    match dir {
+        BlockDirection::West => 90.0,
+        BlockDirection::North => 180.0,
+        BlockDirection::East => 270.0,
+        _ => 0.0,
     }
 }
 
@@ -6014,6 +6507,7 @@ mod tests {
             tanks: Vec::new(),
             seats: Vec::new(),
             seat_mapping: FxHashMap::default(),
+            stabilized_sub_contraptions: Vec::new(),
             glue: Vec::new(),
             bounds: [0.0; 6],
             sail_blocks: 0,
@@ -6123,6 +6617,7 @@ mod tests {
             tanks: Vec::new(),
             seats: Vec::new(),
             seat_mapping: FxHashMap::default(),
+            stabilized_sub_contraptions: Vec::new(),
             glue: vec![[-1.0, 0.0, -2.0, 2.0, 3.0, 1.0]],
             sail_blocks: 0,
             bounds: [0.0; 6],

@@ -459,14 +459,15 @@ impl TrackedEntity {
     }
 
     /// Starts sending the entity to `player` if that is not already happening.
-    fn pair(&self, player: &Arc<Player>) {
+    /// Returns `true` if `player` was newly paired.
+    fn pair(&self, player: &Arc<Player>) -> bool {
         if self
             .seen_by
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .contains_key(&player.gameprofile.id)
         {
-            return;
+            return false;
         }
         let inserted = self
             .seen_by
@@ -480,6 +481,7 @@ impl TrackedEntity {
             }
             self.add_pairing(player);
         }
+        inserted
     }
 
     /// Pairs a player tracking a sub-level plot containing this entity.
@@ -499,24 +501,11 @@ impl TrackedEntity {
         // Entities parked in a sub-level's plot are shown to the players
         // tracking that sub-level regardless of distance: the client relocates
         // them by the sub-level's pose, and the sub-level streams their chunk.
+        // `enqueue_entity_spawn` bundles the plot-flagged teleport with the
+        // spawn and NeoForge spawn data so Sable relocates the entity before
+        // Flywheel builds its visual.
         crate::world::sublevel::with_parked_entity(|| {
-            self.pair(player);
-            // The add-entity packet alone does not tell a Sable client the
-            // entity belongs to the sub-level; a position packet flagged as
-            // plot coordinates does.
-            let entity = self.entity.get_entity();
-            self.send_to_tracking_players(
-                &CTeleportEntity::new(
-                    VarInt(self.entity_id),
-                    entity.pos.load(),
-                    Vector3::new(0.0, 0.0, 0.0),
-                    entity.yaw.load(),
-                    entity.pitch.load(),
-                    &[],
-                    entity.on_ground.load(Relaxed),
-                ),
-                world,
-            );
+            let _ = self.pair(player);
         });
         true
     }
@@ -1144,10 +1133,20 @@ impl EntityTracker {
             return;
         }
         let chunks: FxHashSet<_> = chunks.iter().copied().collect();
+        self.update_player_matching_chunks(player, world, |chunk| chunks.contains(&chunk));
+    }
+
+    /// Pairs or unpairs entities whose chunk matches `matches` for `player`.
+    pub fn update_player_matching_chunks(
+        &self,
+        player: &Arc<Player>,
+        world: &World,
+        mut matches: impl FnMut(Vector2<i32>) -> bool,
+    ) {
         let entity_id = player.get_entity().entity_id;
         for entry in &self.entity_map {
             if *entry.key() != entity_id
-                && chunks.contains(&entry.value().entity.get_entity().chunk_pos.load())
+                && matches(entry.value().entity.get_entity().chunk_pos.load())
             {
                 entry.value().update_player(player, world);
             }

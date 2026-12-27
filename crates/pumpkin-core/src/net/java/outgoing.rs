@@ -71,6 +71,10 @@ pub enum OutgoingPacket {
         data: Bytes,
         completion: Option<Completion>,
     },
+    /// Multiple packets framed contiguously on the wire (e.g. a vanilla
+    /// `ClientboundBundlePacket` delimited by `CBundleDelimiter`) so
+    /// concurrent senders cannot interleave another packet inside the bundle.
+    Batch(Vec<Bytes>),
     /// End-of-tick barrier (`Connection.flushChannel`).
     Flush,
 }
@@ -102,6 +106,10 @@ impl OutgoingPacket {
         }
     }
 
+    pub const fn batch(data: Vec<Bytes>) -> Self {
+        Self::Batch(data)
+    }
+
     fn ingest(self, flush_request: &mut FlushRequest, packets: &mut VecDeque<FramePacket>) {
         match self {
             Self::Flush => *flush_request = flush_request.merge(FlushRequest::Always),
@@ -112,6 +120,15 @@ impl OutgoingPacket {
                     Some(Completion::Framed(_)) | None => FlushRequest::IfNotSuspended,
                 });
                 packets.push_back(FramePacket { data, completion });
+            }
+            Self::Batch(batch) => {
+                *flush_request = flush_request.merge(FlushRequest::IfNotSuspended);
+                for data in batch {
+                    packets.push_back(FramePacket {
+                        data,
+                        completion: None,
+                    });
+                }
             }
         }
     }
@@ -317,7 +334,7 @@ fn drain_until_barrier(
     let mut disconnected = false;
     match first {
         OutgoingPacket::Flush => flush_request = FlushRequest::Always,
-        data @ OutgoingPacket::Data { .. } => {
+        data @ (OutgoingPacket::Data { .. } | OutgoingPacket::Batch(_)) => {
             data.ingest(&mut flush_request, &mut packets);
             loop {
                 match packet_receiver.try_recv() {
@@ -1108,6 +1125,51 @@ mod tests {
         tx.send(OutgoingPacket::Flush).unwrap();
         tokio::time::sleep(Duration::from_millis(20)).await;
         assert_eq!(flushes.load(Ordering::SeqCst), 2);
+
+        drop(tx);
+        close.cancel();
+        writer.await.unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn batch_frames_all_packets_contiguously_and_tracks_pending_bytes() {
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let writes = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let flushes = Arc::new(AtomicUsize::new(0));
+        let suspend = Arc::new(AtomicBool::new(false));
+        let close = CancellationToken::new();
+        let pending = Arc::new(AtomicUsize::new(4));
+
+        let encoder = TCPNetworkEncoder::new(RecordingWriter {
+            writes: writes.clone(),
+            flushes: flushes.clone(),
+        });
+        let writer = tokio::spawn(run_outgoing_packet_writer(
+            rx,
+            encoder,
+            close.clone(),
+            suspend,
+            pending.clone(),
+            1,
+        ));
+
+        tx.send(OutgoingPacket::batch(vec![
+            Bytes::from_static(&[0x00]),
+            Bytes::from_static(&[0x01]),
+            Bytes::from_static(&[0x19]),
+            Bytes::from_static(&[0x00]),
+        ]))
+        .unwrap();
+        tx.send(OutgoingPacket::Flush).unwrap();
+        tokio::time::sleep(Duration::from_millis(20)).await;
+
+        let written = writes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        let payloads: Vec<u8> = written.chunks(2).map(|frame| frame[1]).collect();
+        assert_eq!(payloads, [0x00, 0x01, 0x19, 0x00]);
+        assert_eq!(pending.load(Ordering::SeqCst), 0);
 
         drop(tx);
         close.cancel();

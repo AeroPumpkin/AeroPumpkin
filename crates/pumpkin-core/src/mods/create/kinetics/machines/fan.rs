@@ -308,9 +308,11 @@ fn cooking_result(world: &World, item: &Item, kind: CookingKind) -> Option<ItemS
 
 fn is_unlit_campfire(block: &Block, state_id: BlockStateId) -> bool {
     block.has_tag(&tag::Block::MINECRAFT_CAMPFIRES)
-        && block
-            .properties(state_id)
-            .is_some_and(|props| props.to_props().contains(&pumpkin_data::Property::Lit(false)))
+        && block.properties(state_id).is_some_and(|props| {
+            props
+                .to_props()
+                .contains(&pumpkin_data::Property::Lit(false))
+        })
 }
 
 /// `FanProcessing.applyProcessing(TransportedItemStack, ...)`.
@@ -1157,6 +1159,23 @@ impl NozzleBlockEntity {
         state.pushing = nbt.get_bool("Pushing").unwrap_or(false);
         drop(state);
         nozzle
+    }
+
+    /// Current effective range and push/pull polarity driven by the attached
+    /// encased fan.
+    #[must_use]
+    pub fn range_and_pushing(&self) -> (f32, bool) {
+        let state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        (state.range, state.pushing)
+    }
+
+    /// This nozzle's block position.
+    #[must_use]
+    pub const fn position(&self) -> BlockPos {
+        self.position
     }
 
     fn sync(&self, world: &Arc<World>) {

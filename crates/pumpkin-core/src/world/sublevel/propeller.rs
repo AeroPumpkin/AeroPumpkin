@@ -10,15 +10,23 @@ use std::sync::Arc;
 
 use pumpkin_sublevel::Thrust;
 use pumpkin_util::math::boundingbox::BoundingBox;
+use pumpkin_util::math::position::BlockPos;
 use pumpkin_util::math::vector3::Vector3;
 
 use super::{SubLevelManager, World, rotate};
 use crate::entity::EntityBase;
 use crate::entity::player::Player;
 use crate::mods::create::contraption::propeller::{AIRFLOW_FRICTION, AIRFLOW_LIFETIME, Propeller};
+use crate::mods::create::kinetics::machines::fan::NozzleBlockEntity;
 
 /// `PropellerActorBehaviour.MAX_ACCELERATION`.
 const MAX_ACCELERATION: f64 = 5.0;
+/// Repulsion force scale per nozzle block against nearby world surfaces/fluids.
+const NOZZLE_FORCE_SCALE: f64 = 45.0;
+/// Maximum surface repulsion reach for a fan nozzle on a sub-level, in blocks.
+const NOZZLE_MAX_REACH: f64 = 8.0;
+/// Ray-march step size when sampling world surfaces around a nozzle.
+const NOZZLE_RAY_STEP: f64 = 0.25;
 
 /// A propeller on a sub-level, as the tick found it: where its block is
 /// in the world, the way it pushes in the world, and the sub-level it
@@ -40,30 +48,102 @@ impl World {
         drop(manager);
         for chunk in &self.block_entities {
             for entity in chunk.value().values() {
-                let Some(propeller) =
+                if let Some(propeller) =
                     crate::mods::create::contraption::propeller::propeller_of(entity)
-                else {
-                    continue;
-                };
-                if !propeller.active() {
-                    continue;
+                {
+                    if !propeller.active() {
+                        continue;
+                    }
+                    let Some(found) = self.found_propeller(propeller) else {
+                        continue;
+                    };
+                    let scaled = self.scaled_thrust(propeller, &found);
+                    thrusts.push(Thrust {
+                        sublevel: found.sublevel,
+                        point: [found.at.x as f32, found.at.y as f32, found.at.z as f32],
+                        force: [
+                            (found.direction.x * scaled) as f32,
+                            (found.direction.y * scaled) as f32,
+                            (found.direction.z * scaled) as f32,
+                        ],
+                    });
+                } else if let Some(nozzle) = entity.as_any().downcast_ref::<NozzleBlockEntity>()
+                    && let Some(thrust) = self.nozzle_thrust(nozzle)
+                {
+                    thrusts.push(thrust);
                 }
-                let Some(found) = self.found_propeller(propeller) else {
-                    continue;
-                };
-                let scaled = self.scaled_thrust(propeller, &found);
-                thrusts.push(Thrust {
-                    sublevel: found.sublevel,
-                    point: [found.at.x as f32, found.at.y as f32, found.at.z as f32],
-                    force: [
-                        (found.direction.x * scaled) as f32,
-                        (found.direction.y * scaled) as f32,
-                        (found.direction.z * scaled) as f32,
-                    ],
-                });
             }
         }
         thrusts
+    }
+
+    /// Surface and fluid repulsion for a `create:nozzle` mounted on a sub-level
+    /// (`KineticScenes::nozzle`): pushes away from nearby solid blocks and
+    /// fluids vertically and horizontally when the attached fan is blowing.
+    fn nozzle_thrust(&self, nozzle: &NozzleBlockEntity) -> Option<Thrust> {
+        let (range, pushing) = nozzle.range_and_pushing();
+        if range <= 0.0 {
+            return None;
+        }
+        let pos = nozzle.position();
+        let (sublevel, at, pressure, body_vel) = {
+            let manager = self.lock_sublevels();
+            let sublevel = manager.containing(&pos)?;
+            let centre = pos.to_centered_f64();
+            let at = manager.parked_to_world(centre).unwrap_or(centre);
+            let pressure = f64::from(manager.air_pressure_at(at.y as f32)).min(1.0);
+            let vel = manager.velocity_of(sublevel).unwrap_or_default();
+            (sublevel, at, pressure, vel)
+        };
+        if pressure <= 0.0 {
+            return None;
+        }
+        let reach = f64::from(range).clamp(1.0, NOZZLE_MAX_REACH);
+        let sign = if pushing { 1.0 } else { -1.0 };
+        let mut total_force = Vector3::default();
+        const DIRS: [Vector3<f64>; 6] = [
+            Vector3::new(0.0, -1.0, 0.0),
+            Vector3::new(0.0, 1.0, 0.0),
+            Vector3::new(1.0, 0.0, 0.0),
+            Vector3::new(-1.0, 0.0, 0.0),
+            Vector3::new(0.0, 0.0, 1.0),
+            Vector3::new(0.0, 0.0, -1.0),
+        ];
+        for dir in DIRS {
+            let mut dist = 0.5;
+            while dist <= reach {
+                let p = at + dir * dist;
+                let bp = BlockPos::new(p.x.floor() as i32, p.y.floor() as i32, p.z.floor() as i32);
+                let state = self.get_block_state(&bp);
+                let is_surface = (!state.is_air()
+                    && state.get_block_collision_shapes().next().is_some())
+                    || !self.get_fluid_and_fluid_state(&bp).1.is_empty;
+                if is_surface {
+                    let falloff = (1.0 - dist / reach).max(0.0);
+                    let push_dir = Vector3::new(-dir.x, -dir.y, -dir.z);
+                    let vel_along = body_vel.dot(&push_dir);
+                    let damp = if pushing {
+                        (1.0 - (vel_along * 0.15).clamp(-0.5, 0.85)).max(0.0)
+                    } else {
+                        1.0
+                    };
+                    let mag =
+                        NOZZLE_FORCE_SCALE * reach * falloff * falloff * pressure * sign * damp;
+                    total_force += push_dir * mag;
+                    break;
+                }
+                dist += NOZZLE_RAY_STEP;
+            }
+        }
+        (total_force.length_squared() > 1e-4).then_some(Thrust {
+            sublevel,
+            point: [at.x as f32, at.y as f32, at.z as f32],
+            force: [
+                total_force.x as f32,
+                total_force.y as f32,
+                total_force.z as f32,
+            ],
+        })
     }
 
     /// Where a propeller stands, and which way it pushes there; `None` in
@@ -89,7 +169,7 @@ impl World {
         let airflow = propeller.airflow(self);
         let scaling = self.airflow_scaling(airflow, found);
         let pressure = f64::from(self.lock_sublevels().air_pressure_at(found.at.y as f32));
-        -propeller.thrust(self) * scaling * pressure.min(1.0)
+        -propeller.thrust(self) * scaling * pressure
     }
 
     /// `getAirflowScaling`: the share of its airflow a sub-level moving

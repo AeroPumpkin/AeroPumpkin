@@ -261,7 +261,13 @@ impl TrackBlockEntity {
             for i in 1..steps {
                 let t = f64::from(i) / f64::from(steps);
                 let p = bez.position_at(t);
-                let bp = BlockPos::new(p.x.floor() as i32, p.y.floor() as i32, p.z.floor() as i32);
+                // Match Create's `BezierConnection.rasterise()` (+3/16 - 4/16) +
+                // `TrackBlockEntity.manageFakeTracksAlong` (`.above(1)`).
+                let bp = BlockPos::new(
+                    p.x.floor() as i32,
+                    (p.y - 0.0625).floor() as i32 + 1,
+                    p.z.floor() as i32,
+                );
                 if bp == bez.be_positions[0] || bp == bez.be_positions[1] {
                     continue;
                 }

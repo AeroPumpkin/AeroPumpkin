@@ -479,7 +479,8 @@ fn day_time(world: &World) -> i32 {
         .level_time
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    i32::try_from(time.time_of_day % DAY).unwrap_or(i32::MAX)
+    // Java stores frozen DayTime as negative in level.dat (`doDaylightCycle=false`).
+    i32::try_from(time.time_of_day.unsigned_abs() % (DAY as u64)).unwrap_or(i32::MAX)
 }
 
 /// The sign of `facing` along its axis: `Direction.AxisDirection.getStep`.
@@ -534,9 +535,22 @@ pub(super) fn attach(
     }
 }
 
+pub(super) fn disassemble_for_sublevel(world: &Arc<World>, entity: &dyn BlockEntity) {
+    if let Some(bearing) = entity
+        .as_any()
+        .downcast_ref::<ClockworkBearingBlockEntity>()
+    {
+        bearing.disassemble(world);
+    }
+}
+
 impl KineticEntity for ClockworkBearingBlockEntity {
     fn kinetic(&self) -> &KineticCell {
         &self.kinetic
+    }
+
+    fn stress_impact(&self, _world: &Arc<World>, _entity: &Arc<dyn BlockEntity>) -> f32 {
+        4.0
     }
 
     /// `onSpeedChanged`: the hands assemble or disassemble next tick.
@@ -557,7 +571,9 @@ impl BlockEntity for ClockworkBearingBlockEntity {
         }
         if self.assemble_next_tick.swap(false, Ordering::Relaxed) {
             if !self.running() {
-                self.assemble(world);
+                if !world.is_in_assembling_region(&self.position) {
+                    self.assemble(world);
+                }
                 return;
             }
             // A running clock is taken down once its network stands still.

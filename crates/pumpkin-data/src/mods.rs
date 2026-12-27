@@ -665,6 +665,56 @@ pub fn entity_has_tag(entity_type: &EntityType, tag: &str) -> bool {
     })
 }
 
+/// Returns the installed profile's modded tags (`tag_name -> member ids`) for
+/// `key`, or an empty list if no mod profile is installed or it defines no
+/// tags for that registry.
+#[cfg(feature = "tag")]
+#[must_use]
+pub fn registry_tags(key: crate::tag::RegistryKey) -> Vec<(&'static str, Vec<u16>)> {
+    let Some(modded) = MODDED.get() else {
+        return Vec::new();
+    };
+    match key {
+        #[cfg(feature = "block")]
+        crate::tag::RegistryKey::Block => modded
+            .block_tags
+            .iter()
+            .map(|(&name, ids)| (name, ids.iter().map(|id| id.as_u16()).collect()))
+            .collect(),
+        #[cfg(feature = "item")]
+        crate::tag::RegistryKey::Item => modded
+            .item_tags
+            .iter()
+            .map(|(&name, ids)| (name, ids.to_vec()))
+            .collect(),
+        #[cfg(feature = "entity_type")]
+        crate::tag::RegistryKey::EntityType => modded
+            .entity_tags
+            .iter()
+            .map(|(&name, ids)| (name, ids.to_vec()))
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// Whether the installed profile adds at least one tag to `key`.
+#[cfg(feature = "tag")]
+#[must_use]
+pub fn has_registry_tags(key: crate::tag::RegistryKey) -> bool {
+    let Some(modded) = MODDED.get() else {
+        return false;
+    };
+    match key {
+        #[cfg(feature = "block")]
+        crate::tag::RegistryKey::Block => !modded.block_tags.is_empty(),
+        #[cfg(feature = "item")]
+        crate::tag::RegistryKey::Item => !modded.item_tags.is_empty(),
+        #[cfg(feature = "entity_type")]
+        crate::tag::RegistryKey::EntityType => !modded.entity_tags.is_empty(),
+        _ => false,
+    }
+}
+
 // A block nobody has a profile for: one stand-in state per state id, and
 // one stand-in block per state, so that ids stay distinct and come back
 // out unchanged. They are made on first use and never freed.

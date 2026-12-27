@@ -18,7 +18,7 @@ use rustc_hash::FxHashSet;
 use super::chassis;
 use super::{facing_of, movement_necessary};
 use crate::mods::create::kinetics::belt;
-use crate::mods::glue::{GlueBox, glue_boxes};
+use crate::mods::glue::{GlueBox, GlueKind, glue_boxes};
 use crate::world::World;
 use crate::world::sublevel::attachment;
 
@@ -29,13 +29,14 @@ const MAX_ROPE_LENGTH: i32 = 256;
 /// `CKinetics.maxPistonPoles`: the most extension poles a mechanical piston may carry.
 pub const MAX_PISTON_POLES: i32 = 64;
 
-/// What a search found: the contraption's blocks, the glue entities that
-/// held them together, and the seats among them, in world coordinates.
+/// Blocks, glue, seats, and inner stabilized bearings gathered by a search.
 #[derive(Debug, Default)]
 pub struct Gathered {
     pub blocks: Vec<Vector3<i32>>,
     pub glue: Vec<i32>,
     pub seats: Vec<Vector3<i32>>,
+    /// `(bearing_world_pos, bearing_facing)` for `Contraption.pendingSubContraptions`.
+    pub stabilized_bearings: Vec<(Vector3<i32>, BlockDirection)>,
 }
 
 /// What `PistonContraption.assemble` gathered: the pre-collected poles/head
@@ -104,6 +105,25 @@ pub fn search(
     search_ignoring(world, anchor, anchoring, &FxHashSet::default())
 }
 
+/// `BearingContraption.assemble` for a mechanical or windmill bearing.
+///
+/// Splits out parallel inner `create:mechanical_bearing` sub-contraptions as
+/// `StabilizedContraption`s (`Contraption.moveBearing`).
+pub fn search_bearing(
+    world: &Arc<World>,
+    anchor: Vector3<i32>,
+    anchoring: Vector3<i32>,
+    outer_facing: BlockDirection,
+) -> Result<Option<Gathered>, String> {
+    search_with_anchoring(
+        world,
+        anchor,
+        Anchoring::Single(anchoring),
+        &FxHashSet::default(),
+        Some(outer_facing),
+    )
+}
+
 /// The same, leaving the blocks in `ignore` where they are: a clockwork
 /// bearing's minute hand does not take its hour hand's blocks
 /// (`ClockworkContraption.moveBlock` over `ignoreBlocks`).
@@ -113,7 +133,7 @@ pub fn search_ignoring<H: std::hash::BuildHasher>(
     anchoring: Vector3<i32>,
     ignore: &HashSet<Vector3<i32>, H>,
 ) -> Result<Option<Gathered>, String> {
-    search_with_anchoring(world, anchor, Anchoring::Single(anchoring), ignore)
+    search_with_anchoring(world, anchor, Anchoring::Single(anchoring), ignore, None)
 }
 
 /// `PulleyContraption.assemble`: gathers the structure hanging under `anchor`,
@@ -130,7 +150,7 @@ pub fn search_pulley(
         y_min: anchor.0.y + 1,
         y_max: anchor.0.y + initial_offset + 1,
     };
-    search_with_anchoring(world, anchor.0, anchoring, &FxHashSet::default())
+    search_with_anchoring(world, anchor.0, anchoring, &FxHashSet::default(), None)
 }
 
 /// `GantryContraption.assemble`: gathers the carriage at `carriage_pos` and
@@ -146,6 +166,7 @@ pub fn search_gantry(
         carriage_pos.0,
         Anchoring::Single(shaft_pos.0),
         &FxHashSet::default(),
+        None,
     )
 }
 
@@ -160,7 +181,17 @@ pub fn search_mounted(
         assembler_pos.up().0,
         Anchoring::Single(assembler_pos.0),
         &FxHashSet::default(),
+        None,
     )
+}
+
+/// Create's `SuperGlueEntity` boxes only; Create contraptions never follow
+/// Simulated's `simulated:honey_glue`.
+fn super_glue_boxes(world: &World) -> Vec<GlueBox> {
+    glue_boxes(world)
+        .into_iter()
+        .filter(|glue| glue.kind == GlueKind::Super)
+        .collect()
 }
 
 /// `PistonContraption.assemble`: collects front/back extension poles and head,
@@ -277,12 +308,14 @@ pub fn search_piston(
 
     let mut search = Search {
         world,
+        anchor: anchor.0,
+        stabilize_facing: None,
         anchoring: Anchoring::Piston {
             piston_pos: piston_pos.0,
             orientation,
             extension_length,
         },
-        glue: glue_boxes(world),
+        glue: super_glue_boxes(world),
         frontier: VecDeque::new(),
         visited: FxHashSet::default(),
         ignore: FxHashSet::default(),
@@ -363,6 +396,7 @@ fn search_with_anchoring<H: std::hash::BuildHasher>(
     anchor: Vector3<i32>,
     anchoring: Anchoring,
     ignore: &HashSet<Vector3<i32>, H>,
+    stabilize_facing: Option<BlockDirection>,
 ) -> Result<Option<Gathered>, String> {
     let anchor_pos = BlockPos(anchor);
     if !world.is_in_build_limit(anchor_pos) {
@@ -373,8 +407,10 @@ fn search_with_anchoring<H: std::hash::BuildHasher>(
     }
     let mut search = Search {
         world,
+        anchor,
+        stabilize_facing,
         anchoring,
-        glue: glue_boxes(world),
+        glue: super_glue_boxes(world),
         frontier: VecDeque::new(),
         visited: FxHashSet::default(),
         ignore: ignore.iter().copied().collect(),
@@ -399,6 +435,10 @@ fn search_with_anchoring<H: std::hash::BuildHasher>(
 /// those `visited`, and what it has `gathered` so far.
 struct Search<'a> {
     world: &'a Arc<World>,
+    anchor: Vector3<i32>,
+    /// Outer bearing's facing when gathering a `BearingContraption`, used to
+    /// decide `BearingContraption.canBeStabilized` for inner mechanical bearings.
+    stabilize_facing: Option<BlockDirection>,
     /// The controller / anchoring blocks, which the contraption never takes.
     anchoring: Anchoring,
     glue: Vec<GlueBox>,
@@ -497,11 +537,27 @@ impl Search<'_> {
         if let Some(towards) = attachment::chest_half(block, state) {
             self.queue(pos.offset(towards.to_offset()).0);
         }
-        if is_bearing(block) {
-            // `moveBearing`: the block in front of a bearing within the
-            // contraption comes along. One turning the same way as the
-            // assembling bearing would be a contraption of its own in Create,
-            // staying level on this one; not here, it turns with the rest.
+        if block.name == "create:mechanical_bearing" {
+            // `Contraption.moveBearing` + `BearingContraption.canBeStabilized`:
+            // an inner mechanical bearing sharing the outer bearing's axis
+            // spawns a stabilized sub-contraption instead of turning rigidly.
+            let Some(towards) = facing else {
+                return Err(format!(
+                    "{} at {}, {}, {} has no facing",
+                    block.name, pos.0.x, pos.0.y, pos.0.z
+                ));
+            };
+            let local = pos.0 - self.anchor;
+            let can_stabilize = self.stabilize_facing.is_some_and(|outer| {
+                !(towards.opposite() == outer && local == Vector3::new(0, 0, 0))
+                    && towards.to_axis() == outer.to_axis()
+            });
+            if can_stabilize {
+                self.gathered.stabilized_bearings.push((pos.0, towards));
+            } else {
+                self.queue(pos.offset(towards.to_offset()).0);
+            }
+        } else if is_bearing(block) {
             let Some(towards) = facing else {
                 return Err(format!(
                     "{} at {}, {}, {} has no facing",

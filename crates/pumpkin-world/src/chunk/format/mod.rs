@@ -429,10 +429,14 @@ impl ChunkData {
             .or_else(|| root_tag.get_list("LiquidTicks"))
         {
             for tag in list {
-                if let pumpkin_nbt::tag::NbtTag::Compound(compound) = tag
-                    && let Some(tick) = parse_scheduled_tick::<&'static Fluid>(compound)
-                {
-                    fluid_ticks.push(tick);
+                if let pumpkin_nbt::tag::NbtTag::Compound(compound) = tag {
+                    if let Some(tick) = parse_scheduled_tick::<&'static Fluid>(compound) {
+                        fluid_ticks.push(tick);
+                    } else if let Some(tick) = parse_scheduled_tick::<&'static Block>(compound) {
+                        // Modded fluids (e.g. aeronautics:levitite_blend) are driven via
+                        // BlockBehaviour::on_scheduled_tick; preserve their saved fluid_ticks.
+                        block_ticks.push(tick);
+                    }
                 }
             }
         }

@@ -593,9 +593,11 @@ pub(crate) fn extra_position(position: &BlockPos) -> BlockPos {
 }
 
 /// Whether `position` keys an `ExtraKinetics` block's second cell.
+/// Uses `EXTRA_Y / 2` so negative world Y coordinates (e.g. Y = -64..-1) stay
+/// classified as extra after adding `EXTRA_Y`.
 #[must_use]
 pub(crate) const fn is_extra(position: &BlockPos) -> bool {
-    position.0.y >= EXTRA_Y
+    position.0.y >= EXTRA_Y / 2
 }
 
 /// The block a kinetic cell's key stands for: itself, or for a second cell
@@ -1068,6 +1070,27 @@ fn validate_kinetics(world: &Arc<World>, entity: &Arc<dyn BlockEntity>) {
     } else if data.speed != 0.0 && !is_source(entity, world) {
         set_speed(entity, 0.0);
     }
+}
+
+/// Re-evaluates a block entity's `stress_impact` in its current kinetic network
+/// (e.g. after a propeller bearing or borehead bearing assembles/disassembles).
+pub(in crate::mods) fn refresh_stress(world: &Arc<World>, position: &BlockPos) {
+    let Some(entity) = at(world, position) else {
+        return;
+    };
+    let Some(kinetic_ent) = of(&entity) else {
+        return;
+    };
+    let Some(network) = data(&entity).network else {
+        return;
+    };
+    let impact = kinetic_ent.stress_impact(world, &entity);
+    let mut kinetics = world
+        .kinetics
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    kinetics.update_stress_for(world, &entity, network, impact);
+    kinetics.update_network(world, network);
 }
 
 /// `GeneratingKineticBlockEntity.updateGeneratedRotation`.

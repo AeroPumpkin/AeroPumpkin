@@ -1,6 +1,6 @@
 use pumpkin_protocol::java::client::play::{
-    CChunkBatchEnd, CChunkBatchStart, CPlayDisconnect, CTeleportEntity, CUpdateEntityPos,
-    CUpdateEntityPosRot,
+    CBundleDelimiter, CChunkBatchEnd, CChunkBatchStart, CPlayDisconnect, CTeleportEntity,
+    CUpdateEntityPos, CUpdateEntityPosRot,
 };
 use pumpkin_world::level::SyncChunk;
 use std::net::SocketAddr;
@@ -516,6 +516,95 @@ impl JavaClient {
             return;
         };
         self.queue_outgoing(OutgoingPacket::normal(packet_data), packet_len);
+    }
+
+    /// Sends `members` wrapped in a vanilla `ClientboundBundlePacket`
+    /// (`CBundleDelimiter` before and after) as one atomic queue entry so no
+    /// concurrent sender can interleave a packet inside the bundle.
+    pub fn try_enqueue_bundle(&self, members: Vec<Bytes>) {
+        if members.is_empty() || self.close_token.is_cancelled() {
+            return;
+        }
+        if members.len() == 1 {
+            if let Some(single) = members.into_iter().next() {
+                self.try_enqueue_packet_data(single);
+            }
+            return;
+        }
+        let Ok(delimiter) = self.serialize_packet(&CBundleDelimiter) else {
+            return;
+        };
+        let Some(delimiter) = self.translate_outgoing(delimiter) else {
+            return;
+        };
+        let mut transformed = Vec::with_capacity(members.len() + 2);
+        transformed.push(delimiter.clone());
+        for member in members {
+            let Some(member) = self.translate_outgoing(member) else {
+                continue;
+            };
+            transformed.push(self.sable_entity_packet_tail(member));
+        }
+        if transformed.len() <= 2 {
+            if let Some(single) = transformed.into_iter().nth(1) {
+                let len = single.len();
+                let prev = self.pending_bytes.fetch_add(len, Ordering::AcqRel);
+                if prev.saturating_add(len) > MAX_PENDING_BYTES {
+                    decrement_pending_bytes(&self.pending_bytes, len);
+                    if !self.close_token.is_cancelled() {
+                        warn!(
+                            "Client {} outbound packet buffer overflow ({} bytes > {} bytes). Closing connection.",
+                            self.id,
+                            prev.saturating_add(len),
+                            MAX_PENDING_BYTES
+                        );
+                        self.close();
+                    }
+                    return;
+                }
+                self.queue_outgoing(OutgoingPacket::normal(single), len);
+            }
+            return;
+        }
+        transformed.push(delimiter);
+        let total_len: usize = transformed.iter().map(Bytes::len).sum();
+        let prev_bytes = self.pending_bytes.fetch_add(total_len, Ordering::AcqRel);
+        let new_bytes = prev_bytes.saturating_add(total_len);
+        if new_bytes > MAX_PENDING_BYTES {
+            decrement_pending_bytes(&self.pending_bytes, total_len);
+            if !self.close_token.is_cancelled() {
+                warn!(
+                    "Client {} outbound packet buffer overflow ({} bytes > {} bytes). Closing connection.",
+                    self.id, new_bytes, MAX_PENDING_BYTES
+                );
+                self.close();
+            }
+            return;
+        }
+        self.queue_outgoing(OutgoingPacket::batch(transformed), total_len);
+    }
+
+    /// Sends an entity's spawn packets (spawn + optional `NeoForge` complex
+    /// spawn payload + initial metadata). When pairing an entity parked in a
+    /// Sable sub-level plot, appends the plot-flagged `CTeleportEntity` into
+    /// the same bundle so the client receives spawn data and plot relocation
+    /// atomically before Flywheel builds the entity's visual.
+    pub fn enqueue_entity_spawn(&self, entity: &crate::entity::Entity, mut packets: Vec<Bytes>) {
+        if crate::world::sublevel::sending_parked_entity() {
+            let teleport = CTeleportEntity::new(
+                VarInt(entity.entity_id),
+                entity.pos.load(),
+                pumpkin_util::math::vector3::Vector3::new(0.0, 0.0, 0.0),
+                entity.yaw.load(),
+                entity.pitch.load(),
+                &[],
+                entity.on_ground.load(Ordering::Relaxed),
+            );
+            if let Ok(tp_data) = self.serialize_packet(&teleport) {
+                packets.push(tp_data);
+            }
+        }
+        self.try_enqueue_bundle(packets);
     }
 
     /// `false` once the writer is gone. Then the connection is closed.

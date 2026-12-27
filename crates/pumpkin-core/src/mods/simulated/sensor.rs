@@ -744,6 +744,14 @@ struct GimbalData {
     primary: i32,
     /// `ScrollValue2`: where the ring across it stops.
     secondary: i32,
+    /// `ScrollValue`: default scroll value tag written by Simulated.
+    scroll_value: i32,
+    /// `Angle1..3` / `Vel1..3`: Euler ring angles & angular velocities.
+    angles: [f32; 3],
+    vels: [f32; 3],
+    /// `x_angle` / `zz_angle`: smoothed client ring angles.
+    x_angle: f64,
+    zz_angle: f64,
 }
 
 /// Simulated's `GimbalSensorBlockEntity`.
@@ -762,6 +770,11 @@ impl GimbalSensorBlockEntity {
                 powers: [0; 6],
                 primary: 45,
                 secondary: 45,
+                scroll_value: 0,
+                angles: [0.0; 3],
+                vels: [0.0; 3],
+                x_angle: 0.0,
+                zz_angle: 0.0,
             }),
         }
     }
@@ -815,8 +828,17 @@ impl BlockEntity for GimbalSensorBlockEntity {
             );
         }
         nbt.put_compound("Powers", powers);
+        nbt.put_int("ScrollValue", data.scroll_value);
         nbt.put_int("ScrollValue1", data.primary);
         nbt.put_int("ScrollValue2", data.secondary);
+        nbt.put_float("Angle1", data.angles[0]);
+        nbt.put_float("Angle2", data.angles[1]);
+        nbt.put_float("Angle3", data.angles[2]);
+        nbt.put_float("Vel1", data.vels[0]);
+        nbt.put_float("Vel2", data.vels[1]);
+        nbt.put_float("Vel3", data.vels[2]);
+        nbt.put_double("x_angle", data.x_angle);
+        nbt.put_double("zz_angle", data.zz_angle);
     }
 
     /// `read`.
@@ -832,8 +854,21 @@ impl BlockEntity for GimbalSensorBlockEntity {
                     powers.get_int(side_name(side)).unwrap_or(0).clamp(0, 15) as u8;
             }
         }
+        data.scroll_value = nbt.get_int("ScrollValue").unwrap_or(0);
         data.primary = nbt.get_int("ScrollValue1").unwrap_or(45);
         data.secondary = nbt.get_int("ScrollValue2").unwrap_or(45);
+        data.angles = [
+            nbt.get_float("Angle1").unwrap_or(0.0),
+            nbt.get_float("Angle2").unwrap_or(0.0),
+            nbt.get_float("Angle3").unwrap_or(0.0),
+        ];
+        data.vels = [
+            nbt.get_float("Vel1").unwrap_or(0.0),
+            nbt.get_float("Vel2").unwrap_or(0.0),
+            nbt.get_float("Vel3").unwrap_or(0.0),
+        ];
+        data.x_angle = nbt.get_double("x_angle").unwrap_or(0.0);
+        data.zz_angle = nbt.get_double("zz_angle").unwrap_or(0.0);
         drop(data);
         sensor
     }

@@ -21,6 +21,7 @@ pub(crate) mod propeller;
 pub(crate) mod rope;
 pub mod sable;
 mod spring;
+mod storage;
 mod swivel;
 mod wheel;
 
@@ -691,6 +692,36 @@ fn placed_block(local: [f64; 3], turn: Turn) -> [f64; 3] {
     })
 }
 
+/// Whether `chunk` lies inside the plotyard slot `plot`.
+const fn chunk_in_plot(chunk: Vector2<i32>, plot: Vector2<i32>) -> bool {
+    (chunk.x >> PLOT_LOG_SIZE) == (PLOTYARD_ORIGIN + plot.x)
+        && (chunk.y >> PLOT_LOG_SIZE) == (PLOTYARD_ORIGIN + plot.y)
+}
+
+/// Maps a glue entity's parked AABB back into world space using the same
+/// quarter-turn and pivot translation as the blocks it holds.
+fn unparked_glue_bounds(bounds: [f64; 6], pivot: [f64; 3], pose: [f64; 3], turn: Turn) -> [f64; 6] {
+    let lands = |corner: [f64; 3]| {
+        let local = [
+            corner[0] - pivot[0],
+            corner[1] - pivot[1],
+            corner[2] - pivot[2],
+        ];
+        let turned = placed(local, turn);
+        std::array::from_fn::<f64, 3, _>(|axis| (pose[axis] + turned[axis]).round())
+    };
+    let from = lands([bounds[0], bounds[1], bounds[2]]);
+    let to = lands([bounds[3], bounds[4], bounds[5]]);
+    [
+        from[0].min(to[0]),
+        from[1].min(to[1]),
+        from[2].min(to[2]),
+        from[0].max(to[0]),
+        from[1].max(to[1]),
+        from[2].max(to[2]),
+    ]
+}
+
 pub struct SubLevelManager {
     physics: pumpkin_sublevel::SubLevelSystem,
     levels: Vec<SubLevel>,
@@ -726,6 +757,12 @@ pub struct SubLevelManager {
     pending_seeds: FxHashMap<u32, Vec<([i32; 3], f32)>>,
     /// The merges the merging glues asked for, laid out next tick.
     merges: Vec<merging_glue::MergeRequest>,
+    /// Sub-levels read from `<world>/sublevels/*.slvls` waiting for async plot
+    /// chunk loading on the first server tick.
+    pending_disk_loads: Vec<(u32, storage::DiskSubLevel)>,
+    /// Backup snapshots of sub-levels whose async disk restore has not finished
+    /// yet, so an immediate save cannot drop them.
+    pending_disk_snapshots: FxHashMap<u32, storage::DiskSubLevel>,
 }
 
 /// How many ticks a player's word that they hold a handle counts for:
@@ -777,7 +814,72 @@ impl SubLevelManager {
             staff_news: StaffNews::default(),
             pending_seeds: FxHashMap::default(),
             merges: Vec::new(),
+            pending_disk_loads: Vec::new(),
+            pending_disk_snapshots: FxHashMap::default(),
         }
+    }
+
+    /// Loads persisted Sable sub-levels from `<dim_root>/sublevels/*.slvls`
+    /// into this manager; their parked chunks and block entities are hydrated
+    /// asynchronously on the first [`World::tick_sublevels`].
+    pub fn load_from_disk(&mut self, dim_root: &std::path::Path, min_y: i32) {
+        let records = storage::read_all(dim_root, min_y);
+        if records.is_empty() {
+            return;
+        }
+        let count = records.len();
+        for rec in records {
+            let corner = Vector2::new(
+                (PLOTYARD_ORIGIN + rec.plot.x) << PLOT_LOG_SIZE,
+                (PLOTYARD_ORIGIN + rec.plot.y) << PLOT_LOG_SIZE,
+            );
+            let center = Vector2::new(
+                corner.x + (1 << (PLOT_LOG_SIZE - 1)),
+                corner.y + (1 << (PLOT_LOG_SIZE - 1)),
+            );
+            let anchor = plot_center_block(center);
+            let pivot = Vector3::new(
+                rec.pose.rotation_point[0],
+                rec.pose.rotation_point[1],
+                rec.pose.rotation_point[2],
+            );
+            let from_anchor = pivot - anchor.to_f64();
+            let id = self.physics.spawn([
+                rec.pose.position[0] as f32,
+                rec.pose.position[1] as f32,
+                rec.pose.position[2] as f32,
+            ]);
+            self.physics
+                .set_body_pose(id, rec.pose.position, rec.pose.orientation);
+            self.physics
+                .set_velocities(id, rec.linear_velocity, rec.angular_velocity);
+            self.levels.push(SubLevel {
+                id,
+                uuid: rec.uuid,
+                plot: rec.plot,
+                chunk: center,
+                chunks: rec.chunks.clone(),
+                pivot,
+                from_anchor,
+                bounds: rec.bounds,
+                ready: false,
+                last_pose: rec.pose,
+                previous_pose: rec.pose,
+                networked_pose: sable::Pose::default(),
+                stop_sent: false,
+                tracking: FxHashSet::default(),
+                surroundings_chunks: Vec::new(),
+                source: None,
+                disassembling: None,
+                root: None,
+                splitting: false,
+                split_from: None,
+                turn: None,
+            });
+            self.pending_disk_snapshots.insert(id, rec.clone());
+            self.pending_disk_loads.push((id, rec));
+        }
+        info!("queued {count} Sable sub-levels from disk");
     }
 
     /// Simulated's `HandleBlockEntity.startGrabbingServer`: `player` holds
@@ -1231,6 +1333,18 @@ impl SubLevelManager {
             .collect()
     }
 
+    /// Whether `pos` lies inside a world region currently being copied into a
+    /// sub-level plot.
+    #[must_use]
+    pub fn is_in_assembling_region(&self, pos: &BlockPos) -> bool {
+        let block = [pos.0.x, pos.0.y, pos.0.z];
+        self.levels.iter().any(|level| {
+            level.source.is_some_and(|region| {
+                (0..3).all(|axis| block[axis] >= region[0][axis] && block[axis] <= region[1][axis])
+            })
+        })
+    }
+
     /// Shrinks sub-level `id`'s bounds to the blocks actually parked in its
     /// plot and re-derives its content chunks, as Sable's per-chunk tight
     /// boxes do. Called once the copy finished, before the sub-level is
@@ -1487,6 +1601,25 @@ impl SubLevelManager {
             .iter()
             .find(|level| level.id == id)
             .map(|level| level.chunks.clone())
+    }
+
+    /// Parked plot chunks of every ready sub-level, kept in `World::active_chunks`
+    /// so block entities and parked contraption entities inside sub-levels tick.
+    #[must_use]
+    pub fn active_plot_chunks(&self) -> Vec<Vector2<i32>> {
+        self.levels
+            .iter()
+            .filter(|level| level.ready)
+            .flat_map(|level| level.chunks.iter().copied())
+            .collect()
+    }
+
+    /// Whether `chunk` belongs to any ready sub-level's parked plot.
+    #[must_use]
+    pub fn is_active_plot_chunk(&self, chunk: Vector2<i32>) -> bool {
+        self.levels
+            .iter()
+            .any(|level| level.ready && level.chunks.contains(&chunk))
     }
 
     /// The plot-local block bounds of sub-level `id`.
@@ -1973,10 +2106,7 @@ impl SubLevelManager {
             return false;
         }
         self.levels.iter().any(|level| {
-            level.ready
-                && level.tracking.contains(&player)
-                && (chunk.x >> PLOT_LOG_SIZE) == (PLOTYARD_ORIGIN + level.plot.x)
-                && (chunk.y >> PLOT_LOG_SIZE) == (PLOTYARD_ORIGIN + level.plot.y)
+            level.ready && level.tracking.contains(&player) && chunk_in_plot(chunk, level.plot)
         })
     }
 
@@ -2005,8 +2135,14 @@ impl SubLevelManager {
     }
 
     /// Syncs every client to the bodies after a step. Runs from the world
-    /// tick, before the entity tracker.
-    pub fn sync(&mut self, world: &Arc<World>, bodies: &[BodySnapshot]) {
+    /// tick, before the entity tracker. Returns `(player_uuid, plot)` pairs
+    /// whose tracking state changed so the caller can pair or unpair parked
+    /// entities after releasing the sub-level lock.
+    pub fn sync(
+        &mut self,
+        world: &Arc<World>,
+        bodies: &[BodySnapshot],
+    ) -> Vec<(Uuid, Vector2<i32>)> {
         self.tick = self.tick.wrapping_add(1);
         let ms_since_last = self.note_send_time();
 
@@ -2015,9 +2151,10 @@ impl SubLevelManager {
         }
         self.punch_cooldowns.retain(|_, left| *left > 0);
         let players: Vec<Arc<Player>> = world.players.load().to_vec();
-        self.update_tracking(world, bodies, &players);
+        let tracking_changes = self.update_tracking(world, bodies, &players);
         self.send_movement(bodies, &players, ms_since_last);
         self.send_plot_changes(&players);
+        tracking_changes
     }
 
     /// Tells the players tracking a sub-level of its parked blocks that
@@ -2068,7 +2205,13 @@ impl SubLevelManager {
     /// Records every body's pose, then starts tracking for players that came
     /// into range (with a full sync) and ends it for players that left.
     /// Sable clients only: they are the ones that understand the protocol.
-    fn update_tracking(&mut self, world: &World, bodies: &[BodySnapshot], players: &[Arc<Player>]) {
+    /// Returns `(player_uuid, plot)` pairs that started or stopped tracking.
+    fn update_tracking(
+        &mut self,
+        world: &World,
+        bodies: &[BodySnapshot],
+        players: &[Arc<Player>],
+    ) -> Vec<(Uuid, Vector2<i32>)> {
         // A reconnecting player keeps their uuid, but the new client has no
         // sub-levels: forget them so they get a fresh full sync instead of
         // snapshots for sub-levels they never tracked.
@@ -2080,6 +2223,7 @@ impl SubLevelManager {
 
         let mut syncs: Vec<(u32, Uuid)> = Vec::new();
         let mut untracks: Vec<(i64, Uuid)> = Vec::new();
+        let mut tracking_changes: Vec<(Uuid, Vector2<i32>)> = Vec::new();
         // Where each sub-level's record lies, so a body finds its own in one
         // lookup however many sub-levels there are.
         let at_of: FxHashMap<u32, usize> = self
@@ -2104,9 +2248,11 @@ impl SubLevelManager {
                 if within && !level.tracking.contains(&uuid) {
                     level.tracking.insert(uuid);
                     syncs.push((level.id, uuid));
+                    tracking_changes.push((uuid, level.plot));
                 } else if !within && level.tracking.contains(&uuid) {
                     level.tracking.remove(&uuid);
                     untracks.push((level.plot_long(), uuid));
+                    tracking_changes.push((uuid, level.plot));
                 }
             }
         }
@@ -2147,6 +2293,7 @@ impl SubLevelManager {
                 level.split_from = None;
             }
         }
+        tracking_changes
     }
 
     /// Sable's per-tick movement updates: a snapshot bundle per tracking
@@ -2226,24 +2373,26 @@ impl SubLevelManager {
     }
 
     /// Tells players the sub-level is gone, lets its terrain go, then
-    /// removes it.
-    pub fn remove_and_notify(&mut self, world: &World, id: u32) -> bool {
+    /// removes it. Returns the removed plot and previously tracking players so
+    /// the caller can unpair parked entities after releasing the lock.
+    pub fn remove_and_notify(
+        &mut self,
+        world: &World,
+        id: u32,
+    ) -> Option<(Vector2<i32>, Vec<Uuid>)> {
         let tracking = self.tracking_players(id);
-        let Some(plot) = self
+        let (plot, plot_long) = self
             .levels
             .iter()
             .find(|level| level.id == id)
-            .map(SubLevel::plot_long)
-        else {
-            return false;
-        };
+            .map(|level| (level.plot, level.plot_long()))?;
         let players = world.players.load();
         for uuid in &tracking {
             if let Some(player) = players.iter().find(|player| player.gameprofile.id == *uuid) {
                 send_payload(
                     player,
                     sable::STOP_TRACKING,
-                    &encode(sable::encode_plot_ref(plot)),
+                    &encode(sable::encode_plot_ref(plot_long)),
                 );
             }
         }
@@ -2255,6 +2404,9 @@ impl SubLevelManager {
         // Its plot, and the chunks a disassembly under way kept: nobody
         // needs them loaded for it any more.
         if let Some(level) = self.levels.iter().find(|level| level.id == id) {
+            if level.ready {
+                let _ = world.level.mark_chunks_as_not_watched(&level.chunks);
+            }
             for chunk in level
                 .chunks
                 .iter()
@@ -2263,7 +2415,7 @@ impl SubLevelManager {
                 unticket_chunk(&world.level, *chunk);
             }
         }
-        self.remove(id)
+        self.remove(id).then_some((plot, tracking))
     }
 }
 
@@ -2585,6 +2737,65 @@ pub(crate) fn rotate(quaternion: [f32; 4], vector: Vector3<f64>) -> Vector3<f64>
     vector.add(&(twice * w)).add(&axis.cross(&twice))
 }
 
+/// Turns `vector` by the inverse (conjugate) of unit quaternion `(x, y, z, w)`.
+pub(crate) fn rotate_inverse(quaternion: [f32; 4], vector: Vector3<f64>) -> Vector3<f64> {
+    let [x, y, z, w] = quaternion;
+    rotate([-x, -y, -z, w], vector)
+}
+
+/// Converts a contraption's local `(pos, state_id)` blocks into solid physics
+/// boxes centered on the contraption's anchor block.
+fn contraption_boxes(blocks: &[(BlockPos, BlockStateId)]) -> Vec<pumpkin_sublevel::ContraptionBox> {
+    let mut boxes = Vec::new();
+    for &(local_pos, state_id) in blocks {
+        let state = pumpkin_data::BlockState::from_id(state_id);
+        if state.is_air() {
+            continue;
+        }
+        let block = Block::from_state_id(state_id);
+        let voxel = aero::block_voxel([0, 0, 0], block, state, 0);
+        let lx = local_pos.0.x as f32;
+        let ly = local_pos.0.y as f32;
+        let lz = local_pos.0.z as f32;
+        match voxel.shape {
+            pumpkin_sublevel::VoxelShape::Cube => {
+                boxes.push(pumpkin_sublevel::ContraptionBox {
+                    centre: [lx, ly, lz],
+                    half_extents: [0.5, 0.5, 0.5],
+                    mass: voxel.mass,
+                    friction: voxel.material.friction,
+                    restitution: voxel.material.restitution,
+                });
+            }
+            pumpkin_sublevel::VoxelShape::Boxes(sub_boxes) => {
+                let count = sub_boxes.len().max(1) as f32;
+                let part_mass = voxel.mass / count;
+                for b in &sub_boxes {
+                    let hx = (b[3] - b[0]) * 0.5;
+                    let hy = (b[4] - b[1]) * 0.5;
+                    let hz = (b[5] - b[2]) * 0.5;
+                    if hx <= 1e-4 || hy <= 1e-4 || hz <= 1e-4 {
+                        continue;
+                    }
+                    boxes.push(pumpkin_sublevel::ContraptionBox {
+                        centre: [
+                            (b[0] + b[3]).mul_add(0.5, lx - 0.5),
+                            (b[1] + b[4]).mul_add(0.5, ly - 0.5),
+                            (b[2] + b[5]).mul_add(0.5, lz - 0.5),
+                        ],
+                        half_extents: [hx, hy, hz],
+                        mass: part_mass,
+                        friction: voxel.material.friction,
+                        restitution: voxel.material.restitution,
+                    });
+                }
+            }
+            pumpkin_sublevel::VoxelShape::None => {}
+        }
+    }
+    boxes
+}
+
 impl World {
     pub(crate) fn lock_sublevels(&self) -> std::sync::MutexGuard<'_, SubLevelManager> {
         self.sublevels
@@ -2655,10 +2866,85 @@ impl World {
             },
         );
         manager.mark_ready(id);
+        let ready_chunks = manager.chunks_of(id).unwrap_or_default();
+        drop(manager);
+        self.level.mark_chunks_as_newly_watched(&ready_chunks);
         info!(
             "sublevel {id} ready at plot chunk ({}, {})",
             chunk.x, chunk.y
         );
+    }
+
+    /// Collects active Create contraptions residing inside sub-level plots so
+    /// their blocks collide with the world and spinning wheels drive their
+    /// parent sub-levels.
+    fn mounted_contraptions(&self) -> Vec<pumpkin_sublevel::MountedContraption> {
+        if !self
+            .has_sublevels
+            .load(std::sync::atomic::Ordering::Relaxed)
+        {
+            return Vec::new();
+        }
+        let snapshots: Vec<_> = self
+            .entities
+            .load()
+            .iter()
+            .filter_map(|entity| {
+                entity
+                    .cast_any()
+                    .downcast_ref::<crate::mods::create::contraption::entity::ControlledContraptionEntity>()?
+                    .sublevel_physics_snapshot()
+            })
+            .collect();
+        if snapshots.is_empty() {
+            return Vec::new();
+        }
+        let manager = self.lock_sublevels();
+        let mut mounted = Vec::with_capacity(snapshots.len());
+        for snap in snapshots {
+            let origin_block = BlockPos(snap.origin.floor_to_i32());
+            let Some(sublevel) = manager
+                .containing(&snap.controller_pos)
+                .or_else(|| manager.containing(&origin_block))
+            else {
+                continue;
+            };
+            let Some(pivot) = manager.pivot_of(sublevel) else {
+                continue;
+            };
+            let boxes = contraption_boxes(&snap.blocks);
+            if boxes.is_empty() {
+                continue;
+            }
+            let local_anchor = [
+                (snap.origin.x + 0.5 - pivot.x) as f32,
+                (snap.origin.y + 0.5 - pivot.y) as f32,
+                (snap.origin.z + 0.5 - pivot.z) as f32,
+            ];
+            let (sin, cos) = (snap.angle_deg.to_radians() * 0.5).sin_cos();
+            let omega = snap.angle_delta_deg.to_radians() / pumpkin_sublevel::TICK_DT;
+            let (local_rotation, local_angvel) = match snap.axis {
+                pumpkin_data::block_properties::Axis::X => {
+                    ([sin, 0.0, 0.0, cos], [omega, 0.0, 0.0])
+                }
+                pumpkin_data::block_properties::Axis::Y => {
+                    ([0.0, sin, 0.0, cos], [0.0, omega, 0.0])
+                }
+                pumpkin_data::block_properties::Axis::Z => {
+                    ([0.0, 0.0, sin, cos], [0.0, 0.0, omega])
+                }
+            };
+            mounted.push(pumpkin_sublevel::MountedContraption {
+                id: snap.id,
+                sublevel,
+                local_anchor,
+                local_rotation,
+                local_angvel,
+                local_linvel: [0.0; 3],
+                boxes,
+            });
+        }
+        mounted
     }
 
     /// Steps sub-levels and syncs every client: sub-levels whose blocks were
@@ -2667,6 +2953,7 @@ impl World {
     /// sub-levels pull on them, and what the bodies hit is dealt with by
     /// [`World::handle_impacts`].
     pub fn tick_sublevels(self: &Arc<Self>) {
+        self.start_pending_disk_sublevels();
         let springs = self.spring_links();
         let magnets = self.magnet_pairs();
         let thrusts = self.propeller_thrusts();
@@ -2674,6 +2961,7 @@ impl World {
         let swivels = self.swivel_links();
         let docking = self.docking_tick();
         let ropes = self.rope_strands();
+        let contraptions = self.mounted_contraptions();
         self.push_propeller_air();
         self.tick_wheel_mounts();
         let (dirty, requests, step, news, laid) = {
@@ -2694,6 +2982,7 @@ impl World {
             manager.set_springs(&springs.links);
             manager.physics.set_magnets(&magnets);
             manager.physics.set_thrusts(&thrusts);
+            manager.physics.set_contraptions(&contraptions);
             manager.physics.set_merges(&merges);
             manager.physics.set_swivels(&swivels);
             manager.physics.set_dock_pairs(&docking.pairs);
@@ -2728,7 +3017,18 @@ impl World {
         }
         self.handle_impacts(&step.impacts);
         springs.stepped(&step.snapping);
-        self.lock_sublevels().sync(self, &step.bodies);
+        let tracking_changes = self.lock_sublevels().sync(self, &step.bodies);
+        if !tracking_changes.is_empty() {
+            let players = self.players.load();
+            for (uuid, plot) in tracking_changes {
+                if let Some(player) = players.iter().find(|player| player.gameprofile.id == uuid) {
+                    self.entity_tracker
+                        .update_player_matching_chunks(player, self, |chunk| {
+                            chunk_in_plot(chunk, plot)
+                        });
+                }
+            }
+        }
         self.ropes_stepped(&ropes);
         self.step_disassemblies();
         self.tell_staff_news(news);
@@ -3118,9 +3418,220 @@ impl World {
         }
     }
 
+    /// Starts async hydration for any Sable sub-levels queued from disk in
+    /// [`World::load`].
+    fn start_pending_disk_sublevels(self: &Arc<Self>) {
+        let pending = {
+            let mut manager = self.lock_sublevels();
+            if manager.pending_disk_loads.is_empty() {
+                return;
+            }
+            std::mem::take(&mut manager.pending_disk_loads)
+        };
+        let world = Arc::clone(self);
+        tokio::spawn(async move {
+            world.hydrate_disk_sublevels(pending).await;
+        });
+    }
+
+    async fn hydrate_disk_sublevels(self: Arc<Self>, pending: Vec<(u32, storage::DiskSubLevel)>) {
+        let flags = BlockFlags::SKIP_BLOCK_ADDED_CALLBACK | BlockFlags::UPDATE_KNOWN_SHAPE;
+        let mut hydrated = 0usize;
+        for (id, rec) in pending {
+            if !self.await_chunks(&rec.chunks).await {
+                warn!("sublevel {id}: timed out loading plot chunks from disk");
+                continue;
+            }
+            for &chunk in &rec.chunks {
+                self.clear_parked_chunk(chunk);
+            }
+            for &(pos, state) in &rec.blocks {
+                if self.is_in_build_limit(pos) {
+                    self.set_block_state(&pos, state, flags);
+                }
+            }
+            for be_nbt in &rec.block_entities {
+                let pos = BlockPos::new(
+                    be_nbt.get_int("x").unwrap_or(0),
+                    be_nbt.get_int("y").unwrap_or(0),
+                    be_nbt.get_int("z").unwrap_or(0),
+                );
+                if let Some(restored) = block_entity_from_nbt(be_nbt) {
+                    self.add_block_entity(Arc::clone(&restored));
+                    self.add_block_entity_nbt(pos, be_nbt);
+                    crate::mods::create::kinetics::reset(&self, &pos);
+                }
+            }
+            let Some((anchor, from_anchor)) = ({
+                let manager = self.lock_sublevels();
+                manager
+                    .chunk_of(id)
+                    .zip(manager.from_anchor_of(id))
+                    .map(|(chunk, offset)| (plot_center_block(chunk), offset))
+            }) else {
+                continue;
+            };
+            let pivot_offset = [
+                from_anchor.x as f32,
+                from_anchor.y as f32,
+                from_anchor.z as f32,
+            ];
+            if let Some(voxels) = self.content_from_plot(id, anchor) {
+                let mut manager = self.lock_sublevels();
+                manager.tighten_bounds(id, rec.bounds);
+                manager.set_content(
+                    id,
+                    Content {
+                        pivot_offset,
+                        voxels,
+                    },
+                );
+                manager
+                    .physics
+                    .set_body_pose(id, rec.pose.position, rec.pose.orientation);
+                manager
+                    .physics
+                    .set_velocities(id, rec.linear_velocity, rec.angular_velocity);
+                manager.pending_disk_snapshots.remove(&id);
+                manager.mark_ready(id);
+                drop(manager);
+                // Mark plot chunks watched so parked entities (`create:super_glue`,
+                // `create:stationary_contraption`) in `entities/*.mca` activate and
+                // remain live while this sub-level exists.
+                self.level.mark_chunks_as_newly_watched(&rec.chunks);
+                hydrated += 1;
+            }
+        }
+        info!("hydrated {hydrated} Sable sub-levels from disk");
+    }
+
+    /// Saves every active Sable sub-level in this world to
+    /// `<dim_root>/sublevels/*.slvls` and `*.slvlr`.
+    pub fn save_sublevels(&self) {
+        let (live_meta, pending_records): (
+            Vec<(
+                u32,
+                Uuid,
+                Vector2<i32>,
+                [i32; 6],
+                Vec<Vector2<i32>>,
+                sable::Pose,
+                [f32; 3],
+                [f32; 3],
+            )>,
+            Vec<storage::DiskSubLevel>,
+        ) = {
+            let manager = self.lock_sublevels();
+            if manager.levels.is_empty() && manager.pending_disk_snapshots.is_empty() {
+                let dir = self.level.level_folder.dim_folder.join("sublevels");
+                if !dir.exists() {
+                    return;
+                }
+            }
+            let snaps: FxHashMap<u32, BodySnapshot> = manager
+                .physics
+                .snapshots()
+                .into_iter()
+                .map(|b| (b.id, b))
+                .collect();
+            let mut live = Vec::new();
+            let mut pending = Vec::new();
+            for level in &manager.levels {
+                if level.ready {
+                    let (pose, lin, ang) =
+                        snaps
+                            .get(&level.id)
+                            .map_or((level.last_pose, [0.0; 3], [0.0; 3]), |b| {
+                                (
+                                    pose_from_body(b, &level.pivot),
+                                    b.linear_velocity,
+                                    b.angular_velocity,
+                                )
+                            });
+                    live.push((
+                        level.id,
+                        level.uuid,
+                        level.plot,
+                        level.bounds,
+                        level.chunks.clone(),
+                        pose,
+                        lin,
+                        ang,
+                    ));
+                } else if let Some(backup) = manager.pending_disk_snapshots.get(&level.id) {
+                    pending.push(backup.clone());
+                }
+            }
+            (live, pending)
+        };
+
+        let air_id = Block::AIR.default_state.id;
+        let mut records = pending_records;
+        for (_, uuid, plot, bounds, chunks, pose, linear_velocity, angular_velocity) in live_meta {
+            let mut blocks = Vec::new();
+            let mut block_entities = Vec::new();
+            for x in bounds[0]..=bounds[3] {
+                for y in bounds[1]..=bounds[4] {
+                    for z in bounds[2]..=bounds[5] {
+                        let pos = BlockPos::new(x, y, z);
+                        let state = self.get_block_state_id(&pos);
+                        if state == air_id {
+                            continue;
+                        }
+                        blocks.push((pos, state));
+                        if let Some(be) = self.get_block_entity(&pos) {
+                            let mut nbt = NbtCompound::new();
+                            be.write_internal(&mut nbt);
+                            block_entities.push(nbt);
+                        }
+                    }
+                }
+            }
+            if blocks.is_empty() {
+                continue;
+            }
+            records.push(storage::DiskSubLevel {
+                uuid,
+                plot,
+                pose,
+                linear_velocity,
+                angular_velocity,
+                bounds,
+                chunks,
+                blocks,
+                block_entities,
+            });
+        }
+
+        storage::write_all(&self.level.level_folder.dim_folder, self.min_y, &records);
+    }
+
+    /// Whether `pos` lies inside a region currently being copied into a new
+    /// sub-level plot. Contraption bearings skip auto-assembly while their
+    /// blocks are being transferred so they cannot consume blocks or glue
+    /// before [`Self::copy_region_into_plot`] reads them.
+    #[must_use]
+    pub fn is_in_assembling_region(&self, pos: &BlockPos) -> bool {
+        self.lock_sublevels().is_in_assembling_region(pos)
+    }
+
     /// Removes a sub-level, telling every client that tracked it.
     pub fn remove_sublevel(&self, id: u32) -> bool {
-        self.lock_sublevels().remove_and_notify(self, id)
+        let Some((plot, tracking)) = self.lock_sublevels().remove_and_notify(self, id) else {
+            return false;
+        };
+        if !tracking.is_empty() {
+            let players = self.players.load();
+            for uuid in tracking {
+                if let Some(player) = players.iter().find(|player| player.gameprofile.id == uuid) {
+                    self.entity_tracker
+                        .update_player_matching_chunks(player, self, |chunk| {
+                            chunk_in_plot(chunk, plot)
+                        });
+                }
+            }
+        }
+        true
     }
 
     /// Places an armor stand on a sub-level's platform. It keeps its parked
@@ -3200,7 +3711,24 @@ impl World {
     /// touches, up to [`MAX_ASSEMBLE_BLOCKS`]. The glue that held it
     /// together goes along. Returns the sub-level id.
     pub fn assemble_connected(self: &Arc<Self>, start: Vector3<i32>) -> Result<u32, String> {
-        let (blocks, glue) = self.gathered(start, None, false)?;
+        let (mut blocks, mut glue) = self.gathered(start, None, false)?;
+        let mut include: FxHashSet<BlockPos> = blocks.iter().copied().map(BlockPos).collect();
+        // `SimAssemblyHelper.disassembleAndAddCreateContraptions`: disassemble
+        // any running Create contraptions (e.g. bearing wheels, propellers,
+        // windmills) owned by blocks in this sub-level so their blocks and
+        // super-glue move into the plot instead of being orphaned.
+        let (extra_blocks, extra_glue) =
+            crate::mods::create::contraption::entity::disassemble_contraptions_at(self, &include);
+        for pos in extra_blocks {
+            if include.insert(BlockPos(pos)) {
+                blocks.push(pos);
+            }
+        }
+        for id in extra_glue {
+            if !glue.contains(&id) {
+                glue.push(id);
+            }
+        }
         let (mut min, mut max) = (blocks[0], blocks[0]);
         for block in &blocks {
             min.x = min.x.min(block.x);
@@ -3210,7 +3738,6 @@ impl World {
             max.y = max.y.max(block.y);
             max.z = max.z.max(block.z);
         }
-        let include: FxHashSet<BlockPos> = blocks.iter().copied().map(BlockPos).collect();
         self.assemble_region(min, max, Some(include), glue)
     }
 
@@ -3221,6 +3748,7 @@ impl World {
     /// moved is left out, unless it is the one the contraption is gathered
     /// around. The `anchor` block stays where it is, whatever holds it: a
     /// bearing gathering what stands in front of it.
+    #[expect(clippy::too_many_lines)]
     pub(super) fn gathered(
         self: &Arc<Self>,
         start: Vector3<i32>,
@@ -3297,24 +3825,43 @@ impl World {
                 used.extend(fresh);
                 frontier.push_back(front.0);
             }
+            // `SimBlockMovementChecks.registerDefaultAdditionalBlocks` and
+            // `SimAssemblyContraption.moveBlock`: bearings (including
+            // mechanical/windmill/clockwork/propeller/borehead), belts,
+            // pulleys, pistons, gantries, stickers, chassis, bogeys, and
+            // cart assemblers pull their attached blocks into the frontier.
+            self.push_sublevel_additional_blocks(&pos, block, state, &seen, &mut frontier);
             for offset in ASSEMBLY_NEIGHBOURS {
                 let next = BlockPos(at + offset);
-                if seen.contains(&next) || Some(next.0) == anchor {
+                if Some(next.0) == anchor {
                     continue;
                 }
+                let already_seen = seen.contains(&next);
                 let (next_block, next_state) = self.get_block_and_state(&next);
-                if !attachment::movement_allowed(next_block, next_state) {
+                if next_state.is_air() || !attachment::movement_allowed(next_block, next_state) {
                     continue;
                 }
-                let mut holding = glue.iter().filter(|glue| glue.holds(pos, next)).peekable();
+                let mut holding = glue
+                    .iter()
+                    .filter(|g| {
+                        !(ignore_enclosing_glue
+                            && g.kind == GlueKind::Honey
+                            && anchor.is_some_and(|a| g.contains(BlockPos(a))))
+                            && g.holds(pos, next)
+                    })
+                    .peekable();
                 if holding.peek().is_some() {
                     for entity_id in holding.map(|glue| glue.entity_id) {
                         if !used.contains(&entity_id) {
                             used.push(entity_id);
                         }
                     }
-                    frontier.push_back(next.0);
-                } else if attachment::takes(block, state, next_block, next_state, offset) {
+                    if !already_seen {
+                        frontier.push_back(next.0);
+                    }
+                } else if !already_seen
+                    && attachment::takes(block, state, next_block, next_state, offset)
+                {
                     frontier.push_back(next.0);
                 }
             }
@@ -3329,6 +3876,249 @@ impl World {
             return Err("there is nothing to assemble".to_owned());
         }
         Ok((blocks, used))
+    }
+
+    /// `SimBlockMovementChecks.registerDefaultAdditionalBlocks` +
+    /// `SimAssemblyContraption.moveBlock` special expansions: adds blocks
+    /// structurally linked to `pos` (such as the wheel hub in front of a
+    /// `create:mechanical_bearing`) to `frontier`.
+    #[expect(clippy::too_many_lines)]
+    fn push_sublevel_additional_blocks(
+        self: &Arc<Self>,
+        pos: &BlockPos,
+        block: &Block,
+        state: &pumpkin_data::BlockState,
+        seen: &FxHashSet<BlockPos>,
+        frontier: &mut VecDeque<Vector3<i32>>,
+    ) {
+        let mut push = |target: BlockPos| {
+            if !seen.contains(&target) {
+                frontier.push_back(target.0);
+            }
+        };
+        let facing = crate::mods::create::contraption::facing_of(state.id);
+
+        // BearingBlock (mechanical, windmill, clockwork, propeller, borehead):
+        // always pulls the block in front of the bearing so wheels/blades
+        // glued with slime glue come along into the sub-level.
+        if matches!(
+            block.name,
+            "create:mechanical_bearing"
+                | "create:windmill_bearing"
+                | "create:clockwork_bearing"
+                | "aeronautics:propeller_bearing"
+                | "aeronautics:gyroscopic_propeller_bearing"
+                | "offroad:borehead_bearing"
+        ) && let Some(towards) = facing
+        {
+            push(pos.offset(towards.to_offset()));
+        }
+
+        // AbstractChassisBlock (`SimAssemblyContraption.moveChassis`).
+        if matches!(
+            block.name,
+            "create:linear_chassis" | "create:secondary_linear_chassis" | "create:radial_chassis"
+        ) && let Some(entity) = self.get_block_entity(pos)
+            && let Some(chassis) = entity
+                .as_any()
+                .downcast_ref::<crate::mods::create::contraption::chassis::ChassisBlockEntity>(
+            )
+        {
+            let axis = pumpkin_data::mods::state_prop(state.id, "axis");
+            for side in BlockDirection::all() {
+                let next = pos.offset(side.to_offset());
+                if seen.contains(&next) || !self.chunk_loaded(next.0) {
+                    continue;
+                }
+                let (next_block, next_state) = self.get_block_and_state(&next);
+                let next_axis = pumpkin_data::mods::state_prop(next_state.id, "axis");
+                let joined = if block.name == "create:radial_chassis" {
+                    next_block.name == "create:radial_chassis" && axis == next_axis
+                } else {
+                    matches!(
+                        next_block.name,
+                        "create:linear_chassis" | "create:secondary_linear_chassis"
+                    ) && next_block == block
+                        && axis == next_axis
+                };
+                if joined {
+                    push(next);
+                }
+            }
+            for included in chassis.included_block_positions(self, pos, state, block) {
+                push(BlockPos(included));
+            }
+        }
+
+        // AbstractBogeyBlock sticky sides.
+        if matches!(block.name, "create:small_bogey" | "create:large_bogey") {
+            let dirs = if pumpkin_data::mods::state_prop(state.id, "axis") == Some("x") {
+                [BlockDirection::East, BlockDirection::West]
+            } else {
+                [BlockDirection::South, BlockDirection::North]
+            };
+            for dir in dirs {
+                push(pos.offset(dir.to_offset()));
+            }
+        }
+
+        // Cart assembler underneath attaches itself.
+        let below = pos.down();
+        if !seen.contains(&below) && self.get_block(&below).name == "create:cart_assembler" {
+            push(below);
+        }
+
+        // Belt segments.
+        if block.name == "create:belt" {
+            for forward in [true, false] {
+                if let Some(next) =
+                    crate::mods::create::kinetics::belt::next_segment_position(self, pos, forward)
+                {
+                    push(next);
+                }
+            }
+        }
+
+        // Rope pulley column + attached block below.
+        if block.name == "create:rope_pulley" {
+            let mut rope = *pos;
+            for _ in 0..=256 {
+                rope = rope.down();
+                if !self.chunk_loaded(rope.0) {
+                    break;
+                }
+                let rope_block = self.get_block(&rope);
+                push(rope);
+                if rope_block.name != "create:rope" && rope_block.name != "create:pulley_magnet" {
+                    break;
+                }
+            }
+        }
+
+        // Extended sticker.
+        if block.name == "create:sticker"
+            && pumpkin_data::mods::state_prop(state.id, "extended") == Some("true")
+            && let Some(towards) = facing
+        {
+            let attached = pos.offset(towards.to_offset());
+            let (attached_block, attached_state) = self.get_block_and_state(&attached);
+            if !attachment::not_supportive(attached_block, attached_state, towards.opposite()) {
+                push(attached);
+            }
+        }
+
+        // Mechanical piston / poles / head.
+        if matches!(
+            block.name,
+            "create:mechanical_piston" | "create:sticky_mechanical_piston"
+        ) && let Some(towards) = facing
+        {
+            let piston_state = pumpkin_data::mods::state_prop(state.id, "state");
+            if piston_state != Some("moving") {
+                let behind = pos.offset(towards.opposite().to_offset());
+                let (pole_block, pole_state) = self.get_block_and_state(&behind);
+                if pole_block.name == "create:piston_extension_pole"
+                    && crate::mods::create::contraption::facing_of(pole_state.id)
+                        .is_some_and(|f| f.to_axis() == towards.to_axis())
+                {
+                    push(behind);
+                }
+                if piston_state == Some("extended")
+                    || block.name == "create:sticky_mechanical_piston"
+                {
+                    push(pos.offset(towards.to_offset()));
+                }
+            }
+        }
+        if block.name == "create:piston_extension_pole"
+            && let Some(towards) = facing
+        {
+            for side in [towards, towards.opposite()] {
+                let next = pos.offset(side.to_offset());
+                let (next_block, next_state) = self.get_block_and_state(&next);
+                let next_facing = crate::mods::create::contraption::facing_of(next_state.id);
+                let aligned = next_facing.is_some_and(|f| f.to_axis() == side.to_axis());
+                if (aligned
+                    && matches!(
+                        next_block.name,
+                        "create:piston_extension_pole" | "create:mechanical_piston_head"
+                    ))
+                    || (matches!(
+                        next_block.name,
+                        "create:mechanical_piston" | "create:sticky_mechanical_piston"
+                    ) && (next_facing == Some(side)
+                        || (next_facing == Some(side.opposite())
+                            && pumpkin_data::mods::state_prop(next_state.id, "state")
+                                == Some("extended"))))
+                {
+                    push(next);
+                }
+            }
+        }
+        if block.name == "create:mechanical_piston_head"
+            && let Some(towards) = facing
+        {
+            let behind = pos.offset(towards.opposite().to_offset());
+            let (behind_block, behind_state) = self.get_block_and_state(&behind);
+            let behind_facing = crate::mods::create::contraption::facing_of(behind_state.id);
+            if (behind_block.name == "create:piston_extension_pole"
+                && behind_facing.is_some_and(|f| f.to_axis() == towards.to_axis()))
+                || (matches!(
+                    behind_block.name,
+                    "create:mechanical_piston" | "create:sticky_mechanical_piston"
+                ) && behind_facing == Some(towards)
+                    && pumpkin_data::mods::state_prop(behind_state.id, "state") == Some("extended"))
+            {
+                push(behind);
+            }
+            if pumpkin_data::mods::state_prop(state.id, "type") == Some("sticky") {
+                push(pos.offset(towards.to_offset()));
+            }
+        }
+
+        // Gantry carriage & shaft.
+        if block.name == "create:gantry_carriage"
+            && let Some(towards) = facing
+        {
+            push(pos.offset(towards.to_offset()));
+            let along_first =
+                pumpkin_data::mods::state_prop(state.id, "axis_along_first") == Some("true");
+            let shaft_axis =
+                crate::mods::create::kinetics::rotation::axis_across(towards, along_first);
+            for side in BlockDirection::all() {
+                if side.to_axis() != shaft_axis {
+                    continue;
+                }
+                let next = pos.offset(side.to_offset());
+                let (next_block, next_state) = self.get_block_and_state(&next);
+                if next_block.name == "create:gantry_shaft"
+                    && crate::mods::create::contraption::facing_of(next_state.id)
+                        .is_some_and(|f| f.to_axis() == shaft_axis)
+                {
+                    push(next);
+                }
+            }
+        }
+        if block.name == "create:gantry_shaft"
+            && let Some(towards) = facing
+        {
+            for side in BlockDirection::all() {
+                let next = pos.offset(side.to_offset());
+                let (next_block, next_state) = self.get_block_and_state(&next);
+                if side.to_axis() == towards.to_axis() {
+                    if next_block.name == "create:gantry_shaft"
+                        && crate::mods::create::contraption::facing_of(next_state.id)
+                            == Some(towards)
+                    {
+                        push(next);
+                    }
+                } else if next_block.name == "create:gantry_carriage"
+                    && crate::mods::create::contraption::facing_of(next_state.id) == Some(side)
+                {
+                    push(next);
+                }
+            }
+        }
     }
 
     /// Whether the chunk holding `pos` is loaded.
@@ -3545,6 +4335,9 @@ impl World {
                 },
             );
             manager.mark_ready(id);
+            let ready_chunks = manager.chunks_of(id).unwrap_or_default();
+            drop(manager);
+            self.level.mark_chunks_as_newly_watched(&ready_chunks);
         }
         info!(
             "sublevel {id} assembled from region ({}, {}, {})..({}, {}, {})",
@@ -3812,9 +4605,11 @@ impl World {
         );
         manager.physics.inherit_velocity(old, new);
         manager.mark_ready(new);
+        let ready_chunks = manager.chunks_of(new).unwrap_or_default();
         manager.end_split(old);
         manager.note_rescan(old);
         drop(manager);
+        self.level.mark_chunks_as_newly_watched(&ready_chunks);
         info!("sublevel {new} split off sublevel {old}");
     }
 
@@ -4157,32 +4952,15 @@ impl World {
             if (0..3).any(outside) {
                 continue;
             }
-            let lands = |corner: [f64; 3]| {
-                std::array::from_fn::<f64, 3, _>(|axis| {
-                    let local = [
-                        corner[0] - pivot[0],
-                        corner[1] - pivot[1],
-                        corner[2] - pivot[2],
-                    ];
-                    (pose[axis] + placed_block(local, turn)[axis]).floor()
-                })
-            };
-            let from = lands([min_x, min_y, min_z]);
-            let to = lands([max_x, max_y, max_z]);
+            let bounds = unparked_glue_bounds(
+                [min_x, min_y, min_z, max_x, max_y, max_z],
+                pivot,
+                pose,
+                turn,
+            );
             let kind = glue.kind();
             glue.remove();
-            GlueEntity::spawn(
-                self,
-                kind,
-                [
-                    from[0].min(to[0]),
-                    from[1].min(to[1]),
-                    from[2].min(to[2]),
-                    from[0].max(to[0]),
-                    from[1].max(to[1]),
-                    from[2].max(to[2]),
-                ],
-            );
+            GlueEntity::spawn(self, kind, bounds);
         }
     }
 
@@ -4712,6 +5490,13 @@ impl World {
             pose.rotation_point[2],
         ];
         let pose = placed_pivot(pose.position, from_anchor, turn);
+        // `SimAssemblyHelper.disassembleSubLevel`: disassemble any running
+        // Create contraptions (wheels, propellers, windmills) inside the plot
+        // before copying blocks back so they return cleanly instead of
+        // remaining orphaned in the deleted plot.
+        let bounds = crate::mods::create::contraption::entity::disassemble_contraptions_in_bounds(
+            &self, bounds,
+        );
 
         // A parked block lands where the client renders it: turned by the
         // quarter turn and moved by the pose.
@@ -5496,5 +6281,65 @@ mod tests {
             ),
             [-0.5, -0.5, 0.5]
         );
+    }
+
+    #[test]
+    fn unparked_glue_bounds_match_turned_blocks() {
+        // A glue box wrapping a set of blocks must still wrap the exact same
+        // blocks after quarter-turning around either an odd (half-block) or
+        // even (integer) pivot.
+        let cases = [
+            ([100.5, 64.5, 200.5], [10.5, 70.5, 20.5]),
+            ([100.0, 64.0, 200.0], [10.0, 70.0, 20.0]),
+        ];
+        let min_block = [100, 64, 200];
+        let max_block = [102, 65, 201];
+        let glue = [
+            f64::from(min_block[0]),
+            f64::from(min_block[1]),
+            f64::from(min_block[2]),
+            f64::from(max_block[0] + 1),
+            f64::from(max_block[1] + 1),
+            f64::from(max_block[2] + 1),
+        ];
+        for (pivot, pose) in cases {
+            for axis in [Axis::X, Axis::Y, Axis::Z] {
+                for turns in 0..4u8 {
+                    let turn = Turn { axis, turns };
+                    let mut exp_min = [i32::MAX; 3];
+                    let mut exp_max = [i32::MIN; 3];
+                    for x in min_block[0]..=max_block[0] {
+                        for y in min_block[1]..=max_block[1] {
+                            for z in min_block[2]..=max_block[2] {
+                                let local = [
+                                    f64::from(x) - pivot[0],
+                                    f64::from(y) - pivot[1],
+                                    f64::from(z) - pivot[2],
+                                ];
+                                let landed = placed_block(local, turn);
+                                for a in 0..3 {
+                                    let b = (pose[a] + landed[a]).floor() as i32;
+                                    exp_min[a] = exp_min[a].min(b);
+                                    exp_max[a] = exp_max[a].max(b + 1);
+                                }
+                            }
+                        }
+                    }
+                    let expected = [
+                        f64::from(exp_min[0]),
+                        f64::from(exp_min[1]),
+                        f64::from(exp_min[2]),
+                        f64::from(exp_max[0]),
+                        f64::from(exp_max[1]),
+                        f64::from(exp_max[2]),
+                    ];
+                    assert_eq!(
+                        unparked_glue_bounds(glue, pivot, pose, turn),
+                        expected,
+                        "pivot={pivot:?} axis={axis:?} turns={turns}"
+                    );
+                }
+            }
+        }
     }
 }

@@ -964,10 +964,12 @@ impl BlockBehaviour for CrushingWheelControllerBlock {
         let Some(facing) = facing(args.state.id) else {
             return Some(shapes);
         };
+        // Match `CrushingWheelControllerBlock.getCollisionShape`: only entities
+        // already accepted into `processingEntity` (or exiting a non-UP wheel)
+        // pass through; otherwise the directional shape blocks entry from the
+        // wrong side (e.g. solid top face when `facing=up` pushes outward).
         let passes = controller.is_processing(args.entity)
-            || (controller.bypasses(args.entity) && facing != BlockDirection::Up)
-            || (mods::state_prop(args.state.id, "valid") == Some("true")
-                && controller.takes_now(args.world, args.entity));
+            || (controller.bypasses(args.entity) && facing != BlockDirection::Up);
         Some(if passes { Vec::new() } else { shapes })
     }
 

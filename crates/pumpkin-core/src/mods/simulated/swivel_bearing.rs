@@ -31,6 +31,7 @@ use crate::mods::create::decoration::{flag, set_flag};
 use crate::mods::create::kinetics::{
     self, KineticCell, KineticData, KineticEntity, SequencerInstructions, rotation,
 };
+use crate::mods::create::logistics::inventory;
 use crate::mods::create::value_settings::feedback_sound;
 use crate::mods::glue::play_named_sound;
 use crate::mods::simulated::directional_axis::facing;
@@ -191,7 +192,7 @@ impl SwivelBearingBlockEntity {
             data.target_angle = nbt.get_double("TargetAngle").unwrap_or(0.0);
             data.sequenced_angle_limit = sequenced_limit(nbt);
             data.sub_level = nbt.get_uuid("SubLevelID");
-            data.plate_pos = nbt.get_compound("SwivelPlate").and_then(read_block_pos);
+            data.plate_pos = inventory::read_block_pos(nbt, "SwivelPlate");
             data.locking = LockingSetting::of(nbt.get_int("ScrollValue").unwrap_or(1));
         };
         *bearing.lock_kinetic() = kinetics::read_nbt(nbt);
@@ -463,22 +464,6 @@ fn sequenced_limit(nbt: &NbtCompound) -> f64 {
         .unwrap_or(-1.0)
 }
 
-/// `NbtUtils.writeBlockPos`: a compound of the three coordinates.
-fn write_block_pos(nbt: &mut NbtCompound, position: &BlockPos) {
-    nbt.put_int("X", position.0.x);
-    nbt.put_int("Y", position.0.y);
-    nbt.put_int("Z", position.0.z);
-}
-
-/// `NbtUtils.readBlockPos`.
-fn read_block_pos(tag: &NbtCompound) -> Option<BlockPos> {
-    Some(BlockPos::new(
-        tag.get_int("X")?,
-        tag.get_int("Y")?,
-        tag.get_int("Z")?,
-    ))
-}
-
 impl KineticEntity for SwivelBearingBlockEntity {
     fn kinetic(&self) -> &KineticCell {
         &self.kinetic
@@ -517,9 +502,7 @@ impl BlockEntity for SwivelBearingBlockEntity {
             nbt.put_uuid("SubLevelID", id);
         }
         if let Some(plate) = data.plate_pos {
-            let mut tag = NbtCompound::new();
-            write_block_pos(&mut tag, &plate);
-            nbt.put_compound("SwivelPlate", tag);
+            inventory::write_block_pos(nbt, "SwivelPlate", plate);
         }
         if data.sequenced_angle_limit >= 0.0 {
             nbt.put_double("SequencedAngleLimit", data.sequenced_angle_limit);
@@ -808,9 +791,7 @@ impl BlockEntity for SwivelPlateBlockEntity {
     /// `write`.
     fn write_nbt(&self, nbt: &mut NbtCompound) {
         if let Some((parent, sub_level)) = self.parent() {
-            let mut tag = NbtCompound::new();
-            write_block_pos(&mut tag, &parent);
-            nbt.put_compound("ParentPos", tag);
+            inventory::write_block_pos(nbt, "ParentPos", parent);
             if let Some(sub_level) = sub_level {
                 nbt.put_uuid("ParentSubLevelId", sub_level);
             }
@@ -829,10 +810,8 @@ impl BlockEntity for SwivelPlateBlockEntity {
         Self: Sized,
     {
         let plate = Self::new(position);
-        let parent = nbt
-            .get_compound("ParentPos")
-            .or_else(|| nbt.get_compound("parent"))
-            .and_then(read_block_pos);
+        let parent = inventory::read_block_pos(nbt, "ParentPos")
+            .or_else(|| inventory::read_block_pos(nbt, "parent"));
         if let Some(parent) = parent {
             plate.set_parent(parent, nbt.get_uuid("ParentSubLevelId"));
         }

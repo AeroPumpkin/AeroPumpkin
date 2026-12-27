@@ -42,8 +42,8 @@ pub const MOUNTED_POTATO_CANNON: &str = "aeronautics:mounted_potato_cannon";
 
 /// `MountedPotatoCannonInventory`: single slot holding up to 16 ammo items.
 const MAX_AMMO_COUNT: u8 = 16;
-/// Kinetic stress impact when attached to a shaft network.
-const STRESS_IMPACT: f32 = 4.0;
+/// Kinetic stress impact when attached to a shaft network (`AeroBlockConfigs`: 2.0 SU/RPM).
+const STRESS_IMPACT: f32 = 2.0;
 /// `AeroConfig.server().physics.mountedPotatoCannonMagnitude` default.
 const RECOIL_MAGNITUDE_DEFAULT: f32 = 2.0;
 
@@ -447,7 +447,11 @@ impl MountedPotatoCannonBlockEntity {
         ammo.damage *= 2.0;
 
         let offset = facing.to_offset();
-        let local_dir = Vector3::new(f64::from(offset.x), f64::from(offset.y), f64::from(offset.z));
+        let local_dir = Vector3::new(
+            f64::from(offset.x),
+            f64::from(offset.y),
+            f64::from(offset.z),
+        );
         // `getBarrelPos`: center + aiming * 1.2
         let local_muzzle = self.position.to_centered_f64() + local_dir * 1.2;
         let launch_speed = f64::from(ammo.velocity_multiplier) * 2.0;

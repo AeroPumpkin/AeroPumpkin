@@ -90,9 +90,12 @@ pub(crate) fn not_supportive(block: &Block, state: &BlockState, side: BlockDirec
                 .is_some_and(|facing| facing.to_axis() != side.to_axis())
         }
         "create:rope_pulley" | "create:cart_assembler" => side == BlockDirection::Down,
-        // Offroad's `RockCuttingWheelBlock` too: it holds nothing on the
-        // side it faces.
-        "create:portable_storage_interface"
+        // `BlockMovementChecksImpl.isNotSupportiveFallback` (plus Offroad's
+        // `RockCuttingWheelBlock`): nothing sticks to the face these point at.
+        "create:mechanical_bearing"
+        | "create:mechanical_drill"
+        | "create:mechanical_saw"
+        | "create:portable_storage_interface"
         | "create:mechanical_harvester"
         | "create:mechanical_plough"
         | "offroad:rockcutting_wheel" => {

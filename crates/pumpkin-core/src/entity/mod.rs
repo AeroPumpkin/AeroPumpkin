@@ -94,8 +94,8 @@ pub mod ominous_item_spawner;
 pub mod passive;
 pub mod player;
 pub mod projectile;
-pub mod shearable;
 pub mod projectile_deflection;
+pub mod shearable;
 pub mod spawn_util;
 pub mod synched_entity_data;
 pub mod tnt;
@@ -646,36 +646,36 @@ pub trait EntityBase: Send + Sync + std::any::Any {
     /// `NeoForge`'s `advanced_add_entity`: what an entity implementing
     /// `IEntityWithComplexSpawn` writes for the client, read right after the
     /// entity's spawn packet.
-    fn send_neoforge_spawn_data(&self, client: &JavaClient) {
-        let Some(data) = self.neoforge_spawn_data() else {
-            return;
-        };
+    fn neoforge_spawn_packet(&self, client: &JavaClient) -> Option<bytes::Bytes> {
+        let data = self.neoforge_spawn_data()?;
         if !client.has_mod_channel(crate::net::java::neoforge::ADVANCED_ADD_ENTITY) {
-            return;
+            return None;
         }
         let packet = pumpkin_protocol::java::client::play::CCustomPayload::new(
             crate::net::java::neoforge::ADVANCED_ADD_ENTITY,
             &data,
         );
-        if let Ok(bytes) = client.serialize_packet(&packet) {
-            client.try_enqueue_packet(bytes);
-        }
+        client.serialize_packet(&packet).ok()
     }
 
     fn send_java_spawn_packet(&self, client: &JavaClient) {
         let entity = self.get_entity();
         let metadata = self.java_spawn_metadata(CURRENT_MC_VERSION);
         let spawn_packet = entity.create_spawn_packet();
+        let mut packets = Vec::with_capacity(4);
         if let Ok(data) = client.serialize_packet(&spawn_packet) {
-            client.try_enqueue_packet(data);
+            packets.push(data);
         }
-        self.send_neoforge_spawn_data(client);
+        if let Some(data) = self.neoforge_spawn_packet(client) {
+            packets.push(data);
+        }
         if let Some(meta) = metadata {
             let meta_packet = CSetEntityMetadata::new(entity.entity_id.into(), meta);
             if let Ok(meta_data) = client.serialize_packet(&meta_packet) {
-                client.try_enqueue_packet(meta_data);
+                packets.push(meta_data);
             }
         }
+        client.enqueue_entity_spawn(entity, packets);
     }
 
     fn damage_with_context(
@@ -4356,101 +4356,100 @@ impl Entity {
             let fallback_pos =
                 Vector3::new(self.pos.load().x, vehicle_box.max.y, self.pos.load().z);
 
-            let dismount_pos = if let Some(pos) =
-                dyn_self.dismount_location_for_passenger(passenger_entity)
-            {
-                pos
-            } else if is_water {
-                fallback_pos
-            } else {
-                // Vanilla checks Standing, Crouching, Swimming poses and their respective height checks
-                let poses_and_heights = [
-                    (EntityPose::Standing, vec![0, 1, -1]),
-                    (EntityPose::Crouching, vec![0, 1, -1]),
-                    (EntityPose::Swimming, vec![0, 1]),
-                ];
+            let dismount_pos =
+                if let Some(pos) = dyn_self.dismount_location_for_passenger(passenger_entity) {
+                    pos
+                } else if is_water {
+                    fallback_pos
+                } else {
+                    // Vanilla checks Standing, Crouching, Swimming poses and their respective height checks
+                    let poses_and_heights = [
+                        (EntityPose::Standing, vec![0, 1, -1]),
+                        (EntityPose::Crouching, vec![0, 1, -1]),
+                        (EntityPose::Swimming, vec![0, 1]),
+                    ];
 
-                let vehicle_block_pos = self.block_pos.load();
-                let mut found = None;
+                    let vehicle_block_pos = self.block_pos.load();
+                    let mut found = None;
 
-                'search: for (pose, y_offsets) in poses_and_heights {
-                    let dims = Self::get_entity_dimensions(pose);
+                    'search: for (pose, y_offsets) in poses_and_heights {
+                        let dims = Self::get_entity_dimensions(pose);
 
-                    for y_offset in y_offsets {
-                        for &(ox, oz) in &offsets {
-                            let target_block_x = vehicle_block_pos.0.x + ox;
-                            let target_block_y = vehicle_block_pos.0.y + y_offset;
-                            let target_block_z = vehicle_block_pos.0.z + oz;
+                        for y_offset in y_offsets {
+                            for &(ox, oz) in &offsets {
+                                let target_block_x = vehicle_block_pos.0.x + ox;
+                                let target_block_y = vehicle_block_pos.0.y + y_offset;
+                                let target_block_z = vehicle_block_pos.0.z + oz;
 
-                            let target_pos = BlockPos(Vector3::new(
-                                target_block_x,
-                                target_block_y,
-                                target_block_z,
-                            ));
-                            let height = world.get_dismount_height(&target_pos);
+                                let target_pos = BlockPos(Vector3::new(
+                                    target_block_x,
+                                    target_block_y,
+                                    target_block_z,
+                                ));
+                                let height = world.get_dismount_height(&target_pos);
 
-                            if height.is_finite() && height < 1.0 {
-                                let location = Vector3::new(
-                                    f64::from(target_block_x) + 0.5,
-                                    f64::from(target_block_y) + height,
-                                    f64::from(target_block_z) + 0.5,
-                                );
+                                if height.is_finite() && height < 1.0 {
+                                    let location = Vector3::new(
+                                        f64::from(target_block_x) + 0.5,
+                                        f64::from(target_block_y) + height,
+                                        f64::from(target_block_z) + 0.5,
+                                    );
 
-                                let bbox = BoundingBox::new_from_pos(
-                                    location.x, location.y, location.z, &dims,
-                                );
-                                if world.is_space_empty(bbox) {
-                                    found = Some((location, pose));
-                                    break 'search;
+                                    let bbox = BoundingBox::new_from_pos(
+                                        location.x, location.y, location.z, &dims,
+                                    );
+                                    if world.is_space_empty(bbox) {
+                                        found = Some((location, pose));
+                                        break 'search;
+                                    }
                                 }
                             }
                         }
                     }
-                }
 
-                if let Some((pos, pose)) = found {
-                    if pose != EntityPose::Standing {
-                        passenger_entity.set_pose(pose);
-                    }
-                    pos
-                } else {
-                    // Try dismounting directly on top of the vehicle as fallback
-                    let mut found_fallback = None;
-                    let vehicle_top = vehicle_box.max.y;
-
-                    let poses = [
-                        EntityPose::Standing,
-                        EntityPose::Crouching,
-                        EntityPose::Swimming,
-                    ];
-
-                    for pose in poses {
-                        let dims = Self::get_entity_dimensions(pose);
-                        let bbox = BoundingBox::new_from_pos(
-                            self.pos.load().x,
-                            vehicle_top,
-                            self.pos.load().z,
-                            &dims,
-                        );
-                        if world.is_space_empty(bbox) {
-                            found_fallback = Some((
-                                Vector3::new(self.pos.load().x, vehicle_top, self.pos.load().z),
-                                pose,
-                            ));
-                            break;
-                        }
-                    }
-
-                    if let Some((pos, pose)) = found_fallback {
+                    if let Some((pos, pose)) = found {
                         if pose != EntityPose::Standing {
                             passenger_entity.set_pose(pose);
                         }
                         pos
                     } else {
-                        fallback_pos
+                        // Try dismounting directly on top of the vehicle as fallback
+                        let mut found_fallback = None;
+                        let vehicle_top = vehicle_box.max.y;
+
+                        let poses = [
+                            EntityPose::Standing,
+                            EntityPose::Crouching,
+                            EntityPose::Swimming,
+                        ];
+
+                        for pose in poses {
+                            let dims = Self::get_entity_dimensions(pose);
+                            let bbox = BoundingBox::new_from_pos(
+                                self.pos.load().x,
+                                vehicle_top,
+                                self.pos.load().z,
+                                &dims,
+                            );
+                            if world.is_space_empty(bbox) {
+                                found_fallback = Some((
+                                    Vector3::new(self.pos.load().x, vehicle_top, self.pos.load().z),
+                                    pose,
+                                ));
+                                break;
+                            }
+                        }
+
+                        if let Some((pos, pose)) = found_fallback {
+                            if pose != EntityPose::Standing {
+                                passenger_entity.set_pose(pose);
+                            }
+                            pos
+                        } else {
+                            fallback_pos
+                        }
                     }
-                }
-            };
+                };
 
             // Clean up any remaining reference to the dismounted passenger.
             passenger_entity.set_pos(dismount_pos);

@@ -84,6 +84,9 @@ impl World {
                 to_grid,
             )
         };
+        let bounds = crate::mods::create::contraption::entity::disassemble_contraptions_in_bounds(
+            &self, bounds,
+        );
         self.copy_laid_blocks(bounds, anchor, goal, turn);
         self.move_parked(bounds, anchor, goal, turn);
         self.clear_parked(bounds);

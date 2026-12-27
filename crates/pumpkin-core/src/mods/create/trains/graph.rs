@@ -651,6 +651,29 @@ impl TrackGraph {
         id
     }
 
+    pub fn put_directed_edge(
+        &mut self,
+        n1: i32,
+        n2: i32,
+        material: &str,
+        turn: Option<BezierConnection>,
+    ) {
+        if n1 == n2 {
+            return;
+        }
+        self.edges.insert(
+            (n1, n2),
+            TrackEdge {
+                node1: n1,
+                node2: n2,
+                material: material.to_owned(),
+                turn,
+                signal_group: None,
+                edge_points: Vec::new(),
+            },
+        );
+    }
+
     pub fn connect(&mut self, n1: i32, n2: i32, material: &str, turn: Option<BezierConnection>) {
         if n1 == n2 {
             return;
@@ -997,11 +1020,11 @@ pub fn encode_graph_sync_full(graph: &TrackGraph, full_wipe: bool) -> Vec<u8> {
         write_vec3_wire(&mut buf, node.normal);
     }
 
-    // addedEdges (send one undirected edge per pair a < b)
-    let unique_edges: Vec<&TrackEdge> =
-        graph.edges.values().filter(|e| e.node1 < e.node2).collect();
-    let _ = buf.write_var_int(&VarInt(unique_edges.len() as i32));
-    for edge in &unique_edges {
+    // addedEdges: Create's `TrackGraphSync` sends every directed edge
+    // `(node1 -> node2)` because client `TrackGraph.putConnection` is one-way.
+    let all_edges: Vec<&TrackEdge> = graph.edges.values().collect();
+    let _ = buf.write_var_int(&VarInt(all_edges.len() as i32));
+    for edge in &all_edges {
         let _ = buf.write_var_int(&VarInt(edge.node1));
         let _ = buf.write_var_int(&VarInt(edge.node2));
         let _ = buf.write_string(&edge.material);
@@ -1023,8 +1046,8 @@ pub fn encode_graph_sync_full(graph: &TrackGraph, full_wipe: bool) -> Vec<u8> {
     let _ = buf.write_var_int(&VarInt(0));
 
     // updatedEdgeData (NOTE: node1/node2 are FIXED i32 per Create spec!)
-    let _ = buf.write_var_int(&VarInt(unique_edges.len() as i32));
-    for edge in &unique_edges {
+    let _ = buf.write_var_int(&VarInt(all_edges.len() as i32));
+    for edge in &all_edges {
         let _ = buf.write_i32_be(edge.node1);
         let _ = buf.write_i32_be(edge.node2);
         if let Some(sg) = edge.signal_group {
@@ -1288,7 +1311,7 @@ pub fn load_saved_data(level_root: &Path) {
                         .unwrap_or("create:andesite");
                     let turn =
                         ed.and_then(|e| BezierConnection::read_nbt(e, BlockPos::new(0, 0, 0)));
-                    g.connect(n1, n2, mat, turn);
+                    g.put_directed_edge(n1, n2, mat, turn);
                 }
             }
             if let Some(pts_comp) = gc.get_compound("Points") {

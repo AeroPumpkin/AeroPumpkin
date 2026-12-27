@@ -108,6 +108,12 @@ impl JavaClient {
             EquipmentSlot::OFF_HAND
         };
 
+        let slot_index = if matches!(hand, Hand::Right) {
+            inventory.get_selected_slot() as usize
+        } else {
+            PlayerInventory::OFF_HAND_SLOT
+        };
+
         let sneaking = player.get_entity().is_sneaking();
 
         // Code based on the java class ServerPlayerInteractionManager.
@@ -119,6 +125,7 @@ impl JavaClient {
         if (!(sneaking && (!held_item_empty || !off_hand_item_empty)) || bypass_sneak)
             && !crate::mods::create::logistics::funnel::is_funnel_item(&item)
         {
+            let before_block_use = item.clone();
             let result = Self::call_use_item_on(
                 player,
                 &position,
@@ -132,6 +139,10 @@ impl JavaClient {
             );
             if result.consumes_action() {
                 // TODO: Trigger ANY_BLOCK_USE Criteria
+                if !item.are_equal(&before_block_use) {
+                    player.sync_hand_slot(slot_index, item.clone());
+                    inventory.set_stack_in_hand(hand, item);
+                }
 
                 if matches!(result, BlockActionResult::SuccessServer) {
                     player.swing_hand(hand, true);
@@ -139,12 +150,6 @@ impl JavaClient {
                 return Ok(());
             }
         }
-
-        let slot_index = if matches!(hand, Hand::Right) {
-            inventory.get_selected_slot() as usize
-        } else {
-            PlayerInventory::OFF_HAND_SLOT
-        };
 
         if item.is_empty() {
             // TODO item cool down

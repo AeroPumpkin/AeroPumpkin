@@ -370,8 +370,35 @@ const MERGE_TURN_DAMPING: f32 = 40.0;
 const MERGE_MAX_ACCELERATION: f32 = 100.0;
 
 /// A vector as a unit vector, as a joint's axis has to be.
+#[cfg(test)]
 fn axis(vector: [f32; 3]) -> Unit<Vector3<f32>> {
     Unit::new_normalize(Vector3::new(vector[0], vector[1], vector[2]))
+}
+
+/// Right-handed rotation mapping Rapier's local hinge axis `+X` onto `vector`.
+///
+/// Handles `-X` explicitly via a 180-degree rotation around `+Y` because
+/// `UnitQuaternion::rotation_between(+X, -X)` is degenerate (`None`).
+fn hinge_frame_rotation(vector: [f32; 3]) -> UnitQuaternion<f32> {
+    let Some(u) = Unit::try_new(Vector3::from(vector), 1.0e-5) else {
+        return UnitQuaternion::identity();
+    };
+    if u.x < -0.9999 {
+        UnitQuaternion::from_axis_angle(&Vector3::y_axis(), std::f32::consts::PI)
+    } else {
+        UnitQuaternion::rotation_between(&Vector3::x(), u.as_ref())
+            .unwrap_or_else(UnitQuaternion::identity)
+    }
+}
+
+/// Wraps an angle in radians into `(-PI, PI]`.
+fn wrap_pi(angle: f32) -> f32 {
+    let mut a =
+        (angle + std::f32::consts::PI).rem_euclid(std::f32::consts::TAU) - std::f32::consts::PI;
+    if a <= -std::f32::consts::PI {
+        a += std::f32::consts::TAU;
+    }
+    a
 }
 
 /// Simulated's spring, as `SpringBlockEntity.sable$physicsTick` acts on
@@ -611,12 +638,47 @@ pub struct Thrust {
 const MAGNET_LINEAR_LIMIT: f32 = 500.0;
 const MAGNET_ANGULAR_LIMIT: f32 = 50.0;
 
-/// What a collider is: a box of a sub-level's content, or of the static
-/// surroundings sampled for one. Encoded in rapier's `user_data`.
+/// A solid collision box of a Create contraption mounted on a sub-level, in
+/// contraption-local coordinates (centered on the contraption's anchor block).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ContraptionBox {
+    pub centre: [f32; 3],
+    pub half_extents: [f32; 3],
+    pub mass: f32,
+    pub friction: f32,
+    pub restitution: f32,
+}
+
+/// A Create contraption riding on a sub-level.
+///
+/// Its solid blocks become colliders on the sub-level's rigid body, turned
+/// relative to the pivot, with rim velocity fed into Rapier's contact solver.
+#[derive(Debug, Clone)]
+pub struct MountedContraption {
+    /// Stable identifier (the contraption entity's id).
+    pub id: i32,
+    /// Sub-level it is mounted on.
+    pub sublevel: u32,
+    /// Rotation pivot in the sub-level's body frame.
+    pub local_anchor: [f32; 3],
+    /// Current orientation relative to the sub-level `(x, y, z, w)`.
+    pub local_rotation: [f32; 4],
+    /// Angular velocity relative to the sub-level, in radians per second.
+    pub local_angvel: [f32; 3],
+    /// Linear velocity relative to the sub-level, in blocks per second.
+    pub local_linvel: [f32; 3],
+    /// Solid collision boxes in contraption-local coordinates.
+    pub boxes: Vec<ContraptionBox>,
+}
+
+/// What a collider is: a box of a sub-level's content, a mounted contraption's
+/// block, or the static surroundings sampled for one. Encoded in rapier's
+/// `user_data`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Tag {
     Content { sublevel: u32, index: u32 },
     Static { sublevel: u32, index: u32 },
+    Contraption { sublevel: u32, id: i32 },
 }
 
 impl Tag {
@@ -624,6 +686,7 @@ impl Tag {
         let (kind, sublevel, index): (u32, u32, u32) = match self {
             Self::Content { sublevel, index } => (1, sublevel, index),
             Self::Static { sublevel, index } => (2, sublevel, index),
+            Self::Contraption { sublevel, id } => (3, sublevel, id.cast_unsigned()),
         };
         (u128::from(kind) << 64) | (u128::from(sublevel) << 32) | u128::from(index)
     }
@@ -634,7 +697,78 @@ impl Tag {
         match (data >> 64) & 0xFFFF_FFFF {
             1 => Some(Self::Content { sublevel, index }),
             2 => Some(Self::Static { sublevel, index }),
+            3 => Some(Self::Contraption {
+                sublevel,
+                id: index.cast_signed(),
+            }),
             _ => None,
+        }
+    }
+}
+
+struct LiveContraption {
+    sublevel: u32,
+    body: RigidBodyHandle,
+    local_anchor: Vector<f32>,
+    local_rotation: UnitQuaternion<f32>,
+    local_angvel: Vector<f32>,
+    local_linvel: Vector<f32>,
+    max_radius: f32,
+    boxes: Vec<ContraptionBox>,
+    colliders: Vec<(ColliderHandle, Vector<f32>)>,
+}
+
+struct ContraptionHooks<'a> {
+    contraptions: &'a HashMap<i32, LiveContraption>,
+}
+
+impl ContraptionHooks<'_> {
+    fn surface_velocity(
+        &self,
+        collider: &Collider,
+        bodies: &RigidBodySet,
+        point: Point<Real>,
+    ) -> Option<Vector<Real>> {
+        let Tag::Contraption { id, .. } = Tag::decode(collider.user_data)? else {
+            return None;
+        };
+        let live = self.contraptions.get(&id)?;
+        let body = bodies.get(live.body)?;
+        let hub_world = body.position() * Point::from(live.local_anchor);
+        let omega_world = body.rotation() * live.local_angvel;
+        let linvel_world = body.rotation() * live.local_linvel;
+        Some(omega_world.cross(&(point - hub_world)) + linvel_world)
+    }
+}
+
+impl PhysicsHooks for ContraptionHooks<'_> {
+    fn modify_solver_contacts(&self, context: &mut ContactModificationContext) {
+        let first = context.colliders.get(context.collider1);
+        let second = context.colliders.get(context.collider2);
+        let first_is_contraption = first
+            .and_then(|c| Tag::decode(c.user_data))
+            .is_some_and(|t| matches!(t, Tag::Contraption { .. }));
+        let second_is_contraption = second
+            .and_then(|c| Tag::decode(c.user_data))
+            .is_some_and(|t| matches!(t, Tag::Contraption { .. }));
+        if !first_is_contraption && !second_is_contraption {
+            return;
+        }
+        for contact in &mut *context.solver_contacts {
+            let mut vel = Vector::zeros();
+            if first_is_contraption
+                && let Some(c1) = first
+                && let Some(v) = self.surface_velocity(c1, context.bodies, contact.point)
+            {
+                vel += v;
+            }
+            if second_is_contraption
+                && let Some(c2) = second
+                && let Some(v) = self.surface_velocity(c2, context.bodies, contact.point)
+            {
+                vel -= v;
+            }
+            contact.tangent_velocity += vel;
         }
     }
 }
@@ -833,6 +967,8 @@ pub struct SubLevelSystem {
     ropes: HashMap<u128, rope::Rope>,
     /// The propellers' pushes, which the host replaces every tick.
     thrusts: Vec<Thrust>,
+    /// Create contraptions mounted on sub-levels, synced by the host every tick.
+    contraptions: HashMap<i32, LiveContraption>,
     sublevels: Vec<SubLevel>,
     /// Where each sub-level's record sits in `sublevels`, by id: the step
     /// looks sub-levels up by id for every contact.
@@ -883,6 +1019,7 @@ impl SubLevelSystem {
             dock_pairs: Vec::new(),
             ropes: HashMap::new(),
             thrusts: Vec::new(),
+            contraptions: HashMap::new(),
             next_id: 1,
             index_of_id: HashMap::new(),
             static_cells: HashMap::new(),
@@ -938,6 +1075,7 @@ impl SubLevelSystem {
         let Some(index) = self.index_of(id) else {
             return false;
         };
+        self.contraptions.retain(|_, c| c.sublevel != id);
         self.clear_surroundings(index);
         self.index_of_id.remove(&id);
         let sublevel = self.sublevels.swap_remove(index);
@@ -1036,11 +1174,24 @@ impl SubLevelSystem {
             };
             // A turned body sweeps a ball around its pivot: it asks for the
             // world the whole turn can reach, once.
-            let blocks = if matches!(sublevel.hold, Some(Hold::Spun { .. })) {
+            let mut blocks = if matches!(sublevel.hold, Some(Hold::Spun { .. })) {
                 swept_bounds(body, analysed, sublevel.pivot_offset)
             } else {
                 world_bounds(body, analysed, sublevel.pivot_offset)
             };
+            // Include any contraptions mounted on this sub-level so terrain
+            // below wheels is always sampled even when wheels hang past the hull.
+            for contraption in self.contraptions.values() {
+                if contraption.sublevel != sublevel.id {
+                    continue;
+                }
+                let hub = body.position() * Point::from(contraption.local_anchor);
+                let r = contraption.max_radius;
+                for axis in 0..3 {
+                    blocks.0[axis] = blocks.0[axis].min(hub[axis] - r);
+                    blocks.1[axis] = blocks.1[axis].max(hub[axis] + r);
+                }
+            }
             let left_behind = sublevel.surroundings.as_ref().is_none_or(|surroundings| {
                 let region = surroundings.region;
                 (0..3).any(|axis| {
@@ -1314,6 +1465,20 @@ impl SubLevelSystem {
             ),
             true,
         );
+        true
+    }
+
+    /// Sets sub-level `id`'s linear and angular velocities directly (used when
+    /// restoring a persisted sub-level from disk).
+    pub fn set_velocities(&mut self, id: u32, linear: [f32; 3], angular: [f32; 3]) -> bool {
+        let Some(body) = self
+            .body_of(id)
+            .and_then(|handle| self.bodies.get_mut(handle))
+        else {
+            return false;
+        };
+        body.set_linvel(Vector3::new(linear[0], linear[1], linear[2]), true);
+        body.set_angvel(Vector3::new(angular[0], angular[1], angular[2]), true);
         true
     }
 
@@ -1749,16 +1914,36 @@ impl SubLevelSystem {
                 .base
                 .and_then(|id| self.body_of(id))
                 .unwrap_or(self.ground);
-            let mut joint = RevoluteJointBuilder::new(axis(swivel.axis))
-                .local_anchor1(Point::from(swivel.anchor))
-                .local_anchor2(Point::from(swivel.attach))
+            let rot1 = hinge_frame_rotation(swivel.axis);
+            let rot2 = hinge_frame_rotation(swivel.plate_axis);
+            let frame1 =
+                Isometry::from_parts(Translation::from(Vector3::from(swivel.anchor)), rot1);
+            let frame2 =
+                Isometry::from_parts(Translation::from(Vector3::from(swivel.attach)), rot2);
+
+            // Unwrap the target angle relative to the plate's current hinge angle so
+            // Rapier's non-wrapping angular motor takes the shortest path smoothly
+            // across both 0/360 and ±180 degrees.
+            let target_goal =
+                if let (Some(b1), Some(b2)) = (self.bodies.get(base), self.bodies.get(plate)) {
+                    let world_rot1 = *b1.rotation() * rot1;
+                    let world_rot2 = *b2.rotation() * rot2;
+                    let rel = world_rot1.inverse() * world_rot2;
+                    let current = 2.0 * rel.i.atan2(rel.w);
+                    current + wrap_pi(swivel.goal - current)
+                } else {
+                    wrap_pi(swivel.goal)
+                };
+
+            let mut joint = RevoluteJointBuilder::new(Vector3::x_axis())
                 .contacts_enabled(false)
                 .build();
-            joint.data.set_local_axis2(axis(swivel.plate_axis));
+            joint.data.set_local_frame1(frame1);
+            joint.data.set_local_frame2(frame2);
             // A revolute joint turns about its local x axis.
             joint.data.set_motor_position(
                 JointAxis::AngX,
-                swivel.goal,
+                target_goal,
                 swivel.stiffness,
                 swivel.damping,
             );
@@ -1808,6 +1993,184 @@ impl SubLevelSystem {
     pub fn set_thrusts(&mut self, thrusts: &[Thrust]) {
         self.thrusts.clear();
         self.thrusts.extend_from_slice(thrusts);
+    }
+
+    /// Syncs Create contraptions mounted on sub-levels, creating/removing
+    /// colliders as contraptions assemble or disassemble and updating their
+    /// pose and surface velocity each tick.
+    pub fn set_contraptions(&mut self, incoming: &[MountedContraption]) {
+        let mut keep = HashSet::with_capacity(incoming.len());
+        let mut dirty_bodies: HashSet<RigidBodyHandle> = HashSet::new();
+
+        for item in incoming {
+            let Some(body_handle) = self.body_of(item.sublevel) else {
+                continue;
+            };
+            if item.boxes.is_empty() {
+                continue;
+            }
+            keep.insert(item.id);
+            let local_anchor = Vector::from(item.local_anchor);
+            let local_rotation = UnitQuaternion::from_quaternion(Quaternion::new(
+                item.local_rotation[3],
+                item.local_rotation[0],
+                item.local_rotation[1],
+                item.local_rotation[2],
+            ));
+            let local_angvel = Vector::from(item.local_angvel);
+            let local_linvel = Vector::from(item.local_linvel);
+
+            let needs_rebuild = self.contraptions.get(&item.id).is_none_or(|existing| {
+                existing.sublevel != item.sublevel
+                    || existing.body != body_handle
+                    || existing.boxes != item.boxes
+            });
+
+            if needs_rebuild {
+                if let Some(old) = self.contraptions.remove(&item.id) {
+                    for (handle, _) in old.colliders {
+                        self.colliders
+                            .remove(handle, &mut self.islands, &mut self.bodies, true);
+                    }
+                    dirty_bodies.insert(old.body);
+                }
+                let live = self.build_live_contraption(
+                    item,
+                    body_handle,
+                    local_anchor,
+                    local_rotation,
+                    local_angvel,
+                    local_linvel,
+                );
+                self.contraptions.insert(item.id, live);
+                dirty_bodies.insert(body_handle);
+            } else if let Some(live) = self.contraptions.get_mut(&item.id) {
+                live.local_anchor = local_anchor;
+                live.local_rotation = local_rotation;
+                live.local_angvel = local_angvel;
+                live.local_linvel = local_linvel;
+                for &(handle, centre) in &live.colliders {
+                    if let Some(collider) = self.colliders.get_mut(handle) {
+                        let rel_pos = local_anchor + local_rotation * centre;
+                        collider.set_position_wrt_parent(Isometry::from_parts(
+                            Translation::from(rel_pos),
+                            local_rotation,
+                        ));
+                    }
+                }
+            }
+        }
+
+        let stale: Vec<i32> = self
+            .contraptions
+            .keys()
+            .copied()
+            .filter(|id| !keep.contains(id))
+            .collect();
+        for id in stale {
+            if let Some(old) = self.contraptions.remove(&id) {
+                for (handle, _) in old.colliders {
+                    self.colliders
+                        .remove(handle, &mut self.islands, &mut self.bodies, true);
+                }
+                dirty_bodies.insert(old.body);
+            }
+        }
+
+        for body_handle in dirty_bodies {
+            if let Some(body) = self.bodies.get_mut(body_handle) {
+                body.recompute_mass_properties_from_colliders(&self.colliders);
+            }
+        }
+    }
+
+    fn build_live_contraption(
+        &mut self,
+        item: &MountedContraption,
+        body_handle: RigidBodyHandle,
+        local_anchor: Vector<f32>,
+        local_rotation: UnitQuaternion<f32>,
+        local_angvel: Vector<f32>,
+        local_linvel: Vector<f32>,
+    ) -> LiveContraption {
+        let mut colliders = Vec::with_capacity(item.boxes.len());
+        let mut max_radius = 0.0f32;
+        for boxed in &item.boxes {
+            let centre = Vector::from(boxed.centre);
+            let extents = Vector::from(boxed.half_extents);
+            max_radius = max_radius.max(centre.norm() + extents.norm());
+            let rel_pos = local_anchor + local_rotation * centre;
+            let collider = ColliderBuilder::cuboid(
+                boxed.half_extents[0],
+                boxed.half_extents[1],
+                boxed.half_extents[2],
+            )
+            .position(Isometry::from_parts(
+                Translation::from(rel_pos),
+                local_rotation,
+            ))
+            .mass(boxed.mass)
+            .friction(self.content_friction_factor * boxed.friction)
+            .friction_combine_rule(CoefficientCombineRule::Multiply)
+            .restitution(boxed.restitution)
+            .restitution_combine_rule(CoefficientCombineRule::Max)
+            .collision_groups(content_groups())
+            .active_hooks(ActiveHooks::MODIFY_SOLVER_CONTACTS)
+            .user_data(
+                Tag::Contraption {
+                    sublevel: item.sublevel,
+                    id: item.id,
+                }
+                .encode(),
+            )
+            .build();
+            let handle = self
+                .colliders
+                .insert_with_parent(collider, body_handle, &mut self.bodies);
+            colliders.push((handle, centre));
+        }
+        LiveContraption {
+            sublevel: item.sublevel,
+            body: body_handle,
+            local_anchor,
+            local_rotation,
+            local_angvel,
+            local_linvel,
+            max_radius,
+            boxes: item.boxes.clone(),
+            colliders,
+        }
+    }
+
+    /// Advances mounted contraption colliders by one physics substep so spinning
+    /// wheels rotate smoothly across substeps and wake up resting bodies.
+    fn advance_contraptions(&mut self) {
+        for live in self.contraptions.values_mut() {
+            let spinning = live.local_angvel.norm_squared() > 1e-8;
+            let moving = live.local_linvel.norm_squared() > 1e-8;
+            if !spinning && !moving {
+                continue;
+            }
+            if spinning {
+                let delta = UnitQuaternion::new(live.local_angvel * SUBSTEP_DT);
+                live.local_rotation = delta * live.local_rotation;
+            }
+            if moving {
+                live.local_anchor += live.local_linvel * SUBSTEP_DT;
+            }
+            for &(handle, centre) in &live.colliders {
+                if let Some(collider) = self.colliders.get_mut(handle) {
+                    let rel_pos = live.local_anchor + live.local_rotation * centre;
+                    collider.set_position_wrt_parent(Isometry::from_parts(
+                        Translation::from(rel_pos),
+                        live.local_rotation,
+                    ));
+                }
+            }
+            if let Some(body) = self.bodies.get_mut(live.body) {
+                body.wake_up(true);
+            }
+        }
     }
 
     /// The air pressure at height `y`, as Sable's `DimensionPhysicsData
@@ -2381,7 +2744,11 @@ impl SubLevelSystem {
             self.apply_springs();
             self.apply_magnets();
             self.apply_thrusts();
+            self.advance_contraptions();
             self.note_entering_velocities();
+            let contraption_hooks = ContraptionHooks {
+                contraptions: &self.contraptions,
+            };
             self.pipeline.step(
                 &self.gravity,
                 &self.integration,
@@ -2394,7 +2761,7 @@ impl SubLevelSystem {
                 &mut self.multibody_joints,
                 &mut self.ccd_solver,
                 None,
-                &(),
+                &contraption_hooks,
                 &self.impacts,
             );
             // Checked between the substeps: a body that just left the
@@ -2486,7 +2853,7 @@ impl SubLevelSystem {
             let (content, other, side) = match (tag_first, tag_second) {
                 (content @ Tag::Content { .. }, other) => (content, other, 0),
                 (other, content @ Tag::Content { .. }) => (content, other, 1),
-                (Tag::Static { .. }, Tag::Static { .. }) => continue,
+                _ => continue,
             };
             let Tag::Content {
                 sublevel,
@@ -2556,7 +2923,9 @@ impl SubLevelSystem {
         let outward: Vector<f32> = Vector::from(manifold.normal) * flip;
         // The other side's motion, when it is a sub-level as well.
         let other_body = match other {
-            Tag::Content { sublevel, .. } => self.body_of(sublevel),
+            Tag::Content { sublevel, .. } | Tag::Contraption { sublevel, .. } => {
+                self.body_of(sublevel)
+            }
             Tag::Static { .. } => None,
         };
         let other_motion = other_body
@@ -2620,6 +2989,7 @@ impl SubLevelSystem {
                         };
                         ImpactTarget::SubLevel { id: other, block }
                     }
+                    Tag::Contraption { .. } => continue,
                 };
                 impacts.push(Impact {
                     sublevel: sublevel.id,
@@ -4752,6 +5122,60 @@ mod tests {
     }
 
     #[test]
+    fn swivel_hinge_turns_strictly_about_every_cardinal_axis() {
+        let directions: [(&str, [f32; 3]); 6] = [
+            ("+X", [1.0, 0.0, 0.0]),
+            ("-X", [-1.0, 0.0, 0.0]),
+            ("+Y", [0.0, 1.0, 0.0]),
+            ("-Y", [0.0, -1.0, 0.0]),
+            ("+Z", [0.0, 0.0, 1.0]),
+            ("-Z", [0.0, 0.0, -1.0]),
+        ];
+        for (label, dir) in directions {
+            let mut system = SubLevelSystem::new(Air::default());
+            let id = system.spawn([0.0, 10.0, 0.0]);
+            system.set_content(id, slab(3, 3));
+            let (_, request) = system.take_surroundings_requests()[0];
+            system.set_surroundings(id, request, &[]);
+
+            // Drive target smoothly across 90°, 180°, 270° to verify both axis
+            // alignment (zero off-axis tilt) and wraparound continuity.
+            for &deg in &[90.0_f32, 180.0, 270.0] {
+                let goal = deg.to_radians();
+                for _ in 0..80 {
+                    system.set_swivels(&[Swivel {
+                        base: None,
+                        anchor: [0.0, 10.0, 0.0],
+                        axis: dir,
+                        plate: id,
+                        attach: [0.0, 0.0, 0.0],
+                        plate_axis: dir,
+                        goal,
+                        stiffness: 1600.0,
+                        damping: 40.0,
+                    }]);
+                    system.step();
+                }
+                let snap = system.snapshots()[0];
+                let q = UnitQuaternion::from_quaternion(Quaternion::new(
+                    snap.rotation[3],
+                    snap.rotation[0],
+                    snap.rotation[1],
+                    snap.rotation[2],
+                ));
+                let expected = UnitQuaternion::from_axis_angle(&axis(dir), goal);
+                let dot = q.coords.dot(&expected.coords).abs();
+                assert!(
+                    dot > 0.995,
+                    "swivel {label} at {deg} deg tilted off axis: got {:?}, expected {:?} (|dot|={dot})",
+                    snap.rotation,
+                    expected.coords.as_slice()
+                );
+            }
+        }
+    }
+
+    #[test]
     fn collider_tags_round_trip() {
         for tag in [
             Tag::Content {
@@ -4762,9 +5186,78 @@ mod tests {
                 sublevel: 70_000,
                 index: 0,
             },
+            Tag::Contraption {
+                sublevel: 12,
+                id: 42,
+            },
         ] {
             assert_eq!(Tag::decode(tag.encode()), Some(tag));
         }
         assert_eq!(Tag::decode(0), None);
+    }
+
+    #[test]
+    fn spinning_wheel_contraption_supports_and_drives_sublevel() {
+        let mut system = SubLevelSystem::new(Air::default());
+        // Chassis slab above flat ground whose top sits at y = 0.
+        let id = system.spawn([0.0, 2.0, 0.0]);
+        land_on(&mut system, id, slab(3, 3), 0);
+        // Four spinning 1-block-radius wheels attached at the corners, centered
+        // at y = -0.5 in body space so their bottom reaches y = -1.5 (supporting
+        // the chassis cleanly above the floor top y = 0.0).
+        let wheel_boxes = vec![ContraptionBox {
+            centre: [0.0, 0.0, 0.0],
+            half_extents: [0.5, 1.0, 1.0],
+            mass: 1.0,
+            friction: 1.2,
+            restitution: 0.0,
+        }];
+        // Spin positively around +X: bottom rim moves -Z, so ground reaction
+        // must drive the vehicle forward in +Z.
+        let omega = 3.0f32;
+        let corners = [
+            (101, [-2.0, -0.5, -1.0]),
+            (102, [2.0, -0.5, -1.0]),
+            (103, [-2.0, -0.5, 1.0]),
+            (104, [2.0, -0.5, 1.0]),
+        ];
+        let mut angle = 0.0f32;
+        for _ in 0..40 {
+            serve(&mut system, 0);
+            let rot = UnitQuaternion::from_axis_angle(&Vector3::x_axis(), angle);
+            let q = [rot.i, rot.j, rot.k, rot.w];
+            let wheels: Vec<MountedContraption> = corners
+                .iter()
+                .map(|&(cid, anchor)| MountedContraption {
+                    id: cid,
+                    sublevel: id,
+                    local_anchor: anchor,
+                    local_rotation: q,
+                    local_angvel: [omega, 0.0, 0.0],
+                    local_linvel: [0.0; 3],
+                    boxes: wheel_boxes.clone(),
+                })
+                .collect();
+            system.set_contraptions(&wheels);
+            let _ = system.step();
+            angle += omega * TICK_DT;
+        }
+        let snap = system
+            .step()
+            .bodies
+            .into_iter()
+            .find(|b| b.id == id)
+            .unwrap();
+        assert!(
+            snap.position[1] > 1.2,
+            "wheels should support chassis above floor (top y=0), got y={}",
+            snap.position[1]
+        );
+        assert!(
+            snap.position[2] > 1.0,
+            "spinning wheels (+X omega) should drive car forward (+Z), got pos={:?} vel={:?}",
+            snap.position,
+            snap.linear_velocity
+        );
     }
 }

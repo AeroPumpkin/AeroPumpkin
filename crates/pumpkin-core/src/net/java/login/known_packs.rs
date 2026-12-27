@@ -31,6 +31,7 @@ impl PendingConnection {
         for &key in pumpkin_data::tag::RegistryKey::NETWORK_KEYS {
             if pumpkin_data::tag::get_registry_key_tags(version, key)
                 .is_some_and(|map| !map.is_empty())
+                || pumpkin_data::mods::has_registry_tags(key)
             {
                 tags.push(key);
             }

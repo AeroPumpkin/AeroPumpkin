@@ -224,8 +224,14 @@ impl PortableEngineBlockEntity {
             }
         }
         if data.burn_time <= 0 && !data.fuel.is_empty() {
-            data.burn_time = burn_time(&data.fuel);
-            data.super_heated = superheated_burn_time(&data.fuel) > 0;
+            let super_time = superheated_burn_time(&data.fuel);
+            if super_time > 0 {
+                data.burn_time = super_time;
+                data.super_heated = true;
+            } else {
+                data.burn_time = burn_time(&data.fuel);
+                data.super_heated = false;
+            }
             if data.burn_time > 0 {
                 let remainder = data
                     .fuel

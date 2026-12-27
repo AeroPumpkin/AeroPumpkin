@@ -91,7 +91,10 @@ impl TorsionSpringBlockEntity {
     pub(in crate::mods::simulated) fn read(nbt: &NbtCompound, position: BlockPos) -> Self {
         let spring = Self::new(position);
         let mut data = spring.lock();
-        data.angle_input = nbt.get_int("Value").unwrap_or(DEFAULT_ANGLE);
+        data.angle_input = nbt
+            .get_int("ScrollValue")
+            .or_else(|| nbt.get_int("Value"))
+            .unwrap_or(DEFAULT_ANGLE);
         data.sequenced_angle_limit = sequenced_angle_limit_of(nbt);
         drop(data);
         *spring.lock_kinetic() = kinetics::read_nbt(nbt);
@@ -162,6 +165,10 @@ impl KineticEntity for TorsionSpringBlockEntity {
         &self.kinetic
     }
 
+    fn stress_impact(&self, _world: &Arc<World>, _entity: &Arc<dyn BlockEntity>) -> f32 {
+        16.0
+    }
+
     fn extra_kinetics(&self) -> Option<Arc<dyn BlockEntity>> {
         Some(self.output_entity())
     }
@@ -194,7 +201,7 @@ impl BlockEntity for TorsionSpringBlockEntity {
     /// `write`: the back, then the output under its own name.
     fn write_nbt(&self, nbt: &mut NbtCompound) {
         let data = self.lock();
-        nbt.put_int("Value", data.angle_input);
+        nbt.put_int("ScrollValue", data.angle_input);
         if data.sequenced_angle_limit >= 0.0 {
             nbt.put_double("SequencedAngleLimit", data.sequenced_angle_limit);
         }
