@@ -1,8 +1,6 @@
 use pumpkin_data::block_properties::{CocoaLikeProperties, HorizontalFacing};
 use pumpkin_data::tag::Taggable;
-use pumpkin_data::{
-    Block, BlockState, BlockStateId, FacingExt, HorizontalFacingExt, Mirror, Rotation, tag,
-};
+use pumpkin_data::{Block, BlockState, BlockStateId, HorizontalFacingExt, Mirror, Rotation, tag};
 use pumpkin_macros::pumpkin_block;
 use pumpkin_util::math::position::BlockPos;
 use pumpkin_world::world::{BlockAccessor, BlockFlags};
@@ -11,7 +9,6 @@ use crate::block::{
     BlockBehaviour, BonemealArgs, CanPlaceAtArgs, GetStateForNeighborUpdateArgs, OnPlaceArgs,
     PathComputationType, RandomTickArgs,
 };
-use crate::entity::EntityBase;
 
 pub const MAX_AGE: u8 = 2;
 
@@ -57,7 +54,7 @@ impl BlockBehaviour for CocoaBlock {
         let mut props = CocoaProperties::default(args.block);
         props.age = 0;
 
-        let directions = args.player.get_entity().get_entity_facing_order();
+        let directions = args.nearest_looking_directions();
         for dir in directions {
             if let Some(facing) = dir.to_horizontal_facing()
                 && Self::can_survive(args.world, args.position, facing)

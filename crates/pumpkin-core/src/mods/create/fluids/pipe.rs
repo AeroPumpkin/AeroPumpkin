@@ -1273,19 +1273,56 @@ impl BlockMetadata for SmartFluidPipeBlock {
 }
 
 impl BlockBehaviour for SmartFluidPipeBlock {
+    /// `SmartFluidPipeBlock.getStateForPlacement` over `FaceAttachedHorizontalDirectionalBlock`.
     fn on_place(&self, args: OnPlaceArgs<'_>) -> BlockStateId {
-        let clicked = args.direction.opposite();
+        let looking_dirs = args.nearest_looking_directions();
         let horiz = args
             .player
             .get_entity()
             .get_horizontal_facing()
             .opposite()
             .to_block_direction();
-        let (face, facing) = match clicked {
-            BlockDirection::Up => ("floor", horiz),
-            BlockDirection::Down => ("ceiling", horiz),
-            h => ("wall", h),
+        let first = looking_dirs[0];
+        let (mut face, mut facing) = if first.to_axis() == Axis::Y {
+            let face = if first == BlockDirection::Up {
+                "ceiling"
+            } else {
+                "floor"
+            };
+            (face, horiz)
+        } else {
+            ("wall", first.opposite())
         };
+
+        let mut preferred_axis: Option<Axis> = None;
+        for dir in BlockDirection::all() {
+            if !can_connect_pipe(args.world, args.position, dir) {
+                continue;
+            }
+            if let Some(axis) = preferred_axis {
+                if axis != dir.to_axis() {
+                    preferred_axis = None;
+                    break;
+                }
+            } else {
+                preferred_axis = Some(dir.to_axis());
+            }
+        }
+
+        if preferred_axis == Some(Axis::Y) {
+            face = "wall";
+            facing = facing.opposite();
+        } else if let Some(axis) = preferred_axis {
+            if face == "wall" {
+                face = "floor";
+            }
+            for dir in looking_dirs {
+                if dir.to_axis() == axis {
+                    facing = dir.opposite();
+                }
+            }
+        }
+
         set_props(
             args.block,
             args.block.default_state.id,

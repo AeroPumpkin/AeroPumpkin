@@ -14,7 +14,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use pumpkin_data::tag::Taggable;
-use pumpkin_data::{Block, BlockDirection, BlockId, BlockStateId, FacingExt, mods};
+use pumpkin_data::{Block, BlockDirection, BlockId, BlockStateId, mods};
 use pumpkin_nbt::compound::NbtCompound;
 use pumpkin_nbt::tag::NbtTag;
 use pumpkin_util::math::position::BlockPos;
@@ -143,21 +143,13 @@ impl BlockBehaviour for SteeringWheelBlock {
     /// `getStateForPlacement`: on the floor when the player clicked the top
     /// of a block or looks down, else on the ceiling; facing the player.
     fn on_place(&self, args: OnPlaceArgs<'_>) -> BlockStateId {
-        let order = args.player.get_entity().get_entity_facing_order();
-        let floor = match args.direction.opposite() {
-            BlockDirection::Up => true,
-            BlockDirection::Down => false,
-            // `args.direction` is the way to the block clicked, so the
-            // player looked along it.
-            _ => order
-                .iter()
-                .map(FacingExt::to_block_direction)
-                .find(|direction| !BlockDirection::is_horizontal(direction))
-                .is_some_and(|direction| direction == BlockDirection::Down),
-        };
+        let order = args.nearest_looking_directions();
+        let floor = order
+            .into_iter()
+            .find(|direction| !direction.is_horizontal())
+            .is_some_and(|direction| direction == BlockDirection::Down);
         let facing = order
-            .iter()
-            .map(FacingExt::to_block_direction)
+            .into_iter()
             .find(BlockDirection::is_horizontal)
             .map_or(BlockDirection::South, |direction| direction.opposite());
         mods::state_with(

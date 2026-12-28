@@ -383,7 +383,8 @@ impl BlockBehaviour for ChassisBlock<false> {
     /// a linear chassis takes its axis; otherwise it lies along the way the
     /// player looks.
     fn on_place(&self, args: OnPlaceArgs<'_>) -> BlockStateId {
-        let placed_on = args.position.offset(args.direction.opposite().to_offset());
+        // `args.direction` points into the clicked block (`clickedFace.getOpposite()`).
+        let placed_on = args.position.offset(args.direction.to_offset());
         let (block, state) = args.world.get_block_and_state(&placed_on);
         let axis = if is_linear(block) {
             mods::state_prop(state.id, "axis").unwrap_or("y")

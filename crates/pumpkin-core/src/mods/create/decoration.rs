@@ -202,12 +202,13 @@ fn ladder_survives(world: &World, pos: &BlockPos, block: &Block, state: BlockSta
 impl BlockBehaviour for MetalLadderBlock {
     fn on_place(&self, args: OnPlaceArgs<'_>) -> BlockStateId {
         let waterlogged = bool_str(args.replacing.water_source());
-        if args.direction.is_horizontal() {
+        let clicked_face = args.direction.opposite();
+        if *args.position != args.use_item_on.position && clicked_face.is_horizontal() {
             let state = set_props(
                 args.block,
                 args.block.default_state.id,
                 &[
-                    ("facing", direction_name(args.direction)),
+                    ("facing", direction_name(clicked_face)),
                     ("waterlogged", waterlogged),
                 ],
             );
@@ -215,8 +216,7 @@ impl BlockBehaviour for MetalLadderBlock {
                 return state;
             }
         }
-        for dir in args.player.get_entity().get_entity_facing_order() {
-            let dir = dir.to_block_direction();
+        for dir in args.nearest_looking_directions() {
             if !dir.is_horizontal() {
                 continue;
             }
@@ -444,14 +444,16 @@ fn can_attach_vertically(
     }
     if side_block.name == "chain" || side_block.name == "minecraft:chain" {
         return side_block.properties(side_state.id).is_some_and(|p| {
-            p.to_props()
-                .contains(&pumpkin_data::Property::Axis(pumpkin_data::block_properties::Axis::Y))
+            p.to_props().contains(&pumpkin_data::Property::Axis(
+                pumpkin_data::block_properties::Axis::Y,
+            ))
         });
     }
     if side_block.name == "lantern" || side_block.name == "minecraft:lantern" {
-        let hanging = side_block
-            .properties(side_state.id)
-            .is_some_and(|p| p.to_props().contains(&pumpkin_data::Property::Hanging(true)));
+        let hanging = side_block.properties(side_state.id).is_some_and(|p| {
+            p.to_props()
+                .contains(&pumpkin_data::Property::Hanging(true))
+        });
         return (d == BlockDirection::Down) == hanging;
     }
     if side_block.name == PLACARD && connected_direction(side_state.id) == Some(d) {
@@ -1084,28 +1086,46 @@ impl BlockMetadata for PlacardBlock {
 
 impl BlockBehaviour for PlacardBlock {
     /// `FaceAttachedHorizontalDirectionalBlock.getStateForPlacement`, with
-    /// Create's floor facing turned around.
+    /// Create's floor facing reversed (`PlacardBlock.getStateForPlacement`).
     fn on_place(&self, args: OnPlaceArgs<'_>) -> BlockStateId {
-        // `args.direction` is the clicked face reversed.
-        let clicked_face = args.direction.opposite();
         let looking = args
             .player
             .get_entity()
             .get_horizontal_facing()
             .to_block_direction();
-        let (face, facing) = match clicked_face {
-            BlockDirection::Up => ("floor", looking.opposite()),
-            BlockDirection::Down => ("ceiling", looking),
-            dir => ("wall", dir.opposite()),
-        };
+        let waterlogged = bool_str(args.replacing.water_source());
+        for dir in args.nearest_looking_directions() {
+            let (face, facing) = if dir.to_axis() == Axis::Y {
+                if dir == BlockDirection::Up {
+                    ("ceiling", looking.opposite())
+                } else {
+                    ("floor", looking)
+                }
+            } else {
+                ("wall", dir.opposite())
+            };
+            let state = set_props(
+                args.block,
+                args.block.default_state.id,
+                &[
+                    ("face", face),
+                    ("facing", direction_name(facing)),
+                    ("powered", "false"),
+                    ("waterlogged", waterlogged),
+                ],
+            );
+            if placard_can_attach_lenient(args.world, args.position, state) {
+                return state;
+            }
+        }
         set_props(
             args.block,
             args.block.default_state.id,
             &[
-                ("face", face),
-                ("facing", direction_name(facing)),
+                ("face", "floor"),
+                ("facing", direction_name(looking)),
                 ("powered", "false"),
-                ("waterlogged", bool_str(args.replacing.water_source())),
+                ("waterlogged", waterlogged),
             ],
         )
     }

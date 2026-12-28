@@ -4,7 +4,6 @@
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 
-use pumpkin_data::FacingExt;
 use pumpkin_data::block_properties::{Axis, RedstoneWireLikeProperties};
 use pumpkin_data::item_stack::ItemStack;
 use pumpkin_data::sound::{Sound, SoundCategory};
@@ -23,10 +22,10 @@ use crate::block::blocks::redstone::{block_receives_redstone_power, get_redstone
 use crate::block::entities::BlockEntity;
 use crate::block::registry::BlockActionResult;
 use crate::block::{
-    BlockBehaviour, BlockIsReplacing, BlockMetadata, CanPlaceAtArgs, EmitsRedstonePowerArgs,
-    GetRedstonePowerArgs, GetStateForNeighborUpdateArgs, NormalUseArgs, OnNeighborUpdateArgs,
-    OnPlaceArgs, OnScheduledTickArgs, OnShortInteractArgs, OnStateReplacedArgs, PlacedArgs,
-    PlayerPlacedArgs, SetValueSettingsArgs, UseWithItemArgs,
+    BlockBehaviour, BlockMetadata, CanPlaceAtArgs, EmitsRedstonePowerArgs, GetRedstonePowerArgs,
+    GetStateForNeighborUpdateArgs, NormalUseArgs, OnNeighborUpdateArgs, OnPlaceArgs,
+    OnScheduledTickArgs, OnShortInteractArgs, OnStateReplacedArgs, PlacedArgs, PlayerPlacedArgs,
+    SetValueSettingsArgs, UseWithItemArgs,
 };
 use crate::entity::EntityBase;
 use crate::entity::player::Player;
@@ -239,21 +238,7 @@ impl BlockBehaviour for AnalogLeverBlock {
     /// first of the nearest looking directions the lever can hang on; a
     /// vertical one makes it floor or ceiling, the rest wall mounted.
     fn on_place(&self, args: OnPlaceArgs<'_>) -> BlockStateId {
-        // `args.direction` is the clicked face reversed.
-        let clicked_face = args.direction.opposite();
-        let mut directions = args
-            .player
-            .get_entity()
-            .get_entity_facing_order()
-            .map(|facing| facing.to_block_direction());
-        if matches!(args.replacing, BlockIsReplacing::None) {
-            // `getNearestLookingDirections` puts the clicked face first.
-            let into = clicked_face.opposite();
-            if let Some(at) = directions.iter().position(|direction| *direction == into) {
-                directions.copy_within(0..at, 1);
-                directions[0] = into;
-            }
-        }
+        let directions = args.nearest_looking_directions();
         let horizontal = args
             .player
             .get_entity()

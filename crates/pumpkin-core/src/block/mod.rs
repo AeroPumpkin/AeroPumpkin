@@ -359,6 +359,38 @@ pub struct OnPlaceArgs<'a> {
     pub use_item_on: &'a SUseItemOn,
 }
 
+impl OnPlaceArgs<'_> {
+    /// Vanilla `BlockPlaceContext.getNearestLookingDirections()`.
+    ///
+    /// Returns the 6 directions ordered from nearest to the player's look
+    /// vector to farthest, promoting the direction into the clicked block
+    /// (`self.direction`, i.e. `clickedFace.getOpposite()`) to index 0 when
+    /// placing against a block face rather than replacing the clicked block.
+    #[must_use]
+    pub fn nearest_looking_directions(&self) -> [BlockDirection; 6] {
+        let mut directions = self
+            .player
+            .get_entity()
+            .get_entity_facing_order()
+            .map(|facing| pumpkin_data::FacingExt::to_block_direction(&facing));
+        if *self.position != self.use_item_on.position {
+            promote_direction(&mut directions, self.direction);
+        }
+        directions
+    }
+}
+
+/// Promotes `target` to index 0 while preserving the relative order of
+/// preceding directions (`BlockPlaceContext.getNearestLookingDirections`).
+pub(crate) fn promote_direction(directions: &mut [BlockDirection; 6], target: BlockDirection) {
+    if let Some(at) = directions.iter().position(|dir| *dir == target)
+        && at > 0
+    {
+        directions.copy_within(0..at, 1);
+        directions[0] = target;
+    }
+}
+
 pub struct RandomTickArgs<'a> {
     pub world: &'a Arc<World>,
     pub block: &'a Block,
@@ -681,4 +713,36 @@ pub fn calculate_comparator_output(inventory: &dyn pumpkin_inventory::Inventory)
     let percentage = fill_sum / (size as f32);
     let output = 1.0 + percentage * 14.0;
     output.floor() as u8
+}
+
+#[cfg(test)]
+mod tests {
+    use super::promote_direction;
+    use pumpkin_data::BlockDirection;
+
+    #[test]
+    fn promote_direction_moves_clicked_face_opposite_to_front() {
+        let mut dirs = [
+            BlockDirection::North,
+            BlockDirection::East,
+            BlockDirection::Down,
+            BlockDirection::Up,
+            BlockDirection::West,
+            BlockDirection::South,
+        ];
+        // Clicking the top of a block promotes `Down` (into the block) to index 0
+        // while preserving the relative order of the remaining directions.
+        promote_direction(&mut dirs, BlockDirection::Down);
+        assert_eq!(
+            dirs,
+            [
+                BlockDirection::Down,
+                BlockDirection::North,
+                BlockDirection::East,
+                BlockDirection::Up,
+                BlockDirection::West,
+                BlockDirection::South,
+            ]
+        );
+    }
 }

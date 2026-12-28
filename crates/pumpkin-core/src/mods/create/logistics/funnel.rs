@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex, Weak};
 use pumpkin_data::block_properties::Axis;
 use pumpkin_data::data_component_impl::EquipmentSlot;
 use pumpkin_data::item_stack::ItemStack;
-use pumpkin_data::{Block, BlockDirection, BlockId, BlockState, BlockStateId, FacingExt, mods};
+use pumpkin_data::{Block, BlockDirection, BlockId, BlockState, BlockStateId, mods};
 use pumpkin_inventory::player::player_inventory::PlayerInventory;
 use pumpkin_nbt::compound::NbtCompound;
 use pumpkin_protocol::java::client::play::CCustomPayload;
@@ -976,8 +976,8 @@ impl BlockBehaviour for FunnelBlock {
         );
 
         let mut chosen = base;
-        for looking in args.player.get_entity().get_entity_facing_order() {
-            let facing = looking.to_block_direction().opposite();
+        for looking in args.nearest_looking_directions() {
+            let facing = looking.opposite();
             let candidate = set_props(args.block, base, &[("facing", direction_name(facing))]);
             if can_survive_funnel(args.world, args.position, candidate) {
                 chosen = candidate;

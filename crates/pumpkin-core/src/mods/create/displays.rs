@@ -422,17 +422,27 @@ impl BlockMetadata for NixieTubeBlock {
 }
 
 impl BlockBehaviour for NixieTubeBlock {
+    /// `DoubleFaceAttachedBlock.getStateForPlacement` + `NixieTubeBlock.getStateForPlacement`.
     fn on_place(&self, args: OnPlaceArgs<'_>) -> BlockStateId {
-        let clicked = args.direction.opposite();
-        let horiz = args
-            .player
-            .get_entity()
-            .get_horizontal_facing()
-            .to_block_direction();
-        let (double_face, facing) = match clicked {
-            BlockDirection::Up => ("floor", horiz.rotate_clockwise()),
-            BlockDirection::Down => ("ceiling", horiz.rotate_clockwise()),
-            wall => ("wall", wall),
+        let entity = args.player.get_entity();
+        let horiz = entity.get_horizontal_facing().to_block_direction();
+        let look = pumpkin_util::math::vector3::Vector3::from_yaw_pitch(
+            entity.yaw.load(),
+            entity.pitch.load(),
+        );
+        let first = args.nearest_looking_directions()[0];
+        let (double_face, facing) = if first.to_axis() == pumpkin_data::block_properties::Axis::Y {
+            let face = if first == BlockDirection::Up {
+                "ceiling"
+            } else {
+                "floor"
+            };
+            (face, horiz.rotate_clockwise())
+        } else {
+            let cw = first.rotate_clockwise().to_offset();
+            let dot = look.x * f64::from(cw.x) + look.z * f64::from(cw.z);
+            let face = if dot < 0.0 { "wall_reversed" } else { "wall" };
+            (face, first.opposite())
         };
         set_props(
             args.block,

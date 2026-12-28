@@ -1504,8 +1504,9 @@ impl<const STRESS: bool> BlockBehaviour for GaugeBlock<STRESS> {
     /// `getStateForPlacement`: on a shaft, with its dial to the player;
     /// else as a `DirectionalAxisKineticBlock`.
     fn on_place(&self, args: OnPlaceArgs<'_>) -> BlockStateId {
+        // `args.direction` points into the clicked block (`clickedFace.getOpposite()`).
         let clicked = args.direction.opposite();
-        let placed_on = args.position.offset(clicked.to_offset());
+        let placed_on = args.position.offset(args.direction.to_offset());
         let (block, state) = args.world.get_block_and_state(&placed_on);
         if rotation(block, state.id).is_some_and(|it| it.has_shaft_towards(state.id, clicked)) {
             let default = args.block.default_state.id;

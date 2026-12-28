@@ -1321,8 +1321,7 @@ impl BlockBehaviour for PackagerBlock {
     /// inventory block if one is nearby.
     fn on_place(&self, args: OnPlaceArgs<'_>) -> BlockStateId {
         let mut preferred = None;
-        for looking in args.player.get_entity().get_entity_facing_order() {
-            let face = looking.to_block_direction();
+        for face in args.nearest_looking_directions() {
             let adj = args.position.offset(face.to_offset());
             if packager_at(args.world, &adj).is_some() {
                 continue;

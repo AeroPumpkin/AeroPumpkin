@@ -1,11 +1,10 @@
 use crate::block::{
     BlockBehaviour, CanPlaceAtArgs, GetStateForNeighborUpdateArgs, OnPlaceArgs, OnScheduledTickArgs,
 };
-use crate::entity::EntityBase;
 use crate::world::World;
 use pumpkin_data::BlockStateId;
-use pumpkin_data::block_properties::{Facing, LadderLikeProperties};
-use pumpkin_data::{Block, BlockDirection, FacingExt, HorizontalFacingExt};
+use pumpkin_data::block_properties::LadderLikeProperties;
+use pumpkin_data::{Block, BlockDirection, HorizontalFacingExt};
 use pumpkin_macros::pumpkin_block;
 use pumpkin_util::math::position::BlockPos;
 use pumpkin_util::math::vector3::Vector3;
@@ -32,12 +31,12 @@ impl BlockBehaviour for LadderBlock {
         }
         let mut props = LadderLikeProperties::default(args.block);
 
-        let directions = args.player.get_entity().get_entity_facing_order();
+        let directions = args.nearest_looking_directions();
         for dir in directions {
-            if dir == Facing::Up || dir == Facing::Down {
+            if !dir.is_horizontal() {
                 continue;
             }
-            if !can_place_ladder_at(args.world, args.position, dir.to_block_direction()) {
+            if !can_place_ladder_at(args.world, args.position, dir) {
                 continue;
             }
             if let Some(facing) = dir.opposite().to_horizontal_facing() {

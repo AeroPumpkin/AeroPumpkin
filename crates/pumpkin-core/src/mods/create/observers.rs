@@ -358,7 +358,7 @@ impl BlockBehaviour for SmartObserverBlock {
         } else {
             look.opposite()
         };
-        for dir in BlockDirection::all() {
+        for dir in args.nearest_looking_directions() {
             let adj = args.position.offset(dir.to_offset());
             if has_observable_target(args.world, &adj, dir.opposite()) {
                 chosen = dir;
@@ -857,8 +857,12 @@ impl BlockBehaviour for ThresholdSwitchBlock {
             .get_entity()
             .get_horizontal_facing()
             .to_block_direction();
-        let mut chosen = look;
-        for dir in BlockDirection::all() {
+        let mut chosen = if args.player.get_entity().is_sneaking() {
+            look
+        } else {
+            look.opposite()
+        };
+        for dir in args.nearest_looking_directions() {
             let adj = args.position.offset(dir.to_offset());
             if inventory::has_handler_at(args.world, &adj)
                 || fluids::has_fluid_handler_at(args.world, &adj, dir.opposite())
