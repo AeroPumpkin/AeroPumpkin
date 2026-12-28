@@ -1586,12 +1586,16 @@ pub fn handle_riding_packet(player: &Arc<Player>, data: &[u8]) {
     let Some((pos, stop)) = decode_riding_packet(data) else {
         return;
     };
-    if player.is_spectator() || !player.may_build() {
+    if player.is_spectator() {
         return;
     }
     let world = player.world();
+    let max_reach = f64::from(MAX_CHAIN_LENGTH * 2);
+    let shown = world.shown_position(&pos);
+    let eye = player.eye_position();
+    let dist_sq = (shown.x - eye.x).powi(2) + (shown.y - eye.y).powi(2) + (shown.z - eye.z).powi(2);
     if !world.level.is_chunk_loaded(&pos.chunk_position())
-        || !world.block_within_reach(player, &pos, f64::from(MAX_CHAIN_LENGTH * 2))
+        || dist_sq > max_reach * max_reach
         || conveyor_at(&world, &pos).is_none()
     {
         return;

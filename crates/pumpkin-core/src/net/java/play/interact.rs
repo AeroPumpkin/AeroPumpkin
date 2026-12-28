@@ -145,7 +145,19 @@ impl JavaClient {
                                     );
                                 }
                             }
-                            player.inventory().set_stack_in_hand(hand, stack);
+                            let changed = !stack.are_equal(&before);
+                            player.inventory().set_stack_in_hand(hand, stack.clone());
+                            if changed {
+                                let slot_index = match hand {
+                                    pumpkin_util::Hand::Right => {
+                                        player.inventory().get_selected_slot() as usize
+                                    }
+                                    pumpkin_util::Hand::Left => {
+                                        pumpkin_inventory::player::player_inventory::PlayerInventory::OFF_HAND_SLOT
+                                    }
+                                };
+                                player.sync_hand_slot(slot_index, stack);
+                            }
                         }
                     }
                 }

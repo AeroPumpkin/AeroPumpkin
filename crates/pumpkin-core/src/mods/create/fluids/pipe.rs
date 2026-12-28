@@ -899,48 +899,56 @@ fn can_connect_pipe(world: &World, pos: &BlockPos, side: BlockDirection) -> bool
     has_fluid_handler_at(world, &neighbor, side.opposite())
 }
 
-fn compute_pipe_state(
+fn direction_index(direction: BlockDirection) -> usize {
+    BlockDirection::all()
+        .iter()
+        .position(|d| *d == direction)
+        .unwrap_or(0)
+}
+
+/// Create's `FluidPipeBlock.updateBlockState`: every side that is not
+/// `ignore` connects to what it can (an ignored side keeps what it had); a
+/// single connection opens its far end too; with nothing to connect to the
+/// pipe keeps a straight pair it had, or takes `preferred` and its opposite.
+fn update_pipe_state(
     world: &World,
     block: &Block,
     state: BlockStateId,
+    preferred: BlockDirection,
+    ignore: Option<BlockDirection>,
     pos: &BlockPos,
 ) -> BlockStateId {
-    let mut open = [false; 6];
     let dirs = BlockDirection::all();
-    let mut count = 0usize;
-    let mut only_dir = None;
-    for (i, dir) in dirs.iter().enumerate() {
-        if can_connect_pipe(world, pos, *dir) {
-            open[i] = true;
-            count += 1;
-            only_dir = Some(*dir);
-        }
+    let open = |d: BlockDirection| flag(state, direction_name(d));
+    let previous_sides = dirs.iter().filter(|d| open(**d)).count();
+
+    let mut connected = [false; 6];
+    for (i, d) in dirs.iter().enumerate() {
+        connected[i] = if Some(*d) == ignore {
+            open(*d)
+        } else {
+            can_connect_pipe(world, pos, *d)
+        };
     }
-    if count == 1
-        && let Some(dir) = only_dir
-        && let Some(opp_idx) = dirs.iter().position(|&d| d == dir.opposite())
-    {
-        open[opp_idx] = true;
-    } else if count == 0 {
-        // Keep a straight axis open (default up/down or previous).
-        for (i, dir) in dirs.iter().enumerate() {
-            if flag(state, direction_name(*dir)) {
-                open[i] = true;
-                count += 1;
-            }
+
+    // Add the opposite end when only one side connects.
+    let sides: Vec<usize> = (0..6).filter(|i| connected[*i]).collect();
+    if let [only] = sides[..] {
+        connected[direction_index(dirs[only].opposite())] = true;
+    } else if sides.is_empty() {
+        // If we can't connect to anything and weren't connected before, do
+        // nothing; else use the preferred direction.
+        if previous_sides == 2 {
+            return state;
         }
-        if count == 0 {
-            for (i, dir) in dirs.iter().enumerate() {
-                if dir.to_axis() == Axis::Y {
-                    open[i] = true;
-                }
-            }
-        }
+        connected[direction_index(preferred)] = true;
+        connected[direction_index(preferred.opposite())] = true;
     }
+
     let props: Vec<(&str, &str)> = dirs
         .iter()
         .enumerate()
-        .map(|(i, d)| (direction_name(*d), bool_str(open[i])))
+        .map(|(i, d)| (direction_name(*d), bool_str(connected[i])))
         .collect();
     set_props(block, state, &props)
 }
@@ -959,13 +967,18 @@ impl BlockMetadata for FluidPipeBlock {
 }
 
 impl BlockBehaviour for FluidPipeBlock {
+    /// `getStateForPlacement`: the default state towards the way the player
+    /// looks, connected as `updateBlockState` has it. The default state has
+    /// every side open (Create registers no default), so a pipe in the open
+    /// ends up a straight pair along the look, not a six-way cross.
     fn on_place(&self, args: OnPlaceArgs<'_>) -> BlockStateId {
         let base = set_props(
             args.block,
             args.block.default_state.id,
             &[("waterlogged", bool_str(args.replacing.water_source()))],
         );
-        compute_pipe_state(args.world, args.block, base, args.position)
+        let looking = args.player.get_entity().get_entity_facing_order()[0].to_block_direction();
+        update_pipe_state(args.world, args.block, base, looking, None, args.position)
     }
 
     fn placed(&self, args: PlacedArgs<'_>) {
@@ -978,11 +991,20 @@ impl BlockBehaviour for FluidPipeBlock {
         }
     }
 
+    /// `updateShape`: the side away from the changed neighbour keeps what it
+    /// had, the rest connects anew.
     fn get_state_for_neighbor_update(
         &self,
         args: GetStateForNeighborUpdateArgs<'_>,
     ) -> BlockStateId {
-        compute_pipe_state(args.world, args.block, args.state_id, args.position)
+        update_pipe_state(
+            args.world,
+            args.block,
+            args.state_id,
+            args.direction,
+            Some(args.direction.opposite()),
+            args.position,
+        )
     }
 
     fn use_with_item(&self, args: UseWithItemArgs<'_>) -> BlockActionResult {
@@ -1072,6 +1094,8 @@ impl BlockBehaviour for EncasedFluidPipeBlock {
             }
             if let Some(pipe) = Block::from_registry_key(FLUID_PIPE) {
                 let state = args.world.get_block_state_id(args.position);
+                // `transferSixWayProperties` onto the default pipe, then
+                // `updateBlockState` from the first open side.
                 let props: Vec<(&str, &str)> = BlockDirection::all()
                     .iter()
                     .map(|d| {
@@ -1081,7 +1105,19 @@ impl BlockBehaviour for EncasedFluidPipeBlock {
                         )
                     })
                     .collect();
-                let next = set_props(pipe, pipe.default_state.id, &props);
+                let equivalent = set_props(pipe, pipe.default_state.id, &props);
+                let first_found = BlockDirection::all()
+                    .into_iter()
+                    .find(|d| flag(state, direction_name(*d)))
+                    .unwrap_or(BlockDirection::Up);
+                let next = update_pipe_state(
+                    args.world,
+                    pipe,
+                    equivalent,
+                    first_found,
+                    None,
+                    args.position,
+                );
                 args.world
                     .set_block_state(args.position, next, BlockFlags::NOTIFY_ALL);
                 args.world
@@ -1123,13 +1159,31 @@ impl BlockBehaviour for GlassFluidPipeBlock {
             }
             if let Some(pipe) = Block::from_registry_key(FLUID_PIPE) {
                 let state = args.world.get_block_state_id(args.position);
-                let next =
-                    compute_pipe_state(args.world, pipe, pipe.default_state.id, args.position);
-                let next = set_props(
-                    pipe,
-                    next,
-                    &[("waterlogged", bool_str(flag(state, "waterlogged")))],
-                );
+                // `AxisPipeBlock.toRegularPipe`: the pipe starts open along the
+                // axis's positive way, then `updateBlockState` from there.
+                let axis = match mods::state_prop(state, "axis") {
+                    Some("x") => Axis::X,
+                    Some("z") => Axis::Z,
+                    _ => Axis::Y,
+                };
+                let side = [
+                    BlockDirection::East,
+                    BlockDirection::Up,
+                    BlockDirection::South,
+                ]
+                .into_iter()
+                .find(|d| d.to_axis() == axis)
+                .unwrap_or(BlockDirection::Up);
+                let base_props: Vec<(&str, &str)> = BlockDirection::all()
+                    .iter()
+                    .map(|d| (direction_name(*d), bool_str(d.to_axis() == axis)))
+                    .chain(std::iter::once((
+                        "waterlogged",
+                        bool_str(flag(state, "waterlogged")),
+                    )))
+                    .collect();
+                let base = set_props(pipe, pipe.default_state.id, &base_props);
+                let next = update_pipe_state(args.world, pipe, base, side, None, args.position);
                 args.world
                     .set_block_state(args.position, next, BlockFlags::NOTIFY_ALL);
                 args.world

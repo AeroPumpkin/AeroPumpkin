@@ -54,6 +54,19 @@ impl PlayerInventory {
     /// Slot index for the off-hand (40).
     pub const OFF_HAND_SLOT: usize = 40;
 
+    /// Converts a raw [`PlayerInventory`] slot index to a Java
+    /// `InventoryMenu` (container id 0) network slot index.
+    #[must_use]
+    pub const fn to_container_slot(slot: usize) -> i16 {
+        match slot {
+            0..9 => (slot + 36) as i16,
+            9..36 => slot as i16,
+            36..40 => (44 - slot) as i16,
+            Self::OFF_HAND_SLOT => 45,
+            other => other as i16,
+        }
+    }
+
     /// Creates a new player inventory.
     ///
     /// # Arguments
@@ -468,8 +481,9 @@ impl PlayerInventory {
             if self.insert_stack(room_for_stack, &mut stack.split(items_fit)) && notify_client {
                 let stack_serializer =
                     ItemStackSerializer::from(self.get_stack(room_for_stack as usize));
+                let container_slot = Self::to_container_slot(room_for_stack as usize);
                 player.enqueue_slot_packet(
-                    &CSetContainerSlot::new(0, 0, room_for_stack, &stack_serializer),
+                    &CSetContainerSlot::new(0, 0, container_slot, &stack_serializer),
                     None,
                     0,
                 );
@@ -622,5 +636,32 @@ impl PlayerInventory {
     /// Gets the currently selected hotbar slot index.
     pub fn get_selected_slot(&self) -> u8 {
         self.selected_slot.load(Ordering::Relaxed)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::PlayerInventory;
+
+    #[test]
+    fn to_container_slot_maps_inventory_menu_indices() {
+        // Hotbar 0..9 -> InventoryMenu 36..45
+        for slot in 0..9 {
+            assert_eq!(PlayerInventory::to_container_slot(slot), (slot + 36) as i16);
+        }
+        // Main storage 9..36 -> InventoryMenu 9..36
+        for slot in 9..36 {
+            assert_eq!(PlayerInventory::to_container_slot(slot), slot as i16);
+        }
+        // Armor 36..40 (boots..helmet) -> InventoryMenu 8..=5 (helmet..boots)
+        assert_eq!(PlayerInventory::to_container_slot(36), 8);
+        assert_eq!(PlayerInventory::to_container_slot(37), 7);
+        assert_eq!(PlayerInventory::to_container_slot(38), 6);
+        assert_eq!(PlayerInventory::to_container_slot(39), 5);
+        // Off-hand 40 -> InventoryMenu 45
+        assert_eq!(
+            PlayerInventory::to_container_slot(PlayerInventory::OFF_HAND_SLOT),
+            45
+        );
     }
 }

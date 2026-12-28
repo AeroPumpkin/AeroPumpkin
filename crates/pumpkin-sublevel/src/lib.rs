@@ -800,6 +800,10 @@ struct SubLevel {
     throttle: f32,
     /// The body feels gravity and air.
     active: bool,
+    /// Whether this sub-level is currently being simulated (e.g. tracked by a
+    /// player, dragged, or disassembling). Paused sub-levels keep their pose
+    /// and velocity without stepping Rapier or requesting surroundings.
+    simulated: bool,
 }
 
 struct Surroundings {
@@ -1065,6 +1069,7 @@ impl SubLevelSystem {
             last_pose: (Isometry::identity(), false),
             throttle: 1.0,
             active: false,
+            simulated: true,
         });
         self.index_of_id.insert(id, self.sublevels.len() - 1);
         id
@@ -1159,6 +1164,42 @@ impl SubLevelSystem {
         true
     }
 
+    /// Enables or pauses physics simulation for sub-level `id`.
+    ///
+    /// Pausing a sub-level disables its rigid body in Rapier (preserving pose
+    /// and velocity), clears its sampled surroundings and pending requests, and
+    /// skips it during [`Self::step`] and [`Self::take_surroundings_requests`].
+    /// Resuming re-requests surroundings before re-enabling the body so it
+    /// cannot fall through unloaded terrain.
+    pub fn set_simulated(&mut self, id: u32, simulated: bool) -> bool {
+        let Some(index) = self.index_of(id) else {
+            return false;
+        };
+        if self.sublevels[index].simulated == simulated {
+            return false;
+        }
+        self.sublevels[index].simulated = simulated;
+        if simulated {
+            self.activate(index);
+        } else {
+            self.sublevels[index].surroundings_pending = None;
+            self.sublevels[index].active = false;
+            self.clear_surroundings(index);
+            let body_handle = self.sublevels[index].body;
+            if let Some(body) = self.bodies.get_mut(body_handle) {
+                body.set_enabled(false);
+            }
+        }
+        true
+    }
+
+    /// Whether sub-level `id` is currently enabled for simulation.
+    #[must_use]
+    pub fn is_simulated(&self, id: u32) -> bool {
+        self.index_of(id)
+            .is_some_and(|index| self.sublevels[index].simulated)
+    }
+
     /// Sub-levels whose surroundings are missing or no longer reach around
     /// their blocks, with the region the host should sample for each. The
     /// host answers each with [`Self::set_surroundings`] or
@@ -1166,6 +1207,9 @@ impl SubLevelSystem {
     pub fn take_surroundings_requests(&mut self) -> Vec<(u32, SurroundingsRequest)> {
         let mut requests = Vec::new();
         for sublevel in &mut self.sublevels {
+            if !sublevel.simulated {
+                continue;
+            }
             let Some(analysed) = &sublevel.content else {
                 continue;
             };
@@ -1317,7 +1361,8 @@ impl SubLevelSystem {
         // Set going again, if it had to wait past the edge of the old ones;
         // a body being turned about its pivot stays where the turn keeps it.
         let spun = matches!(self.sublevels[index].hold, Some(Hold::Spun { .. }));
-        if let Some(body) = self.bodies.get_mut(self.sublevels[index].body)
+        if self.sublevels[index].simulated
+            && let Some(body) = self.bodies.get_mut(self.sublevels[index].body)
             && !spun
         {
             body.set_body_type(RigidBodyType::Dynamic, true);
@@ -1390,12 +1435,17 @@ impl SubLevelSystem {
     /// content and a world to stand on.
     fn activate(&mut self, index: usize) {
         let sublevel = &self.sublevels[index];
-        if sublevel.active || sublevel.content.is_none() || sublevel.surroundings.is_none() {
+        if sublevel.active
+            || !sublevel.simulated
+            || sublevel.content.is_none()
+            || sublevel.surroundings.is_none()
+        {
             return;
         }
         let Some(body) = self.bodies.get_mut(sublevel.body) else {
             return;
         };
+        body.set_enabled(true);
         body.set_gravity_scale(1.0, true);
         body.wake_up(true);
         self.sublevels[index].active = true;
@@ -2146,6 +2196,13 @@ impl SubLevelSystem {
     /// wheels rotate smoothly across substeps and wake up resting bodies.
     fn advance_contraptions(&mut self) {
         for live in self.contraptions.values_mut() {
+            if !self
+                .index_of_id
+                .get(&live.sublevel)
+                .is_some_and(|&idx| self.sublevels[idx].simulated)
+            {
+                continue;
+            }
             let spinning = live.local_angvel.norm_squared() > 1e-8;
             let moving = live.local_linvel.norm_squared() > 1e-8;
             if !spinning && !moving {
@@ -2185,6 +2242,9 @@ impl SubLevelSystem {
     /// The point is already in the world.
     fn apply_thrusts(&mut self) {
         for thrust in &self.thrusts {
+            if !self.is_active(thrust.sublevel) {
+                continue;
+            }
             let Some(body) = self
                 .body_of(thrust.sublevel)
                 .and_then(|body| self.bodies.get_mut(body))
@@ -2479,15 +2539,15 @@ impl SubLevelSystem {
     /// Whether sub-level `id` is carrying anything and has a world to
     /// stand on, so that it is simulated.
     fn is_active(&self, id: u32) -> bool {
-        self.sublevels
-            .iter()
-            .any(|sublevel| sublevel.id == id && sublevel.active)
+        self.index_of(id)
+            .is_some_and(|idx| self.sublevels[idx].active && self.sublevels[idx].simulated)
     }
 
     /// Re-ties every dragged sub-level for this substep.
     fn retie_dragged(&mut self) {
         for index in 0..self.sublevels.len() {
             if self.sublevels[index].active
+                && self.sublevels[index].simulated
                 && matches!(self.sublevels[index].hold, Some(Hold::Dragged { .. }))
             {
                 self.retie(index);
@@ -2560,7 +2620,7 @@ impl SubLevelSystem {
             else {
                 continue;
             };
-            if !self.sublevels[index].active || speed == 0.0 {
+            if !self.sublevels[index].active || !self.sublevels[index].simulated || speed == 0.0 {
                 continue;
             }
             let Some(body) = self.bodies.get(self.sublevels[index].body) else {
@@ -2689,15 +2749,27 @@ impl SubLevelSystem {
 
     /// Advances the simulation by one world tick.
     pub fn step(&mut self) -> Step {
+        if !self.sublevels.iter().any(|sublevel| sublevel.simulated) && self.ropes.is_empty() {
+            return Step {
+                bodies: self.snapshots(),
+                impacts: Vec::new(),
+                recovered: Vec::new(),
+                gone: Vec::new(),
+                snapping: self.snapping.clone(),
+            };
+        }
         let air = self.air;
         for sublevel in &mut self.sublevels {
+            if !sublevel.simulated {
+                continue;
+            }
             if let Some(content) = sublevel.content.as_mut() {
                 content.advance(TICK_DT);
             }
         }
         let mut recovered = Vec::new();
         for sublevel in &mut self.sublevels {
-            if !sublevel.active {
+            if !sublevel.active || !sublevel.simulated {
                 continue;
             }
             if let Some(body) = self.bodies.get(sublevel.body)
@@ -2710,7 +2782,7 @@ impl SubLevelSystem {
             self.turn_spun();
             self.retie_dragged();
             for sublevel in &mut self.sublevels {
-                if !sublevel.active {
+                if !sublevel.active || !sublevel.simulated {
                     continue;
                 }
                 let Some(body) = self.bodies.get_mut(sublevel.body) else {
@@ -2767,24 +2839,7 @@ impl SubLevelSystem {
             // Checked between the substeps: a body that just left the
             // numbers must not reach the next substep's broad phase, which
             // sizes its grid from the bodies' extents.
-            for sublevel in &mut self.sublevels {
-                let (pose, known) = sublevel.last_pose;
-                let Some(body) = self.bodies.get_mut(sublevel.body) else {
-                    continue;
-                };
-                let rotation = body.rotation();
-                if sane((*body.translation()).into())
-                    && sane((*body.linvel()).into())
-                    && sane((*body.angvel()).into())
-                    && rotation.coords.iter().all(|value| value.is_finite())
-                {
-                    continue;
-                }
-                body.set_position(pose, known);
-                body.set_linvel(Vector::zeros(), known);
-                body.set_angvel(Vector::zeros(), known);
-                recovered.push(sublevel.id);
-            }
+            self.recover_invalid_bodies(&mut recovered);
         }
         Step {
             bodies: self.snapshots(),
@@ -2795,11 +2850,35 @@ impl SubLevelSystem {
         }
     }
 
+    fn recover_invalid_bodies(&mut self, recovered: &mut Vec<u32>) {
+        for sublevel in &mut self.sublevels {
+            if !sublevel.simulated {
+                continue;
+            }
+            let (pose, known) = sublevel.last_pose;
+            let Some(body) = self.bodies.get_mut(sublevel.body) else {
+                continue;
+            };
+            let rotation = body.rotation();
+            if sane((*body.translation()).into())
+                && sane((*body.linvel()).into())
+                && sane((*body.angvel()).into())
+                && rotation.coords.iter().all(|value| value.is_finite())
+            {
+                continue;
+            }
+            body.set_position(pose, known);
+            body.set_linvel(Vector::zeros(), known);
+            body.set_angvel(Vector::zeros(), known);
+            recovered.push(sublevel.id);
+        }
+    }
+
     /// What the bodies bring to the substep, for gauging the hits in it.
     fn note_entering_velocities(&mut self) {
         self.impacts.before.clear();
         for sublevel in &self.sublevels {
-            if !sublevel.active {
+            if !sublevel.active || !sublevel.simulated {
                 continue;
             }
             if let Some(body) = self.bodies.get(sublevel.body) {
@@ -2815,6 +2894,9 @@ impl SubLevelSystem {
     fn past_height_limits(&self) -> Vec<u32> {
         let mut gone = Vec::new();
         for sublevel in &self.sublevels {
+            if !sublevel.simulated {
+                continue;
+            }
             let (Some(analysed), Some(body)) = (&sublevel.content, self.bodies.get(sublevel.body))
             else {
                 continue;
@@ -5140,7 +5222,7 @@ mod tests {
 
             // Drive target smoothly across 90°, 180°, 270° to verify both axis
             // alignment (zero off-axis tilt) and wraparound continuity.
-            for &deg in &[90.0_f32, 180.0, 270.0] {
+            for &deg in &[90.0f32, 180.0, 270.0] {
                 let goal = deg.to_radians();
                 for _ in 0..80 {
                     system.set_swivels(&[Swivel {
@@ -5242,12 +5324,8 @@ mod tests {
             let _ = system.step();
             angle += omega * TICK_DT;
         }
-        let snap = system
-            .step()
-            .bodies
-            .into_iter()
-            .find(|b| b.id == id)
-            .unwrap();
+        let snap = system.step().bodies[0];
+        assert_eq!(snap.id, id);
         assert!(
             snap.position[1] > 1.2,
             "wheels should support chassis above floor (top y=0), got y={}",
@@ -5258,6 +5336,42 @@ mod tests {
             "spinning wheels (+X omega) should drive car forward (+Z), got pos={:?} vel={:?}",
             snap.position,
             snap.linear_velocity
+        );
+    }
+
+    #[test]
+    fn paused_sublevel_skips_surroundings_and_holds_pose() {
+        let mut system = SubLevelSystem::new(Air::default());
+        let id = system.spawn([0.0, 20.0, 0.0]);
+        system.set_content(id, slab(2, 2));
+        assert!(system.set_simulated(id, false));
+        assert!(
+            system.take_surroundings_requests().is_empty(),
+            "paused sublevel must not request surroundings"
+        );
+        for _ in 0..20 {
+            let step = system.step();
+            assert_eq!(step.bodies[0].position, [0.0, 20.0, 0.0]);
+        }
+
+        // Resuming re-requests surroundings and falls once they arrive.
+        assert!(system.set_simulated(id, true));
+        assert_eq!(system.take_surroundings_requests().len(), 1);
+        // Without surroundings yet, the body still stays put (cannot fall
+        // through unloaded terrain).
+        let waiting = system.step();
+        assert_eq!(waiting.bodies[0].position, [0.0, 20.0, 0.0]);
+
+        system.cancel_surroundings(id);
+        serve(&mut system, 0);
+        for _ in 0..10 {
+            let _ = system.step();
+        }
+        let resumed = system.snapshots()[0];
+        assert!(
+            resumed.position[1] < 19.5,
+            "resumed sublevel should fall after surroundings arrive, got y={}",
+            resumed.position[1]
         );
     }
 }

@@ -6664,6 +6664,15 @@ impl World {
             return None;
         }
 
+        // A package item dropped in the world is a box, not a dropped item
+        // (`PackageItem.hasCustomEntity` and `createEntity`).
+        if crate::mods::create::logistics::package::is_package(&stack) {
+            crate::mods::create::logistics::package_entity::PackageEntity::from_dropped_item(
+                self, position, velocity, &stack,
+            );
+            return None;
+        }
+
         let entity = Entity::new(self.clone(), position, &EntityType::ITEM);
         let mut item_event = crate::plugin::api::events::entity::item_spawn::ItemSpawnEvent::new(
             entity.entity_id,

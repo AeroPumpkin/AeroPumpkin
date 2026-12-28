@@ -1754,7 +1754,8 @@ impl BeltBlockEntity {
             return blocking;
         };
         if !funnel_be.accepts(funnel_state, &current.stack)
-            || self.tracker.still_waiting(handler.as_ref(), inv_pos)
+            // `stillWaiting` only holds for the item vault's wrapped inventory
+            || (handler.versioned() && self.tracker.still_waiting(handler.as_ref(), inv_pos))
         {
             return blocking;
         }

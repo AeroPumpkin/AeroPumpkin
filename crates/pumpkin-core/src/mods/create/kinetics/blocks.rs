@@ -1497,6 +1497,12 @@ impl BlockBehaviour for ClutchBlock {
         relay_powered(&args, true);
     }
 
+    /// `GearshiftBlock.tick`, which `ClutchBlock` inherits: once the clutch
+    /// is to turn again, a tick later it looks for what turns it.
+    fn on_scheduled_tick(&self, args: OnScheduledTickArgs<'_>) {
+        kinetics::attach(args.world, args.position);
+    }
+
     fn placed(&self, args: PlacedArgs<'_>) {
         kinetics::reset(args.world, args.position);
     }

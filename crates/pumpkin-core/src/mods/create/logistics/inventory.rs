@@ -40,6 +40,16 @@ pub trait ItemHandler: Send + Sync {
     fn slot_limit(&self, slot: usize) -> u8;
 
     fn is_item_valid(&self, slot: usize, stack: &ItemStack) -> bool;
+
+    /// Whether an extractor waits for this inventory to change before it
+    /// looks again. Create's `VersionedInventoryTrackerBehaviour` only
+    /// recognises a `VersionedInventoryWrapper`, which the item vault alone
+    /// hands out; every other inventory is simply polled again, so a
+    /// packager's tray, busy for a while after it takes its box, is not
+    /// given up on meanwhile.
+    fn versioned(&self) -> bool {
+        false
+    }
 }
 
 /// `ItemStackHandler`: a plain list of slots an `ItemHandler` works on, as

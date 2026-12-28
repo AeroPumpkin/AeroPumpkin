@@ -763,6 +763,11 @@ pub struct SubLevelManager {
     /// Backup snapshots of sub-levels whose async disk restore has not finished
     /// yet, so an immediate save cannot drop them.
     pending_disk_snapshots: FxHashMap<u32, storage::DiskSubLevel>,
+    /// The physics boxes of each mounted contraption's blocks, by entity id
+    /// with a fingerprint of the blocks they were made from: the blocks only
+    /// change when a contraption assembles, so they are boxed once.
+    contraption_boxes:
+        std::sync::Mutex<FxHashMap<i32, (u64, Vec<pumpkin_sublevel::ContraptionBox>)>>,
 }
 
 /// How many ticks a player's word that they hold a handle counts for:
@@ -816,6 +821,7 @@ impl SubLevelManager {
             merges: Vec::new(),
             pending_disk_loads: Vec::new(),
             pending_disk_snapshots: FxHashMap::default(),
+            contraption_boxes: std::sync::Mutex::new(FxHashMap::default()),
         }
     }
 
@@ -1603,23 +1609,60 @@ impl SubLevelManager {
             .map(|level| level.chunks.clone())
     }
 
-    /// Parked plot chunks of every ready sub-level, kept in `World::active_chunks`
-    /// so block entities and parked contraption entities inside sub-levels tick.
+    /// Whether `level` currently needs physics and plot-chunk ticking.
+    fn is_level_simulated(&self, level: &SubLevel) -> bool {
+        level.ready
+            && (!level.tracking.is_empty()
+                || level.disassembling.is_some()
+                || self.drags.values().any(|drag| drag.sublevel == level.id))
+    }
+
+    /// Updates each sub-level's simulated state in Rapier and releases
+    /// surroundings chunk tickets for paused sub-levels. Returns whether any
+    /// sub-level is simulated this tick.
+    pub fn sync_simulated_states(&mut self, world: &World) -> bool {
+        let mut any_simulated = false;
+        let mut to_release = Vec::new();
+        for index in 0..self.levels.len() {
+            let should_sim = self.is_level_simulated(&self.levels[index]);
+            let id = self.levels[index].id;
+            self.physics.set_simulated(id, should_sim);
+            if should_sim {
+                any_simulated = true;
+            } else if !self.levels[index].surroundings_chunks.is_empty() {
+                to_release.extend(std::mem::take(&mut self.levels[index].surroundings_chunks));
+            }
+        }
+        for chunk in to_release {
+            unticket_chunk(&world.level, chunk);
+        }
+        any_simulated
+    }
+
+    /// Whether sub-level `id` is currently enabled for simulation.
+    #[must_use]
+    pub fn is_simulated(&self, id: u32) -> bool {
+        self.physics.is_simulated(id)
+    }
+
+    /// Parked plot chunks of every actively simulated sub-level, kept in
+    /// `World::active_chunks` so block entities and parked contraption
+    /// entities inside tracked sub-levels tick.
     #[must_use]
     pub fn active_plot_chunks(&self) -> Vec<Vector2<i32>> {
         self.levels
             .iter()
-            .filter(|level| level.ready)
+            .filter(|level| self.is_level_simulated(level))
             .flat_map(|level| level.chunks.iter().copied())
             .collect()
     }
 
-    /// Whether `chunk` belongs to any ready sub-level's parked plot.
+    /// Whether `chunk` belongs to any actively simulated sub-level's parked plot.
     #[must_use]
     pub fn is_active_plot_chunk(&self, chunk: Vector2<i32>) -> bool {
         self.levels
             .iter()
-            .any(|level| level.ready && level.chunks.contains(&chunk))
+            .any(|level| self.is_level_simulated(level) && level.chunks.contains(&chunk))
     }
 
     /// The plot-local block bounds of sub-level `id`.
@@ -1976,11 +2019,15 @@ impl SubLevelManager {
         })
     }
 
-    /// Adds the chunks sub-levels park their blocks in to `chunks`: what a
-    /// contraption carries keeps ticking there, blocks and block entities
-    /// both, as it would standing in the world.
+    /// Adds the chunks actively simulated sub-levels park their blocks in to
+    /// `chunks`: what a tracked contraption carries keeps ticking there, blocks
+    /// and block entities both, as it would standing in the world.
     pub fn add_plot_chunks(&self, chunks: &mut FxHashSet<Vector2<i32>>) {
-        for level in self.levels.iter().filter(|level| level.ready) {
+        for level in self
+            .levels
+            .iter()
+            .filter(|level| self.is_level_simulated(level))
+        {
             chunks.extend(level.chunks.iter().copied());
         }
     }
@@ -2150,7 +2197,15 @@ impl SubLevelManager {
             *left -= 1;
         }
         self.punch_cooldowns.retain(|_, left| *left > 0);
-        let players: Vec<Arc<Player>> = world.players.load().to_vec();
+        // Only sync sub-levels to players whose client has finished loading the
+        // world so Sable never receives sub-level packets before ClientLevel is ready.
+        let players: Vec<Arc<Player>> = world
+            .players
+            .load()
+            .iter()
+            .filter(|player| player.has_client_loaded())
+            .cloned()
+            .collect();
         let tracking_changes = self.update_tracking(world, bodies, &players);
         self.send_movement(bodies, &players, ms_since_last);
         self.send_plot_changes(&players);
@@ -2743,6 +2798,36 @@ pub(crate) fn rotate_inverse(quaternion: [f32; 4], vector: Vector3<f64>) -> Vect
     rotate([-x, -y, -z, w], vector)
 }
 
+/// The physics boxes of a mounted contraption's blocks, from `cache` when
+/// its blocks are the ones they were boxed from.
+fn boxes_of(
+    cache: &mut FxHashMap<i32, (u64, Vec<pumpkin_sublevel::ContraptionBox>)>,
+    snap: &crate::mods::create::contraption::entity::SublevelContraptionSnapshot,
+) -> Vec<pumpkin_sublevel::ContraptionBox> {
+    use std::hash::Hasher;
+    let mut hash = rustc_hash::FxHasher::default();
+    for &(pos, state_id) in &snap.blocks {
+        hash.write_i32(pos.0.x);
+        hash.write_i32(pos.0.y);
+        hash.write_i32(pos.0.z);
+        hash.write_u32(state_id.as_u32());
+    }
+    let fingerprint = hash.finish();
+    match cache.entry(snap.id) {
+        std::collections::hash_map::Entry::Occupied(mut occupied) => {
+            if occupied.get().0 != fingerprint {
+                *occupied.get_mut() = (fingerprint, contraption_boxes(&snap.blocks));
+            }
+            occupied.get().1.clone()
+        }
+        std::collections::hash_map::Entry::Vacant(vacant) => {
+            let boxes = contraption_boxes(&snap.blocks);
+            vacant.insert((fingerprint, boxes.clone()));
+            boxes
+        }
+    }
+}
+
 /// Converts a contraption's local `(pos, state_id)` blocks into solid physics
 /// boxes centered on the contraption's anchor block.
 fn contraption_boxes(blocks: &[(BlockPos, BlockStateId)]) -> Vec<pumpkin_sublevel::ContraptionBox> {
@@ -2900,6 +2985,11 @@ impl World {
             return Vec::new();
         }
         let manager = self.lock_sublevels();
+        let mut boxes_cache = manager
+            .contraption_boxes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        boxes_cache.retain(|id, _| snapshots.iter().any(|snap| snap.id == *id));
         let mut mounted = Vec::with_capacity(snapshots.len());
         for snap in snapshots {
             let origin_block = BlockPos(snap.origin.floor_to_i32());
@@ -2912,7 +3002,7 @@ impl World {
             let Some(pivot) = manager.pivot_of(sublevel) else {
                 continue;
             };
-            let boxes = contraption_boxes(&snap.blocks);
+            let boxes = boxes_of(&mut boxes_cache, &snap);
             if boxes.is_empty() {
                 continue;
             }
@@ -2954,39 +3044,16 @@ impl World {
     /// [`World::handle_impacts`].
     pub fn tick_sublevels(self: &Arc<Self>) {
         self.start_pending_disk_sublevels();
-        let springs = self.spring_links();
-        let magnets = self.magnet_pairs();
-        let thrusts = self.propeller_thrusts();
-        let merges = self.merging_glue_links();
-        let swivels = self.swivel_links();
-        let docking = self.docking_tick();
-        let ropes = self.rope_strands();
-        let contraptions = self.mounted_contraptions();
-        self.push_propeller_air();
-        self.tick_wheel_mounts();
-        let (dirty, requests, step, news, laid) = {
+        let any_simulated = {
             let mut manager = self.lock_sublevels();
             self.has_sublevels
                 .store(!manager.is_empty(), std::sync::atomic::Ordering::Relaxed);
-            if manager.dragging() {
-                let players = self.players.load();
-                manager.step_drags(|uuid| {
-                    players
-                        .iter()
-                        .find(|player| {
-                            player.gameprofile.id == uuid && physics_staff::holding(player)
-                        })
-                        .map(|player| player.eye_position())
-                });
-            }
-            manager.set_springs(&springs.links);
-            manager.physics.set_magnets(&magnets);
-            manager.physics.set_thrusts(&thrusts);
-            manager.physics.set_contraptions(&contraptions);
-            manager.physics.set_merges(&merges);
-            manager.physics.set_swivels(&swivels);
-            manager.physics.set_dock_pairs(&docking.pairs);
-            manager.physics.set_docks(&docking.docks);
+            manager.sync_simulated_states(self)
+        };
+        let ropes = self.rope_strands();
+        let springs = any_simulated.then(|| self.feed_sublevel_forces());
+        let (dirty, requests, step, news, laid) = {
+            let mut manager = self.lock_sublevels();
             manager.physics.set_ropes(&ropes.strands);
             let (requests, step) = manager.step_physics();
             (
@@ -3015,8 +3082,12 @@ impl World {
             warn!("sublevel {id}: left the heights sub-levels may exist at; removed");
             self.remove_sublevel(*id);
         }
-        self.handle_impacts(&step.impacts);
-        springs.stepped(&step.snapping);
+        if !step.impacts.is_empty() {
+            self.handle_impacts(&step.impacts);
+        }
+        if let Some(springs) = springs {
+            springs.stepped(&step.snapping);
+        }
         let tracking_changes = self.lock_sublevels().sync(self, &step.bodies);
         if !tracking_changes.is_empty() {
             let players = self.players.load();
@@ -3032,6 +3103,38 @@ impl World {
         self.ropes_stepped(&ropes);
         self.step_disassemblies();
         self.tell_staff_news(news);
+    }
+
+    fn feed_sublevel_forces(self: &Arc<Self>) -> spring::Springs {
+        let springs = self.spring_links();
+        let magnets = self.magnet_pairs();
+        let thrusts = self.propeller_thrusts();
+        let merges = self.merging_glue_links();
+        let swivels = self.swivel_links();
+        let docking = self.docking_tick();
+        let contraptions = self.mounted_contraptions();
+        self.push_propeller_air();
+        self.tick_wheel_mounts();
+
+        let mut manager = self.lock_sublevels();
+        if manager.dragging() {
+            let players = self.players.load();
+            manager.step_drags(|uuid| {
+                players
+                    .iter()
+                    .find(|player| player.gameprofile.id == uuid && physics_staff::holding(player))
+                    .map(|player| player.eye_position())
+            });
+        }
+        manager.set_springs(&springs.links);
+        manager.physics.set_magnets(&magnets);
+        manager.physics.set_thrusts(&thrusts);
+        manager.physics.set_contraptions(&contraptions);
+        manager.physics.set_merges(&merges);
+        manager.physics.set_swivels(&swivels);
+        manager.physics.set_dock_pairs(&docking.pairs);
+        manager.physics.set_docks(&docking.docks);
+        springs
     }
 
     /// Simulated's `UpdatePlayerUsingHandlePacket`, once the handle at
@@ -5120,22 +5223,31 @@ impl World {
             return;
         }
         let chunks = region_chunks(min, max);
-        let previous = self
-            .lock_sublevels()
-            .surroundings_chunks_of(id)
-            .unwrap_or_default();
-        let held = chunks
-            .iter()
-            .copied()
-            .filter(|chunk| !previous.contains(chunk))
-            .collect::<Vec<_>>();
-        for chunk in previous.into_iter().filter(|chunk| !chunks.contains(chunk)) {
-            unticket_chunk(&self.level, chunk);
-        }
-        // Recorded before the wait, so a sub-level removed meanwhile still
-        // lets go of them.
-        self.lock_sublevels().set_surroundings_chunks(id, chunks);
-        if !self.await_chunks(&held).await {
+        let held = {
+            let mut manager = self.lock_sublevels();
+            if !manager.is_simulated(id) {
+                manager.cancel_surroundings(id);
+                return;
+            }
+            let previous = manager.surroundings_chunks_of(id).unwrap_or_default();
+            let held = chunks
+                .iter()
+                .copied()
+                .filter(|chunk| !previous.contains(chunk))
+                .collect::<Vec<_>>();
+            for chunk in previous.into_iter().filter(|chunk| !chunks.contains(chunk)) {
+                unticket_chunk(&self.level, chunk);
+            }
+            // Ticket and record atomically under the sublevel lock so pausing
+            // or removing this sub-level while awaiting chunks untickets the
+            // exact set of chunks we ticketed.
+            for chunk in &held {
+                ticket_chunk(&self.level, *chunk);
+            }
+            manager.set_surroundings_chunks(id, chunks);
+            held
+        };
+        if !self.wait_for_chunks(&held).await {
             self.lock_sublevels().cancel_surroundings(id);
             return;
         }
@@ -6341,5 +6453,30 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn boxes_of_populates_cache_on_first_lookup() {
+        let mut cache = FxHashMap::default();
+        let snap = crate::mods::create::contraption::entity::SublevelContraptionSnapshot {
+            id: 42,
+            controller_pos: BlockPos(Vector3::new(0, 0, 0)),
+            origin: Vector3::new(0.0, 0.0, 0.0),
+            axis: Axis::X,
+            angle_deg: 0.0,
+            angle_delta_deg: 0.0,
+            blocks: vec![(
+                BlockPos(Vector3::new(0, 0, 0)),
+                Block::STONE.default_state.id,
+            )],
+        };
+        let first = boxes_of(&mut cache, &snap);
+        assert_eq!(
+            first.len(),
+            1,
+            "first lookup must return solid contraption boxes, not an empty cached vec"
+        );
+        let second = boxes_of(&mut cache, &snap);
+        assert_eq!(second, first);
     }
 }

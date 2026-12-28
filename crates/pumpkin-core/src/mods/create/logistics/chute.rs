@@ -249,7 +249,9 @@ impl ChuteBlockEntity {
     /// `handleInput`: what the inventory beside the chute gives, when the
     /// chute takes it; it waits for the inventory to change otherwise.
     fn handle_input(&self, world: &Arc<World>, from: &BlockPos, handler: &Handler, start: f32) {
-        if !self.can_activate() || self.tracker.still_waiting(handler.as_ref(), *from) {
+        if !self.can_activate()
+            || (handler.versioned() && self.tracker.still_waiting(handler.as_ref(), *from))
+        {
             return;
         }
         let extracted = inventory::extract(
@@ -279,7 +281,7 @@ impl ChuteBlockEntity {
         }
         let below = self.position.down();
         if let Some(handler) = Self::handler_beside(world, &below, BlockDirection::Down) {
-            if self.tracker.still_waiting(handler.as_ref(), below) {
+            if handler.versioned() && self.tracker.still_waiting(handler.as_ref(), below) {
                 return false;
             }
             let held = self.item();
@@ -470,7 +472,7 @@ impl ChuteBlockEntity {
         if is_open_chute(world.get_block_state_id(&self.position))
             && let Some(handler) = Self::handler_beside(world, &above, BlockDirection::Up)
         {
-            if self.tracker.still_waiting(handler.as_ref(), above) {
+            if handler.versioned() && self.tracker.still_waiting(handler.as_ref(), above) {
                 return false;
             }
             let held = self.item();

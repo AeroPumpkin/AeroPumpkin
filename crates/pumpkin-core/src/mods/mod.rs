@@ -303,6 +303,9 @@ pub(crate) fn entity_constructor(
         create::potato_cannon::POTATO_PROJECTILE => Some(|entity| {
             create::potato_cannon::PotatoProjectileEntity::from_entity(entity) as EntityBaseRef
         }),
+        create::logistics::package_entity::PACKAGE_ENTITY => Some(|entity| {
+            create::logistics::package_entity::PackageEntity::from_entity(entity) as EntityBaseRef
+        }),
         _ => None,
     }
 }

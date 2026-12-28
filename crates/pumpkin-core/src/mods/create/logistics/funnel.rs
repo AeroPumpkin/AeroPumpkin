@@ -369,7 +369,10 @@ impl FunnelBlockEntity {
         let Some(handler) = inventory::handler_at(world, &inv_pos) else {
             return;
         };
-        if self.tracker.still_waiting(handler.as_ref(), inv_pos) {
+        // `VersionedInventoryTrackerBehaviour.stillWaiting`: only the item
+        // vault's wrapped inventory is waited for; anything else, a packager
+        // included, is asked again every tick.
+        if handler.versioned() && self.tracker.still_waiting(handler.as_ref(), inv_pos) {
             return;
         }
 
@@ -402,7 +405,13 @@ impl FunnelBlockEntity {
             return;
         }
 
+        // A box the extractor dropped holds the output space as well.
         for entity in world.get_entities_at_box(&area) {
+            if super::package_entity::PackageEntity::is_package(&entity)
+                && entity.get_entity().is_alive()
+            {
+                return;
+            }
             if let Ok(item) = Arc::downcast::<ItemEntity>(entity)
                 && item.get_entity().is_alive()
             {
@@ -473,7 +482,10 @@ impl FunnelBlockEntity {
         let Some(handler) = inventory::handler_at(world, &inv_pos) else {
             return;
         };
-        if self.tracker.still_waiting(handler.as_ref(), inv_pos) {
+        // `VersionedInventoryTrackerBehaviour.stillWaiting`: only the item
+        // vault's wrapped inventory is waited for; anything else, a packager
+        // included, is asked again every tick.
+        if handler.versioned() && self.tracker.still_waiting(handler.as_ref(), inv_pos) {
             return;
         }
 

@@ -12,6 +12,7 @@ pub mod frogport;
 pub mod funnel;
 pub mod inventory;
 pub mod package;
+pub mod package_entity;
 pub mod packager;
 pub mod postbox;
 pub mod redstone_requester;

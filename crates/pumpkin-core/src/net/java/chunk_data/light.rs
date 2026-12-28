@@ -184,18 +184,32 @@ pub fn light_data_from_chunk(
         for section_index in 0..num_sections {
             let bit_index = section_index + 1;
 
-            if let LightContainer::Full(data) = &light_engine.sky_light[section_index] {
-                sky_light_mask |= 1 << bit_index;
-                sky_light_arrays.push(data.to_vec());
-            } else {
-                sky_light_empty_mask |= 1 << bit_index;
+            match &light_engine.sky_light[section_index] {
+                LightContainer::Full(data) => {
+                    sky_light_mask |= 1 << bit_index;
+                    sky_light_arrays.push(data.to_vec());
+                }
+                LightContainer::Empty(val) if *val > 0 => {
+                    sky_light_mask |= 1 << bit_index;
+                    sky_light_arrays.push(vec![(*val << 4) | *val; LightContainer::ARRAY_SIZE]);
+                }
+                LightContainer::Empty(_) => {
+                    sky_light_empty_mask |= 1 << bit_index;
+                }
             }
 
-            if let LightContainer::Full(data) = &light_engine.block_light[section_index] {
-                block_light_mask |= 1 << bit_index;
-                block_light_arrays.push(data.to_vec());
-            } else {
-                block_light_empty_mask |= 1 << bit_index;
+            match &light_engine.block_light[section_index] {
+                LightContainer::Full(data) => {
+                    block_light_mask |= 1 << bit_index;
+                    block_light_arrays.push(data.to_vec());
+                }
+                LightContainer::Empty(val) if *val > 0 => {
+                    block_light_mask |= 1 << bit_index;
+                    block_light_arrays.push(vec![(*val << 4) | *val; LightContainer::ARRAY_SIZE]);
+                }
+                LightContainer::Empty(_) => {
+                    block_light_empty_mask |= 1 << bit_index;
+                }
             }
         }
 
@@ -211,5 +225,42 @@ pub fn light_data_from_chunk(
             sky_light_arrays,
             block_light_arrays,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use pumpkin_world::chunk::ChunkLight;
+
+    #[test]
+    fn uniform_nonzero_empty_sky_light_encodes_as_filled_array() {
+        let chunk = ChunkData::empty(0, 0);
+        chunk.reset_to_void();
+        let data = light_data_from_chunk(&chunk, JavaMinecraftVersion::V_1_21)
+            .expect("light data should encode");
+        let sections = chunk.section.count;
+        assert_eq!(data.sky_light_arrays.len(), sections);
+        for arr in &data.sky_light_arrays {
+            assert_eq!(arr.len(), LightContainer::ARRAY_SIZE);
+            assert!(arr.iter().all(|&b| b == 0xFF));
+        }
+        // Only below-world (bit 0) and above-world (bit sections+1) are empty.
+        let expected_empty = (1u64 << 0) | (1u64 << (sections + 1));
+        assert_eq!(data.empty_sky_light_mask.0[0] as u64, expected_empty);
+
+        // Zero-level sections still go to the empty mask.
+        *chunk.light_engine.lock().unwrap() = ChunkLight {
+            sky_light: (0..sections)
+                .map(|_| LightContainer::new_empty(0))
+                .collect(),
+            block_light: (0..sections)
+                .map(|_| LightContainer::new_empty(0))
+                .collect(),
+        };
+        let dark = light_data_from_chunk(&chunk, JavaMinecraftVersion::V_1_21)
+            .expect("dark light data should encode");
+        assert!(dark.sky_light_arrays.is_empty());
+        assert_eq!(dark.sky_light_mask.0[0], 0);
     }
 }

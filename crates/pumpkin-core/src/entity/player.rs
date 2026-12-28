@@ -1724,7 +1724,8 @@ impl Player {
         match self.client.as_ref() {
             ClientPlatform::Java(java) => {
                 let serializer = ItemStackSerializer::from(item.clone());
-                let packet = CSetContainerSlot::new(0, 0, slot_index as i16, &serializer);
+                let container_slot = PlayerInventory::to_container_slot(slot_index);
+                let packet = CSetContainerSlot::new(0, 0, container_slot, &serializer);
                 if let Ok(data) = java.serialize_packet(&packet) {
                     java.try_enqueue_packet(data);
                 }
@@ -5421,6 +5422,16 @@ impl Player {
         );
 
         // TODO: Merge stacks together
+        // A dropped package is a box in the world (`PackageItem.createEntity`).
+        if crate::mods::create::logistics::package::is_package(&item_stack) {
+            crate::mods::create::logistics::package_entity::PackageEntity::from_dropped_item(
+                &self.world(),
+                item_pos,
+                velocity,
+                &item_stack,
+            );
+            return;
+        }
         let item_entity = Arc::new(ItemEntity::new_with_velocity(
             entity, item_stack, velocity, 40,
         ));
@@ -8295,7 +8306,9 @@ impl InventoryPlayer for Player {
             }
             ClientPlatform::Bedrock(bedrock) => {
                 use pumpkin_protocol::bedrock::{
-                    client::{inventory_content::CInventoryContent, inventory_slot::CInventorySlot},
+                    client::{
+                        inventory_content::CInventoryContent, inventory_slot::CInventorySlot,
+                    },
                     network_item::{ContainerName, FullContainerName, NetworkItemStackDescriptor},
                 };
                 use pumpkin_protocol::codec::var_uint::VarUInt;

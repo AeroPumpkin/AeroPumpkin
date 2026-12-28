@@ -27,9 +27,8 @@ use pumpkin_util::text::TextComponent;
 use crate::block::entities::BlockEntity;
 use crate::block::registry::BlockActionResult;
 use crate::block::{
-    BlockBehaviour, BlockMetadata, CanPlaceAtArgs, EmitsRedstonePowerArgs, GetRedstonePowerArgs,
-    GetStateForNeighborUpdateArgs, OnNeighborUpdateArgs, OnPlaceArgs, OnShortInteractArgs,
-    SetValueSettingsArgs, UseWithItemArgs,
+    BlockBehaviour, BlockMetadata, EmitsRedstonePowerArgs, GetRedstonePowerArgs,
+    OnNeighborUpdateArgs, OnPlaceArgs, OnShortInteractArgs, SetValueSettingsArgs, UseWithItemArgs,
 };
 use crate::entity::EntityBase;
 use crate::mods::create::decoration::{
@@ -97,19 +96,6 @@ fn target_direction(state: BlockStateId) -> Option<BlockDirection> {
         "floor" => Some(BlockDirection::Down),
         _ => facing_of(state),
     }
-}
-
-/// `DirectedDirectionalBlock.canSurvive`: on a block with a sturdy face
-/// where its target looks.
-fn attached(
-    world: &dyn pumpkin_world::world::BlockAccessor,
-    state: BlockStateId,
-    position: &BlockPos,
-) -> bool {
-    target_direction(state).is_some_and(|target| {
-        let support = position.offset(target.opposite().to_offset());
-        world.get_block_state(&support).is_side_solid(target)
-    })
 }
 
 /// `LaserSensorBlock.getStateForPlacement` and `OpticalSensorBlock`'s: a
@@ -901,23 +887,8 @@ macro_rules! directed_laser_block {
                 sensor_on_place(&args, $kind == Kind::Optical)
             }
 
-            fn can_place_at(&self, args: CanPlaceAtArgs<'_>) -> bool {
-                attached(args.block_accessor, args.state.id, args.position)
-            }
-
-            /// `updateShape`: off its support, it goes.
-            fn get_state_for_neighbor_update(
-                &self,
-                args: GetStateForNeighborUpdateArgs<'_>,
-            ) -> BlockStateId {
-                if target_direction(args.state_id)
-                    .is_some_and(|target| target.opposite() == args.direction)
-                    && !attached(args.world, args.state_id, args.position)
-                {
-                    return Block::AIR.default_state.id;
-                }
-                args.state_id
-            }
+            // `DirectedDirectionalBlock` has no `canSurvive` or `updateShape`:
+            // a plate stands wherever it is put, with or without a block behind it.
 
             /// `useItemOn`: the wrench turns it the directed way; on the
             /// optical sensor a grey dye sets how opaque its text is.

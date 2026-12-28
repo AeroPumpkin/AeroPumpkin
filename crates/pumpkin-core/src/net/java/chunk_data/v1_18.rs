@@ -175,20 +175,35 @@ pub fn write_chunk_data(
         sky_light_empty_mask |= 1 << 0;
         block_light_empty_mask |= 1 << 0;
 
-        // Bits 1..=num_sections represent the actual world sections
+        // Bits 1..=num_sections represent the actual world sections.
+        // A uniform non-zero `Empty(level)` section (such as a void sub-level
+        // plot chunk with sky light 15) must be sent as a filled light array:
+        // the protocol's empty light mask means all-zero (pitch black).
         for section_index in 0..num_sections {
             let bit_index = section_index + 1; // Offset by 1 for the below-world section
 
-            if let LightContainer::Full(_) = &light_engine.sky_light[section_index] {
-                sky_light_mask |= 1 << bit_index;
-            } else {
-                sky_light_empty_mask |= 1 << bit_index;
+            match &light_engine.sky_light[section_index] {
+                LightContainer::Full(_) => {
+                    sky_light_mask |= 1 << bit_index;
+                }
+                LightContainer::Empty(val) if *val > 0 => {
+                    sky_light_mask |= 1 << bit_index;
+                }
+                LightContainer::Empty(_) => {
+                    sky_light_empty_mask |= 1 << bit_index;
+                }
             }
 
-            if let LightContainer::Full(_) = &light_engine.block_light[section_index] {
-                block_light_mask |= 1 << bit_index;
-            } else {
-                block_light_empty_mask |= 1 << bit_index;
+            match &light_engine.block_light[section_index] {
+                LightContainer::Full(_) => {
+                    block_light_mask |= 1 << bit_index;
+                }
+                LightContainer::Empty(val) if *val > 0 => {
+                    block_light_mask |= 1 << bit_index;
+                }
+                LightContainer::Empty(_) => {
+                    block_light_empty_mask |= 1 << bit_index;
+                }
             }
         }
 
@@ -216,18 +231,34 @@ pub fn write_chunk_data(
         // Write Sky Light arrays
         write.write_var_int(&VarInt(sky_light_mask.count_ones() as i32))?;
         for section_index in 0..num_sections {
-            if let LightContainer::Full(data) = &light_engine.sky_light[section_index] {
-                write.write_var_int(&light_data_size)?;
-                write.write_slice(data.as_ref())?;
+            match &light_engine.sky_light[section_index] {
+                LightContainer::Full(data) => {
+                    write.write_var_int(&light_data_size)?;
+                    write.write_slice(data.as_ref())?;
+                }
+                LightContainer::Empty(val) if *val > 0 => {
+                    let filled = [(*val << 4) | *val; LightContainer::ARRAY_SIZE];
+                    write.write_var_int(&light_data_size)?;
+                    write.write_slice(&filled)?;
+                }
+                LightContainer::Empty(_) => {}
             }
         }
 
         // Write Block Light arrays
         write.write_var_int(&VarInt(block_light_mask.count_ones() as i32))?;
         for section_index in 0..num_sections {
-            if let LightContainer::Full(data) = &light_engine.block_light[section_index] {
-                write.write_var_int(&light_data_size)?;
-                write.write_slice(data.as_ref())?;
+            match &light_engine.block_light[section_index] {
+                LightContainer::Full(data) => {
+                    write.write_var_int(&light_data_size)?;
+                    write.write_slice(data.as_ref())?;
+                }
+                LightContainer::Empty(val) if *val > 0 => {
+                    let filled = [(*val << 4) | *val; LightContainer::ARRAY_SIZE];
+                    write.write_var_int(&light_data_size)?;
+                    write.write_slice(&filled)?;
+                }
+                LightContainer::Empty(_) => {}
             }
         }
     }

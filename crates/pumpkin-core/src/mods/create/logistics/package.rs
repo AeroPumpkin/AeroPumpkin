@@ -5,6 +5,7 @@
 
 use std::any::Any;
 
+use pumpkin_data::block_properties::Axis;
 use pumpkin_data::item::Item;
 use pumpkin_data::item_stack::ItemStack;
 use pumpkin_data::sound::SoundCategory;
@@ -14,10 +15,13 @@ use pumpkin_inventory::screen_handler::offer_or_drop_stack;
 use pumpkin_nbt::compound::NbtCompound;
 use pumpkin_nbt::tag::NbtTag;
 use pumpkin_protocol::codec::modded_component::{ModdedComponentCodec, register_modded_component};
+use pumpkin_util::GameMode;
 use pumpkin_util::Hand;
+use pumpkin_util::math::boundingbox::BoundingBox;
 use pumpkin_util::math::position::BlockPos;
 use pumpkin_util::math::vector3::Vector3;
 
+use super::package_entity;
 use crate::block::registry::BlockActionResult;
 use crate::entity::EntityBase;
 use crate::entity::player::Player;
@@ -250,6 +254,25 @@ pub fn is_package(stack: &ItemStack) -> bool {
     }
     let key = stack.item.namespaced_key();
     ALL_BOXES.contains(&key.as_ref())
+}
+
+/// `PackageItem.getWidth` and `getHeight`: the box's footprint in blocks,
+/// from its style's item id (`<type>_<width>x<height>_package`; the rare
+/// boxes are all `12x10`).
+#[must_use]
+pub fn box_size(stack: &ItemStack) -> (f32, f32) {
+    let key = stack.item.namespaced_key();
+    let size = key
+        .rsplit_once("_package_")
+        .and_then(|(_, size)| size.split_once('x'))
+        .and_then(|(width, height)| {
+            Some((
+                f32::from(width.parse::<u8>().ok()?),
+                f32::from(height.parse::<u8>().ok()?),
+            ))
+        })
+        .unwrap_or((12.0, 10.0));
+    (size.0 / 16.0, size.1 / 16.0)
 }
 
 /// `PackageStyles.getDefaultBox`: first standard cardboard box (`12x12`).
@@ -502,6 +525,11 @@ fn unpack_in_hand(player: &Player, item: &mut ItemStack, hand: Hand) {
         offer_or_drop_stack(player, stack);
     }
 
+    // Re-read the hand slot so callers like `use_item_on` do not overwrite
+    // unpacked items that landed in the newly emptied selected hotbar slot.
+    *item = inventory.get_stack_in_hand(hand);
+    player.sync_hand_slot(slot_index, item.clone());
+
     let world = player.world();
     play_named_sound(
         &world,
@@ -514,8 +542,8 @@ fn unpack_in_hand(player: &Player, item: &mut ItemStack, hand: Hand) {
     );
 }
 
-/// Create's `PackageItem`: right-click in air or sneak-right-click a block to
-/// pop open the package and receive its contents.
+/// Create's `PackageItem`: right-click a block to set the box down, hold
+/// and release to throw it, sneak-right-click to pop it open instead.
 pub struct PackageItem;
 
 impl ItemMetadata for PackageItem {
@@ -525,21 +553,43 @@ impl ItemMetadata for PackageItem {
 }
 
 impl ItemBehaviour for PackageItem {
+    /// `use`: sneaking opens the box; otherwise the player starts drawing
+    /// a throw.
     fn normal_use(&self, _item: &Item, player: &Player) {
         let inventory = player.inventory();
-        let mut held = inventory.held_item();
-        if is_package(&held) {
+        let held = inventory.held_item();
+        if !is_package(&held) {
+            return;
+        }
+        if player.get_entity().is_sneaking() {
+            let mut held = held;
             unpack_in_hand(player, &mut held, Hand::Right);
+            return;
+        }
+        player
+            .living_entity
+            .set_active_hand(Hand::Right, held, Self::USE_DURATION);
+    }
+
+    fn on_stopped_using(&self, stack: &ItemStack, player: &Player) {
+        if is_package(stack) {
+            package_entity::release_throw(player, stack);
         }
     }
 
+    fn get_use_duration(&self) -> i32 {
+        Self::USE_DURATION
+    }
+
+    /// `useOn`: sneaking opens the box; otherwise it is set down where the
+    /// player clicked, unless a box stands there already.
     fn use_on_block(
         &self,
         item: &mut ItemStack,
         player: &Player,
-        _location: BlockPos,
-        _face: BlockDirection,
-        _cursor_pos: Vector3<f32>,
+        location: BlockPos,
+        face: BlockDirection,
+        cursor_pos: Vector3<f32>,
         _block: &Block,
         _server: &crate::server::Server,
     ) -> BlockActionResult {
@@ -547,12 +597,50 @@ impl ItemBehaviour for PackageItem {
             unpack_in_hand(player, item, Hand::Right);
             return BlockActionResult::Success;
         }
-        BlockActionResult::Pass
+        let world = player.world();
+        let (width, height) = box_size(item);
+        let radius = width / 2.0;
+        let mut point = location.0.to_f64()
+            + Vector3::new(
+                f64::from(cursor_pos.x),
+                f64::from(cursor_pos.y),
+                f64::from(cursor_pos.z),
+            );
+        if face == BlockDirection::Down {
+            point.y -= f64::from(height + 0.25);
+        } else if face.to_axis() != Axis::Y {
+            let normal = face.to_offset();
+            point += Vector3::new(
+                f64::from(normal.x) * f64::from(radius),
+                f64::from(normal.y) * f64::from(radius),
+                f64::from(normal.z) * f64::from(radius),
+            );
+        }
+        let scan = BoundingBox::new(point, point)
+            .expand(f64::from(radius), 0.0, f64::from(radius))
+            .expand_towards(0.0, f64::from(height), 0.0);
+        for entity in world.get_all_at_box(&scan) {
+            if package_entity::PackageEntity::is_package(&entity) {
+                return BlockActionResult::Pass;
+            }
+        }
+        let Some(_) = package_entity::PackageEntity::from_item_stack(&world, point, item) else {
+            return BlockActionResult::Pass;
+        };
+        if player.gamemode.load() != GameMode::Creative {
+            item.decrement(1);
+        }
+        BlockActionResult::SuccessServer
     }
 
     fn as_any(&self) -> &dyn Any {
         self
     }
+}
+
+impl PackageItem {
+    /// `getUseDuration`: as long as the player holds it, like a bow.
+    const USE_DURATION: i32 = 72000;
 }
 
 #[cfg(test)]

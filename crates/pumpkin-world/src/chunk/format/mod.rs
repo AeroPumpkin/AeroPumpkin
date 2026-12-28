@@ -502,9 +502,31 @@ impl ChunkData {
     fn internal_to_bytes(&self) -> Bytes {
         use pumpkin_nbt::tag::NbtTag;
 
+        static UNIFORM_LIGHT_ARRAYS: [[u8; LightContainer::ARRAY_SIZE]; 16] = [
+            [0x00; LightContainer::ARRAY_SIZE],
+            [0x11; LightContainer::ARRAY_SIZE],
+            [0x22; LightContainer::ARRAY_SIZE],
+            [0x33; LightContainer::ARRAY_SIZE],
+            [0x44; LightContainer::ARRAY_SIZE],
+            [0x55; LightContainer::ARRAY_SIZE],
+            [0x66; LightContainer::ARRAY_SIZE],
+            [0x77; LightContainer::ARRAY_SIZE],
+            [0x88; LightContainer::ARRAY_SIZE],
+            [0x99; LightContainer::ARRAY_SIZE],
+            [0xAA; LightContainer::ARRAY_SIZE],
+            [0xBB; LightContainer::ARRAY_SIZE],
+            [0xCC; LightContainer::ARRAY_SIZE],
+            [0xDD; LightContainer::ARRAY_SIZE],
+            [0xEE; LightContainer::ARRAY_SIZE],
+            [0xFF; LightContainer::ARRAY_SIZE],
+        ];
+
         fn extract_light_ref(light: Option<&LightContainer>) -> Option<&[u8]> {
             match light {
                 Some(LightContainer::Full(data)) => Some(data.as_ref()),
+                Some(LightContainer::Empty(val)) if *val > 0 => {
+                    Some(&UNIFORM_LIGHT_ARRAYS[usize::from((*val).min(15))])
+                }
                 _ => None,
             }
         }

@@ -348,6 +348,12 @@ impl CombinedVaultHandler {
 }
 
 impl ItemHandler for CombinedVaultHandler {
+    /// `ItemVaultBlockEntity` hands out its inventory in a
+    /// `VersionedInventoryWrapper`.
+    fn versioned(&self) -> bool {
+        true
+    }
+
     fn slots(&self) -> usize {
         self.parts.len() * VAULT_CAPACITY
     }
