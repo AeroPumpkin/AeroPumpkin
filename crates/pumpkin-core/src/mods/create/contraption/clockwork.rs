@@ -232,10 +232,9 @@ impl ClockworkBearingBlockEntity {
         -(axis_step(facing) * 360) as f32 / 60.0 * minutes as f32
     }
 
-    /// `getHourArmSpeed`: towards the hour target, no faster than the
-    /// network turns.
+    /// `getHourArmSpeed`: towards the hour target, at half `getAngularSpeed`.
     fn hour_speed(&self, world: &Arc<World>) -> f32 {
-        let speed = self.angular_speed(world);
+        let speed = self.angular_speed(world) / 2.0;
         if speed == 0.0 {
             return 0.0;
         }
@@ -336,6 +335,15 @@ impl ClockworkBearingBlockEntity {
                 return;
             }
         };
+        // Gather the minute hand before removing hour-hand blocks from the world,
+        // matching `ClockworkContraption.assembleClockworkAt`.
+        let minute_plan = match self.gather_minute_hand(world, facing, &hour) {
+            Ok(plan) => plan,
+            Err(message) => {
+                self.failed(world, Some(message));
+                return;
+            }
+        };
         let hour_entity = match ControlledContraptionEntity::assemble_kind(
             world,
             self.position,
@@ -358,13 +366,29 @@ impl ClockworkBearingBlockEntity {
                 return;
             }
         };
-        let minute = match self.assemble_minute_hand(world, facing, &hour) {
-            Ok(minute) => minute,
-            Err(message) => {
-                hour_entity.disassemble(world);
-                self.failed(world, Some(message));
-                return;
+        let minute = match minute_plan {
+            Some((minute_anchor, hour_length, gathered)) => {
+                match ControlledContraptionEntity::assemble_kind(
+                    world,
+                    self.position,
+                    minute_anchor,
+                    facing,
+                    &gathered,
+                    0,
+                    super::entity::ContraptionKind::Clockwork {
+                        hand: ClockHand::Minute,
+                        offset: hour_length,
+                    },
+                ) {
+                    Ok(minute) => minute,
+                    Err(message) => {
+                        hour_entity.disassemble(world);
+                        self.failed(world, Some(message));
+                        return;
+                    }
+                }
             }
+            None => None,
         };
         self.set_hand(ClockHand::Hour, Some(hour_entity));
         self.set_hand(ClockHand::Minute, minute);
@@ -384,12 +408,12 @@ impl ClockworkBearingBlockEntity {
     /// The minute hand: `ClockworkContraption.assembleClockworkAt`, which
     /// looks for the run of blocks starting right behind the hour hand's
     /// last, leaving the hour hand's blocks where they are. `None` without any.
-    fn assemble_minute_hand(
+    fn gather_minute_hand(
         &self,
         world: &Arc<World>,
         facing: BlockDirection,
         hour: &gather::Gathered,
-    ) -> Result<Option<Arc<ControlledContraptionEntity>>, String> {
+    ) -> Result<Option<(BlockPos, i32, gather::Gathered)>, String> {
         // How long the hour hand is: the first of the 16 blocks along the
         // facing, counted from its anchor, that is not one of its blocks.
         let offset = facing.to_offset();
@@ -410,21 +434,7 @@ impl ClockworkBearingBlockEntity {
         let minute_anchor = self.position.0 + offset * (hour_length + 1);
         let minute = gather::search_ignoring(world, minute_anchor, self.position.0, &hour_blocks)?
             .filter(|minute| !minute.blocks.is_empty());
-        let Some(minute) = minute else {
-            return Ok(None);
-        };
-        ControlledContraptionEntity::assemble_kind(
-            world,
-            self.position,
-            BlockPos(minute_anchor),
-            facing,
-            &minute,
-            0,
-            super::entity::ContraptionKind::Clockwork {
-                hand: ClockHand::Minute,
-                offset: hour_length,
-            },
-        )
+        Ok(minute.map(|gathered| (BlockPos(minute_anchor), hour_length, gathered)))
     }
 
     /// `sendData` after an assembly that came to `exception`: the clients
@@ -473,14 +483,17 @@ impl ClockworkBearingBlockEntity {
 }
 
 /// The world's time of day, in ticks: `Level.getDayTime` for a natural
-/// dimension, the overworld's day.
+/// dimension, or 24x faster in unnatural dimensions (`ClockworkBearingBlockEntity`).
 fn day_time(world: &World) -> i32 {
     let time = world
         .level_time
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let natural = world.dimension.has_skylight && !world.dimension.has_fixed_time;
+    let scale = if natural { 1u64 } else { 24u64 };
     // Java stores frozen DayTime as negative in level.dat (`doDaylightCycle=false`).
-    i32::try_from(time.time_of_day.unsigned_abs() % (DAY as u64)).unwrap_or(i32::MAX)
+    i32::try_from((time.time_of_day.unsigned_abs().wrapping_mul(scale)) % (DAY as u64))
+        .unwrap_or(i32::MAX)
 }
 
 /// The sign of `facing` along its axis: `Direction.AxisDirection.getStep`.
@@ -622,7 +635,7 @@ impl BlockEntity for ClockworkBearingBlockEntity {
         advance(&self.hour_angle, hour_speed);
         advance(&self.minute_angle, minute_speed);
         self.apply_rotations(world);
-        // `lazyTick`: every 3 ticks clients hear the angles.
+        // `lazyTick`: every 3 ticks clients hear the angles while the hour hand exists.
         let mut countdown = self
             .sync_countdown
             .lock()
@@ -631,7 +644,9 @@ impl BlockEntity for ClockworkBearingBlockEntity {
         if *countdown >= SYNC_TICKS {
             *countdown = 0;
             drop(countdown);
-            self.tell(world);
+            if self.hand(ClockHand::Hour).is_some() {
+                self.tell(world);
+            }
         }
     }
 

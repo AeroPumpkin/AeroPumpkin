@@ -699,7 +699,10 @@ fn state_of(
         (dumped.replaceable, REPLACEABLE),
         (dumped.liquid, IS_LIQUID),
         (dumped.solid, IS_SOLID),
-        (dumped.solid, IS_SOLID_BLOCK),
+        // Vanilla `isRedstoneConductor` defaults to full collision cube && canOcclude;
+        // non-occluding or partial blocks (chutes, funnels, glass, slabs) must not
+        // conduct redstone or block chests below them.
+        (dumped.full_cube && dumped.can_occlude, IS_SOLID_BLOCK),
         (dumped.full_cube, IS_FULL_CUBE),
         (dumped.random_tick, HAS_RANDOM_TICKS),
         (dumped.solid_render, IS_SOLID_RENDER),
@@ -2116,6 +2119,8 @@ pub(crate) mod tests {
             modded.blocks.states[BlockStateId::COUNT as usize + 1 - BlockStateId::COUNT as usize],
         ];
         assert!(first.is_solid_render() && first.is_full_cube() && first.can_occlude());
+        assert!(first.is_solid() && first.is_solid_block());
+        assert!(half.is_solid() && !half.is_solid_block());
         assert!(first.is_side_solid(pumpkin_data::BlockDirection::Up));
         assert_eq!(
             (first.luminance, first.opacity, first.block_entity_type),

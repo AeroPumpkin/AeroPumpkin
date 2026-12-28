@@ -149,24 +149,28 @@ impl PackageEntity {
             f64::midpoint(box_bounds.min.z, box_bounds.max.z),
         );
         // `PackageDestroyPacket`: the pop's centre and the box.
-        let mut body = Vec::new();
-        for value in [centre.x, centre.y, centre.z] {
-            let _ = body.write_f64_be(value);
-        }
-        let _ = ItemStackSerializer::from(stack.clone()).write(&mut body);
-        let packet = CCustomPayload::new(PACKAGE_DESTROYED, &body);
-        let chunk = self.entity.block_pos.load().chunk_position();
-        for player in world.players.load().iter() {
-            let player_chunk = player.get_entity().block_pos.load().chunk_position();
-            let view = i32::from(player.config.load().view_distance.get()) + 2;
-            if (player_chunk.x - chunk.x).abs() > view || (player_chunk.y - chunk.y).abs() > view {
-                continue;
+        if !stack.is_empty() {
+            let mut body = Vec::new();
+            for value in [centre.x, centre.y, centre.z] {
+                let _ = body.write_f64_be(value);
             }
-            if let ClientPlatform::Java(client) = &*player.client
-                && client.has_mod_channel(PACKAGE_DESTROYED)
-                && let Ok(bytes) = client.serialize_packet(&packet)
-            {
-                client.try_enqueue_packet(bytes);
+            let _ = ItemStackSerializer::from(stack.clone()).write(&mut body);
+            let packet = CCustomPayload::new(PACKAGE_DESTROYED, &body);
+            let chunk = self.entity.block_pos.load().chunk_position();
+            for player in world.players.load().iter() {
+                let player_chunk = player.get_entity().block_pos.load().chunk_position();
+                let view = i32::from(player.config.load().view_distance.get()) + 2;
+                if (player_chunk.x - chunk.x).abs() > view
+                    || (player_chunk.y - chunk.y).abs() > view
+                {
+                    continue;
+                }
+                if let ClientPlatform::Java(client) = &*player.client
+                    && client.has_mod_channel(PACKAGE_DESTROYED)
+                    && let Ok(bytes) = client.serialize_packet(&packet)
+                {
+                    client.try_enqueue_packet(bytes);
+                }
             }
         }
         play_named_sound(
@@ -358,21 +362,72 @@ impl EntityBase for PackageEntity {
         }
     }
 
-    /// `writeSpawnData`: the box, then the motion it starts with.
+    /// `writeSpawnData`: the box, then the motion it starts with, wrapped in
+    /// NeoForge's `AdvancedAddEntityPayload` (`VarInt(entity_id)`,
+    /// `VarInt(payload.len())`, `payload`).
     fn neoforge_spawn_data(&self) -> Option<Vec<u8>> {
-        let mut data = Vec::new();
-        data.write_var_int(&VarInt(self.entity.entity_id)).ok()?;
-        ItemStackSerializer::from(self.box_stack())
-            .write(&mut data)
-            .ok()?;
-        let motion = self.entity.velocity.load();
-        for value in [motion.x, motion.y, motion.z] {
-            data.write_f32_be(value as f32).ok()?;
-        }
-        Some(data)
+        encode_spawn_data(
+            self.entity.entity_id,
+            &self.box_stack(),
+            self.entity.velocity.load(),
+        )
     }
 
     fn send_bedrock_spawn_packet(&self, _client: &crate::net::bedrock::BedrockClient) {
         // Bedrock has no mods to carry the package.
+    }
+}
+
+/// Encodes NeoForge's `AdvancedAddEntityPayload` for `PackageEntity.writeSpawnData`.
+fn encode_spawn_data(entity_id: i32, stack: &ItemStack, motion: Vector3<f64>) -> Option<Vec<u8>> {
+    // Create's `PackageEntity.writeSpawnData` uses non-optional `ItemStack.STREAM_CODEC`.
+    if stack.is_empty() {
+        return None;
+    }
+    let mut inner = Vec::new();
+    ItemStackSerializer::from(stack.clone())
+        .write(&mut inner)
+        .ok()?;
+    for value in [motion.x, motion.y, motion.z] {
+        inner.write_f32_be(value as f32).ok()?;
+    }
+    let mut out = Vec::new();
+    out.write_var_int(&VarInt(entity_id)).ok()?;
+    out.write_var_int(&VarInt(i32::try_from(inner.len()).ok()?))
+        .ok()?;
+    out.extend_from_slice(&inner);
+    Some(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use pumpkin_data::item::Item;
+    use pumpkin_protocol::ser::NetworkReadExt;
+
+    #[test]
+    fn spawn_data_includes_neoforge_length_prefix() {
+        let stack = ItemStack::new(1, &Item::STICK);
+        let motion = Vector3::new(0.25, -0.5, 1.0);
+        let encoded = encode_spawn_data(77, &stack, motion);
+        assert!(encoded.is_some());
+        if let Some(encoded) = encoded {
+            let mut cursor = std::io::Cursor::new(encoded.as_slice());
+            let entity_id = cursor.get_var_int().ok().map(|v| v.0);
+            let payload_len = cursor
+                .get_var_int()
+                .ok()
+                .and_then(|v| usize::try_from(v.0).ok());
+            assert_eq!(entity_id, Some(77));
+            assert_eq!(
+                payload_len,
+                Some(encoded.len() - usize::try_from(cursor.position()).unwrap_or(0)),
+            );
+            let tail = &encoded[encoded.len() - 12..];
+            assert_eq!(&tail[0..4], &0.25f32.to_be_bytes());
+            assert_eq!(&tail[4..8], &(-0.5f32).to_be_bytes());
+            assert_eq!(&tail[8..12], &1.0f32.to_be_bytes());
+        }
+        assert!(encode_spawn_data(77, &ItemStack::EMPTY, motion).is_none());
     }
 }
