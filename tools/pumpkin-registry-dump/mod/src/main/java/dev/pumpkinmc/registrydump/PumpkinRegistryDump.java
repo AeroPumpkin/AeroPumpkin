@@ -24,10 +24,13 @@ import net.minecraft.resources.ResourceKey;
 import net.minecraft.resources.ResourceLocation;
 import net.minecraft.server.MinecraftServer;
 import net.minecraft.sounds.SoundEvent;
+import net.minecraft.world.effect.MobEffectInstance;
 import net.minecraft.world.entity.EntityDimensions;
 import net.minecraft.world.entity.EntityType;
+import net.minecraft.world.food.FoodProperties;
 import net.minecraft.world.item.Item;
 import net.minecraft.world.item.ItemStack;
+import net.minecraft.world.item.UseAnim;
 import net.minecraft.world.item.crafting.Ingredient;
 import net.minecraft.world.item.crafting.Recipe;
 import net.minecraft.world.item.crafting.RecipeHolder;
@@ -363,20 +366,91 @@ public final class PumpkinRegistryDump {
             }
         }
 
-        // 2. Non-vanilla items.
+        // 2. Non-vanilla items (stack size, durability, food, fire resistance, crafting remainder).
         for (Map.Entry<ResourceKey<Item>, Item> held : BuiltInRegistries.ITEM.entrySet()) {
             ResourceLocation loc = held.getKey().location();
             if (loc.getNamespace().equals("minecraft")) {
                 continue;
             }
+            Item value = held.getValue();
+            ItemStack defaultStack = value.getDefaultInstance();
             JsonObject item = new JsonObject();
-            int maxStack = held.getValue().getDefaultMaxStackSize();
+            int maxStack = value.getDefaultMaxStackSize();
             if (maxStack != 64) {
                 item.addProperty("maxStack", maxStack);
             }
-            Integer maxDamage = held.getValue().components().get(DataComponents.MAX_DAMAGE);
+            Integer maxDamage = value.components().get(DataComponents.MAX_DAMAGE);
             if (maxDamage != null) {
                 item.addProperty("maxDamage", maxDamage);
+            }
+            if (value.components().has(DataComponents.FIRE_RESISTANT)) {
+                item.addProperty("fireResistant", true);
+            }
+            FoodProperties food = value.components().get(DataComponents.FOOD);
+            if (food != null) {
+                JsonObject foodJson = new JsonObject();
+                foodJson.addProperty("nutrition", food.nutrition());
+                foodJson.addProperty("saturation", food.saturation());
+                if (food.canAlwaysEat()) {
+                    foodJson.addProperty("canAlwaysEat", true);
+                }
+                if (Math.abs(food.eatSeconds() - 1.6f) > 1.0e-4f) {
+                    foodJson.addProperty("eatSeconds", food.eatSeconds());
+                }
+                if (value.getUseAnimation(defaultStack) == UseAnim.DRINK) {
+                    foodJson.addProperty("animation", "drink");
+                }
+                food.usingConvertsTo().ifPresent(conv -> {
+                    if (!conv.isEmpty()) {
+                        ResourceLocation convId = BuiltInRegistries.ITEM.getKey(conv.getItem());
+                        if (convId != null) {
+                            foodJson.addProperty("convertsTo", convId.toString());
+                        }
+                    }
+                });
+                if (!food.effects().isEmpty()) {
+                    JsonArray effects = new JsonArray();
+                    for (FoodProperties.PossibleEffect possible : food.effects()) {
+                        MobEffectInstance inst = possible.effect();
+                        Optional<ResourceLocation> effectLoc = inst.getEffect().unwrapKey()
+                            .map(ResourceKey::location);
+                        if (effectLoc.isEmpty()) {
+                            continue;
+                        }
+                        JsonObject eff = new JsonObject();
+                        eff.addProperty("id", effectLoc.get().toString());
+                        eff.addProperty("duration", inst.getDuration());
+                        if (inst.getAmplifier() != 0) {
+                            eff.addProperty("amplifier", inst.getAmplifier());
+                        }
+                        if (Math.abs(possible.probability() - 1.0f) > 1.0e-4f) {
+                            eff.addProperty("probability", possible.probability());
+                        }
+                        if (inst.isAmbient()) {
+                            eff.addProperty("ambient", true);
+                        }
+                        if (!inst.isVisible()) {
+                            eff.addProperty("showParticles", false);
+                        }
+                        if (!inst.showIcon()) {
+                            eff.addProperty("showIcon", false);
+                        }
+                        effects.add(eff);
+                    }
+                    if (!effects.isEmpty()) {
+                        foodJson.add("effects", effects);
+                    }
+                }
+                item.add("food", foodJson);
+            }
+            if (value.hasCraftingRemainingItem(defaultStack)) {
+                ItemStack rem = value.getCraftingRemainingItem(defaultStack);
+                if (!rem.isEmpty()) {
+                    ResourceLocation remId = BuiltInRegistries.ITEM.getKey(rem.getItem());
+                    if (remId != null) {
+                        item.addProperty("craftingRemainder", remId.toString());
+                    }
+                }
             }
             bucketOf(buckets, rootMods, loc.getNamespace()).items.add(loc.toString(), item);
         }

@@ -1,6 +1,7 @@
 //! The pack profile: a registry dump of the clients that join, turned into
 //! the tables `pumpkin_data::mods` resolves modded ids by.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
@@ -14,7 +15,11 @@ use pumpkin_data::block_state::{
     WEST_SIDE_SOLID,
 };
 use pumpkin_data::data_component::DataComponent;
-use pumpkin_data::data_component_impl::{DataComponentImpl, MaxDamageImpl, MaxStackSizeImpl};
+use pumpkin_data::data_component_impl::{
+    ConsumableImpl, ConsumeAnimation, ConsumeEffect, DamageResistantImpl, DamageResistantType,
+    DataComponentImpl, FoodImpl, IdOr, MaxDamageImpl, MaxStackSizeImpl, StatusEffectInstance,
+    UseRemainderImpl,
+};
 use pumpkin_data::entity::{EntityType, MobCategory, SpawnLocation, SpawnRestriction};
 use pumpkin_data::item::Item;
 use pumpkin_data::item_stack::ItemStack;
@@ -22,6 +27,7 @@ use pumpkin_data::mods::{
     BlockEntityTypes, Blocks, DataComponentTypes, Entities, FluidIngredient, FluidResult,
     HeatCondition, Items, MechanicalCraftingRecipe, Modded, ProcessingRecipe,
 };
+use pumpkin_data::sound::Sound;
 use pumpkin_data::{Block, BlockId, BlockState, BlockStateId, Flammable};
 use pumpkin_nbt::compound::NbtCompound;
 use pumpkin_util::HeightMap;
@@ -196,10 +202,62 @@ struct DumpItem {
     max_stack: u8,
     #[serde(default)]
     max_damage: Option<i32>,
+    #[serde(default)]
+    fire_resistant: bool,
+    #[serde(default)]
+    food: Option<DumpFood>,
+    #[serde(default)]
+    crafting_remainder: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct DumpFood {
+    nutrition: i32,
+    saturation: f32,
+    #[serde(default)]
+    can_always_eat: bool,
+    #[serde(default = "default_eat_seconds")]
+    eat_seconds: f32,
+    #[serde(default)]
+    animation: Option<String>,
+    #[serde(default)]
+    converts_to: Option<String>,
+    #[serde(default)]
+    effects: Vec<DumpFoodEffect>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct DumpFoodEffect {
+    id: String,
+    duration: i32,
+    #[serde(default)]
+    amplifier: i32,
+    #[serde(default = "default_probability")]
+    probability: f32,
+    #[serde(default)]
+    ambient: bool,
+    #[serde(default = "default_true")]
+    show_particles: bool,
+    #[serde(default = "default_true")]
+    show_icon: bool,
 }
 
 const fn stack_of() -> u8 {
     64
+}
+
+const fn default_eat_seconds() -> f32 {
+    1.6
+}
+
+const fn default_probability() -> f32 {
+    1.0
+}
+
+const fn default_true() -> bool {
+    true
 }
 
 #[derive(Deserialize, Default, Clone)]
@@ -1017,6 +1075,9 @@ fn assemble_per_mod_dump(
                 items_map.entry(name.clone()).or_insert(DumpItem {
                     max_stack: 64,
                     max_damage: None,
+                    fire_resistant: false,
+                    food: None,
+                    crafting_remainder: None,
                 });
             }
             if let Some(be) = &blk.block_entity {
@@ -1056,6 +1117,9 @@ fn assemble_per_mod_dump(
                     items_map.entry(name.clone()).or_insert(DumpItem {
                         max_stack: 64,
                         max_damage: None,
+                        fire_resistant: false,
+                        food: None,
+                        crafting_remainder: None,
                     });
                 }
             }
@@ -1744,6 +1808,93 @@ fn items(dump: &Dump) -> Result<Items, String> {
             components.push((
                 DataComponent::MaxDamage,
                 Box::leak(MaxDamageImpl { max_damage }.to_dyn()),
+            ));
+        }
+        if dumped.fire_resistant {
+            components.push((
+                DataComponent::DamageResistant,
+                Box::leak(
+                    DamageResistantImpl {
+                        res_type: DamageResistantType::Fire,
+                    }
+                    .to_dyn(),
+                ),
+            ));
+        }
+        let mut remainder = dumped.crafting_remainder.as_deref();
+        if let Some(food) = &dumped.food {
+            components.push((
+                DataComponent::Food,
+                Box::leak(
+                    FoodImpl {
+                        nutrition: food.nutrition,
+                        saturation: food.saturation,
+                        can_always_eat: food.can_always_eat,
+                    }
+                    .to_dyn(),
+                ),
+            ));
+            let is_drink = food
+                .animation
+                .as_deref()
+                .is_some_and(|a| a.eq_ignore_ascii_case("drink"));
+            let animation = if is_drink {
+                ConsumeAnimation::Drink
+            } else {
+                ConsumeAnimation::Eat
+            };
+            let sound_event = if is_drink {
+                IdOr::Id(Sound::EntityGenericDrink)
+            } else {
+                IdOr::Id(Sound::EntityGenericEat)
+            };
+            let effects: Cow<'static, [ConsumeEffect]> = if food.effects.is_empty() {
+                Cow::Borrowed(&[])
+            } else {
+                let built: Vec<ConsumeEffect> = food
+                    .effects
+                    .iter()
+                    .map(|eff| {
+                        let inst: &'static [StatusEffectInstance] =
+                            Box::leak(Box::new([StatusEffectInstance {
+                                effect_id: Cow::Borrowed(leaked(&eff.id)),
+                                amplifier: eff.amplifier,
+                                duration: eff.duration,
+                                ambient: eff.ambient,
+                                show_particles: eff.show_particles,
+                                show_icon: eff.show_icon,
+                            }]));
+                        ConsumeEffect::ApplyEffects((Cow::Borrowed(inst), eff.probability))
+                    })
+                    .collect();
+                Cow::Borrowed(Box::leak(built.into_boxed_slice()))
+            };
+            components.push((
+                DataComponent::Consumable,
+                Box::leak(
+                    ConsumableImpl {
+                        consume_seconds: food.eat_seconds,
+                        animation,
+                        sound_event,
+                        consume_particles: !is_drink,
+                        effects,
+                    }
+                    .to_dyn(),
+                ),
+            ));
+            if let Some(conv) = food.converts_to.as_deref() {
+                remainder = Some(conv);
+            }
+        }
+        if let Some(rem) = remainder {
+            components.push((
+                DataComponent::UseRemainder,
+                Box::leak(
+                    UseRemainderImpl {
+                        remainder: Some(Cow::Borrowed(leaked(rem))),
+                    }
+                    .to_dyn(),
+                ),
             ));
         }
         let item: &'static Item = &*Box::leak(Box::new(Item {
@@ -3478,6 +3629,89 @@ pub(crate) mod tests {
                 .id
                 .as_u16(),
             BlockId::COUNT
+        );
+    }
+
+    #[test]
+    fn format5_item_food_drink_effects_and_crafting_remainder_attach_components() {
+        let dir = std::env::temp_dir().join(format!("pumpkin-mods-food-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let food_mod = serde_json::json!({
+            "format": 5,
+            "game": { "version": "1.21.1" },
+            "mod": "pamtest",
+            "name": "Pam Test",
+            "items": {
+                "pamtest:soup": {
+                    "maxStack": 16,
+                    "food": {
+                        "nutrition": 8,
+                        "saturation": 9.6,
+                        "canAlwaysEat": true,
+                        "eatSeconds": 2.0,
+                        "animation": "drink",
+                        "convertsTo": "minecraft:bowl",
+                        "effects": [{
+                            "id": "minecraft:regeneration",
+                            "duration": 200,
+                            "amplifier": 1,
+                            "probability": 0.5
+                        }]
+                    }
+                },
+                "pamtest:skillet": {
+                    "fireResistant": true,
+                    "craftingRemainder": "pamtest:skillet"
+                }
+            }
+        });
+        std::fs::write(
+            dir.join("pam-test.json"),
+            serde_json::to_string(&food_mod).unwrap(),
+        )
+        .unwrap();
+
+        let profile = load_dir(&dir, &ModsConfig::default())
+            .expect("food mod should load")
+            .expect("profile present");
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let soup = profile.modded.items.by_name["pamtest:soup"];
+        let soup_stack = ItemStack::new(1, soup);
+        let food = soup_stack
+            .get_data_component::<FoodImpl>()
+            .expect("soup should have FoodImpl");
+        assert_eq!(food.nutrition, 8);
+        assert!((food.saturation - 9.6).abs() < 1e-4);
+        assert!(food.can_always_eat);
+        let consumable = soup_stack
+            .get_data_component::<ConsumableImpl>()
+            .expect("soup should have ConsumableImpl");
+        assert_eq!(consumable.animation, ConsumeAnimation::Drink);
+        assert!((consumable.consume_seconds - 2.0).abs() < 1e-4);
+        assert!(!consumable.consume_particles);
+        assert_eq!(consumable.effects.len(), 1);
+        let rem = soup_stack
+            .get_data_component::<UseRemainderImpl>()
+            .expect("soup should have UseRemainderImpl");
+        assert_eq!(rem.remainder.as_deref(), Some("minecraft:bowl"));
+
+        let skillet = profile.modded.items.by_name["pamtest:skillet"];
+        let skillet_stack = ItemStack::new(1, skillet);
+        assert!(skillet_stack.get_data_component::<FoodImpl>().is_none());
+        assert_eq!(
+            skillet_stack
+                .get_data_component::<UseRemainderImpl>()
+                .and_then(|r| r.remainder.as_deref()),
+            Some("pamtest:skillet")
+        );
+        assert_eq!(
+            skillet_stack
+                .get_data_component::<DamageResistantImpl>()
+                .map(|r| r.res_type),
+            Some(DamageResistantType::Fire)
         );
     }
 }

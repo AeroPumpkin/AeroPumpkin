@@ -28,6 +28,8 @@ use crate::screen_handler::{
 use crate::slot::{NormalSlot, Slot};
 
 use crate::inventory::Inventory;
+use pumpkin_data::data_component_impl::UseRemainderImpl;
+use pumpkin_data::item::Item;
 use pumpkin_data::item_stack::ItemStack;
 use pumpkin_data::recipes::{CraftingRecipeTypes, RECIPES_CRAFTING, RECIPES_CRAFTING_IDS};
 use pumpkin_data::screen::WindowType;
@@ -483,7 +485,35 @@ impl Slot for ResultSlot {
             player.award_recipe(&recipe_id);
         }
         for i in 0..self.inventory.size() {
+            let before = self.inventory.get_stack(i);
+            if before.is_empty() {
+                continue;
+            }
+            let remainder = before
+                .get_data_component::<UseRemainderImpl>()
+                .and_then(|r| r.remainder.as_deref())
+                .and_then(|name| {
+                    let bare = name.strip_prefix("minecraft:").unwrap_or(name);
+                    Item::from_registry_key(bare)
+                });
             self.inventory.remove_stack_specific(i, 1);
+            if let Some(remainder_item) = remainder {
+                let after = self.inventory.get_stack(i);
+                let mut rem_stack = ItemStack::new(1, remainder_item);
+                if after.is_empty() {
+                    self.inventory.set_stack(i, rem_stack);
+                } else if after.are_items_and_components_equal(&rem_stack)
+                    && after.item_count < after.get_max_stack_size()
+                {
+                    let mut combined = after;
+                    combined.increment(1);
+                    self.inventory.set_stack(i, combined);
+                } else if !player.get_inventory().insert_stack_anywhere(&mut rem_stack)
+                    && !rem_stack.is_empty()
+                {
+                    player.drop_item(rem_stack, false);
+                }
+            }
         }
         self.mark_dirty();
     }
