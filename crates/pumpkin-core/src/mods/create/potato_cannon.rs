@@ -10,29 +10,39 @@ use std::borrow::Cow;
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::sync::{Arc, Mutex};
 
+use pumpkin_data::Block;
+use pumpkin_data::BlockDirection;
 use pumpkin_data::damage::DamageType;
+use pumpkin_data::data_component_impl::EnchantmentsImpl;
 use pumpkin_data::effect::StatusEffect;
+use pumpkin_data::enchantment::Enchantment;
 use pumpkin_data::entity::EntityType;
 use pumpkin_data::item::Item;
 use pumpkin_data::item_stack::ItemStack;
 use pumpkin_data::potion::Effect;
 use pumpkin_data::sound::{Sound, SoundCategory};
 use pumpkin_inventory::Inventory;
+use pumpkin_inventory::player::player_inventory::PlayerInventory;
 use pumpkin_nbt::compound::NbtCompound;
 use pumpkin_protocol::codec::item_stack_seralizer::ItemStackSerializer;
 use pumpkin_protocol::codec::var_int::VarInt;
+use pumpkin_protocol::java::client::play::CCustomPayload;
 use pumpkin_protocol::ser::NetworkWriteExt;
-use pumpkin_util::GameMode;
+use pumpkin_util::math::position::BlockPos;
 use pumpkin_util::math::vector3::Vector3;
 use pumpkin_util::version::JavaMinecraftVersion;
+use pumpkin_util::{GameMode, Hand};
 use rand::RngExt;
 
+use crate::block::registry::BlockActionResult;
 use crate::entity::living::LivingEntity;
+use crate::entity::player::Player;
 use crate::entity::projectile::owner::ProjectileOwner;
 use crate::entity::projectile::{ProjectileHit, ThrownItemEntity};
 use crate::entity::{Entity, EntityBase};
 use crate::item::{ItemBehaviour, ItemMetadata};
 use crate::mods::create::equipment;
+use crate::net::ClientPlatform;
 use crate::server::Server;
 use crate::world::World;
 
@@ -40,11 +50,13 @@ use crate::world::World;
 pub const POTATO_PROJECTILE: &str = "create:potato_projectile";
 /// Create's `AllItems.POTATO_CANNON`.
 pub const POTATO_CANNON: &str = "create:potato_cannon";
+/// Create's `AllPackets.POTATO_CANNON` (S2C recoil, muzzle smoke, and fwoomp sound).
+pub const POTATO_CANNON_PACKET: &str = "create:potato_cannon";
 
 /// Base gravity per tick before `gravity_multiplier` (`PotatoProjectileEntity.tick`).
 const BASE_GRAVITY: f64 = 0.05;
-/// Base launch speed for the handheld cannon (`PotatoCannonItem.use`).
-const HANDHELD_BASE_SPEED: f64 = 1.45;
+/// Base launch speed for the handheld cannon (`PotatoCannonItem.use`: `scale(2.0)`).
+const HANDHELD_BASE_SPEED: f64 = 2.0;
 /// Maximum lifetime in ticks before despawning without a hit.
 const MAX_AGE_TICKS: i32 = 600;
 
@@ -59,7 +71,10 @@ pub enum AmmoHitEffect {
     /// `glow_berries`: applies Glowing for 10 seconds.
     Glow,
     /// `golden_apple` / `enchanted_golden_apple`: applies Regeneration.
-    Regenerate { duration: i32, amplifier: u8 },
+    Regenerate {
+        duration: i32,
+        amplifier: u8,
+    },
     /// `chorus_fruit`: teleports the hit entity randomly nearby.
     ChorusTeleport,
 }
@@ -234,9 +249,8 @@ impl PotatoProjectileEntity {
 
     /// Reconstructs a `PotatoProjectileEntity` from a saved entity (`EntityType.create`).
     pub(crate) fn from_entity(entity: Entity) -> Arc<Self> {
-        let default_ammo = ammo_for_item(&Item::POTATO).unwrap_or(PotatoAmmo::basic(
-            5.0, 15, 1.25, 1.5, 1.25,
-        ));
+        let default_ammo =
+            ammo_for_item(&Item::POTATO).unwrap_or(PotatoAmmo::basic(5.0, 15, 1.25, 1.5, 1.25));
         let thrown = ThrownItemEntity {
             entity,
             owner: ProjectileOwner::none(),
@@ -419,6 +433,8 @@ impl EntityBase for PotatoProjectileEntity {
             stack.write_item_stack(&mut item_nbt);
             nbt.put_compound("Item", item_nbt);
         }
+        nbt.put_float("AdditionalDamage", 1.0);
+        nbt.put_float("AdditionalKnockback", 0.0);
         nbt.put_float("Recovery", self.recovery_chance);
     }
 
@@ -440,27 +456,21 @@ impl EntityBase for PotatoProjectileEntity {
     }
 
     /// `PotatoProjectileEntity.writeSpawnData(RegistryFriendlyByteBuf)`:
-    /// `ItemStack.OPTIONAL_STREAM_CODEC`, 3 velocity floats, `recoveryChance`.
+    /// writes `addAdditionalSaveData` as a single unnamed network NBT compound
+    /// (`buf.writeNbt(tag)`).
     fn neoforge_spawn_data(&self) -> Option<Vec<u8>> {
-        let stack = self
-            .stack
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone();
-        let velocity = self.thrown.entity.velocity.load();
+        let mut nbt = NbtCompound::new();
+        self.write_custom_nbt(&mut nbt);
         let mut payload = Vec::new();
-        ItemStackSerializer(Cow::Borrowed(&stack))
-            .write_with_version(&mut payload, &JavaMinecraftVersion::V_1_21)
+        payload
+            .write_compound_nbt_with_version(Some(&nbt), &JavaMinecraftVersion::V_1_21)
             .ok()?;
-        payload.write_f32_be(velocity.x as f32).ok()?;
-        payload.write_f32_be(velocity.y as f32).ok()?;
-        payload.write_f32_be(velocity.z as f32).ok()?;
-        payload.write_f32_be(self.recovery_chance).ok()?;
 
         let mut data = Vec::with_capacity(payload.len() + 10);
         data.write_var_int(&VarInt(self.thrown.entity.entity_id))
             .ok()?;
-        data.write_var_int(&VarInt(payload.len() as i32)).ok()?;
+        data.write_var_int(&VarInt(i32::try_from(payload.len()).ok()?))
+            .ok()?;
         data.extend_from_slice(&payload);
         Some(data)
     }
@@ -516,6 +526,103 @@ pub fn fire_volley(
     spawned
 }
 
+/// `ShootableGadgetItemMethods.getGunBarrelVec`: barrel world position offset
+/// from `player`'s eye position rotated by yaw/pitch.
+#[must_use]
+pub(crate) fn gun_barrel_vec(
+    player: &Player,
+    main_hand: bool,
+    offset: Vector3<f64>,
+) -> Vector3<f64> {
+    let entity = player.get_entity();
+    let eye = entity.pos.load() + Vector3::new(0.0, entity.get_eye_height(), 0.0);
+    let (yaw_deg, pitch_deg) = player.rotation();
+    let yaw = -f64::from(yaw_deg).to_radians();
+    let pitch = -f64::from(pitch_deg).to_radians();
+    // Vanilla `mainHand == (getMainArm() == RIGHT) ? -1 : 1`
+    let right_hand = matches!(player.config.load().main_hand, Hand::Right);
+    let flip = if main_hand == right_hand { -1.0 } else { 1.0 };
+    let v = Vector3::new(flip * offset.x, offset.y, offset.z);
+    // Vec3.xRot(pitch)
+    let (sp, cp) = pitch.sin_cos();
+    let rx = Vector3::new(v.x, v.y * cp + v.z * sp, v.z * cp - v.y * sp);
+    // Vec3.yRot(yaw)
+    let (sy, cy) = yaw.sin_cos();
+    let ry = Vector3::new(rx.x * cy + rx.z * sy, rx.y, rx.z * cy - rx.x * sy);
+    eye + ry
+}
+
+/// Encodes Create's S2C `PotatoCannonPacket` (`create:potato_cannon`).
+#[must_use]
+pub fn encode_potato_cannon_packet(
+    location: Vector3<f64>,
+    motion: Vector3<f64>,
+    ammo_stack: &ItemStack,
+    main_hand: bool,
+    pitch: f32,
+    self_shot: bool,
+) -> Option<Vec<u8>> {
+    let mut buf = Vec::new();
+    buf.write_f64_be(location.x).ok()?;
+    buf.write_f64_be(location.y).ok()?;
+    buf.write_f64_be(location.z).ok()?;
+    buf.write_f64_be(motion.x).ok()?;
+    buf.write_f64_be(motion.y).ok()?;
+    buf.write_f64_be(motion.z).ok()?;
+    ItemStackSerializer(Cow::Borrowed(ammo_stack))
+        .write_with_version(&mut buf, &JavaMinecraftVersion::V_1_21)
+        .ok()?;
+    // CatnipStreamCodecs.HAND: bool (true = MAIN_HAND, false = OFF_HAND).
+    buf.write_bool(main_hand).ok()?;
+    buf.write_f32_be(pitch).ok()?;
+    buf.write_bool(self_shot).ok()?;
+    Some(buf)
+}
+
+fn broadcast_potato_cannon_packet(
+    shooter: &Player,
+    location: Vector3<f64>,
+    motion: Vector3<f64>,
+    ammo_stack: &ItemStack,
+    main_hand: bool,
+    pitch: f32,
+) {
+    let Some(self_bytes) =
+        encode_potato_cannon_packet(location, motion, ammo_stack, main_hand, pitch, true)
+    else {
+        return;
+    };
+    let Some(other_bytes) =
+        encode_potato_cannon_packet(location, motion, ammo_stack, main_hand, pitch, false)
+    else {
+        return;
+    };
+    let shooter_id = shooter.entity_id();
+    let shooter_pos = shooter.get_entity().pos.load();
+    let world = shooter.world();
+    for player in world.players.load().iter() {
+        let is_self = player.entity_id() == shooter_id;
+        if !is_self
+            && player
+                .get_entity()
+                .pos
+                .load()
+                .squared_distance_to_vec(&shooter_pos)
+                > 64.0 * 64.0
+        {
+            continue;
+        }
+        let payload = if is_self { &self_bytes } else { &other_bytes };
+        let packet = CCustomPayload::new(POTATO_CANNON_PACKET, payload);
+        if let ClientPlatform::Java(client) = &*player.client
+            && client.has_mod_channel(POTATO_CANNON_PACKET)
+            && let Ok(encoded) = client.serialize_packet(&packet)
+        {
+            client.try_enqueue_packet(encoded);
+        }
+    }
+}
+
 /// Create's handheld `PotatoCannonItem` (`create:potato_cannon`).
 pub struct PotatoCannonItem;
 
@@ -527,8 +634,8 @@ impl ItemMetadata for PotatoCannonItem {
 
 impl PotatoCannonItem {
     /// Finds the first valid ammo stack in `player`'s offhand or main inventory
-    /// and optionally consumes 1 item from it.
-    fn take_ammo(player: &crate::entity::player::Player, consume: bool) -> Option<(&'static Item, PotatoAmmo)> {
+    /// and optionally consumes 1 item from it, syncing the updated slot.
+    fn take_ammo(player: &Player, consume: bool) -> Option<(&'static Item, PotatoAmmo)> {
         let offhand = player.inventory.off_hand_item();
         if !offhand.is_empty()
             && let Some(ammo) = ammo_for_item(offhand.item)
@@ -539,7 +646,8 @@ impl PotatoCannonItem {
                 updated.decrement(1);
                 player
                     .inventory
-                    .set_stack_in_hand(pumpkin_util::Hand::Left, updated);
+                    .set_stack_in_hand(Hand::Left, updated.clone());
+                player.sync_hand_slot(PlayerInventory::OFF_HAND_SLOT, updated);
             }
             return Some((item, ammo));
         }
@@ -559,35 +667,52 @@ impl PotatoCannonItem {
                 if consume {
                     let mut updated = stack;
                     updated.decrement(1);
-                    player.inventory.set_stack(slot, updated);
+                    player.inventory.set_stack(slot, updated.clone());
+                    player.sync_hand_slot(slot, updated);
                 }
                 return Some((item, ammo));
             }
         }
         None
     }
-}
 
-impl ItemBehaviour for PotatoCannonItem {
-    fn normal_use(&self, _item: &Item, player: &crate::entity::player::Player) {
+    /// Fires the potato cannon held in `hand`. Returns `true` if a shot was fired.
+    fn fire(player: &Player, hand: Hand, yaw: f32, pitch: f32) -> bool {
         if player.has_item_cooldown(POTATO_CANNON) {
-            return;
+            return false;
         }
         let creative = player.gamemode.load() == GameMode::Creative;
-        let Some((ammo_item, ammo)) = Self::take_ammo(player, !creative) else {
-            return;
+        let Some((ammo_item, mut ammo)) = Self::take_ammo(player, !creative) else {
+            return false;
         };
 
-        if !creative && !equipment::consume_backtank_air(player, 1) {
-            let mut held = player.inventory.held_item();
-            if !held.is_empty() && held.item.registry_key == POTATO_CANNON {
-                let _ = held.damage_item(1);
-                player.inventory.set_held_item(held);
+        let mut cannon = player.inventory.get_stack_in_hand(hand);
+        if let Some(enchants) = cannon.get_data_component::<EnchantmentsImpl>() {
+            for (enchant, level) in enchants.enchantment.iter() {
+                if **enchant == Enchantment::POWER {
+                    ammo.damage *= 1.0 + 0.2 * (*level as f32);
+                } else if **enchant == Enchantment::PUNCH {
+                    ammo.knockback += 0.5 * (*level as f32);
+                }
             }
         }
 
+        if !creative
+            && !equipment::consume_backtank_air(player, 1)
+            && !cannon.is_empty()
+            && cannon.item.registry_key == POTATO_CANNON
+        {
+            let _ = cannon.damage_item(1);
+            let slot_index = match hand {
+                Hand::Right => player.inventory.get_selected_slot() as usize,
+                Hand::Left => PlayerInventory::OFF_HAND_SLOT,
+            };
+            player.inventory.set_stack_in_hand(hand, cannon.clone());
+            player.sync_hand_slot(slot_index, cannon);
+        }
+
+        let main_hand = matches!(hand, Hand::Right);
         let entity = player.get_entity();
-        let (yaw, pitch) = player.rotation();
         let yaw_rad = f64::from(yaw).to_radians();
         let pitch_rad = f64::from(pitch).to_radians();
         let look = Vector3::new(
@@ -595,13 +720,12 @@ impl ItemBehaviour for PotatoCannonItem {
             -pitch_rad.sin(),
             yaw_rad.cos() * pitch_rad.cos(),
         );
-        let eye_pos = entity.pos.load() + Vector3::new(0.0, entity.get_eye_height() - 0.1, 0.0);
-        let origin = eye_pos + look * 0.6;
+        let barrel = gun_barrel_vec(player, main_hand, Vector3::new(0.75, -0.15, 1.5));
         let speed = HANDHELD_BASE_SPEED * f64::from(ammo.velocity_multiplier);
 
         fire_volley(
             &player.world(),
-            origin,
+            barrel,
             look,
             Vector3::default(),
             speed,
@@ -610,7 +734,57 @@ impl ItemBehaviour for PotatoCannonItem {
             ammo,
             0.0,
         );
+        let sound_pitch = ammo.sound_pitch + (rand::random::<f32>() - 0.5) / 4.0;
+        broadcast_potato_cannon_packet(
+            player,
+            barrel,
+            look.normalize(),
+            &ItemStack::new(1, ammo_item),
+            main_hand,
+            sound_pitch,
+        );
         player.set_item_cooldown(POTATO_CANNON, ammo.reload_ticks);
+        true
+    }
+}
+
+impl ItemBehaviour for PotatoCannonItem {
+    fn normal_use_with_hand(
+        &self,
+        _item: &Item,
+        player: &Player,
+        yaw: f32,
+        pitch: f32,
+        hand: Hand,
+    ) {
+        Self::fire(player, hand, yaw, pitch);
+    }
+
+    fn use_on_block(
+        &self,
+        _item: &mut ItemStack,
+        player: &Player,
+        _location: BlockPos,
+        _face: BlockDirection,
+        _cursor_pos: Vector3<f32>,
+        _block: &Block,
+        _server: &Server,
+    ) -> BlockActionResult {
+        let (yaw, pitch) = player.rotation();
+        let hand = if player.inventory.held_item().item.registry_key == POTATO_CANNON {
+            Hand::Right
+        } else {
+            Hand::Left
+        };
+        if Self::fire(player, hand, yaw, pitch) {
+            BlockActionResult::Success
+        } else {
+            BlockActionResult::Pass
+        }
+    }
+
+    fn can_mine(&self, _player: &Player) -> bool {
+        false
     }
 
     fn as_any(&self) -> &dyn Any {
@@ -642,5 +816,26 @@ mod tests {
         assert!(cake.sticky);
 
         assert!(ammo_for_item(&Item::COBBLESTONE).is_none());
+    }
+
+    #[test]
+    fn potato_cannon_packet_matches_create_stream_codec_layout() {
+        let ammo = ItemStack::new(1, &Item::POTATO);
+        let bytes = encode_potato_cannon_packet(
+            Vector3::new(1.0, 2.0, 3.0),
+            Vector3::new(0.0, 0.0, 1.0),
+            &ammo,
+            true,
+            1.25,
+            true,
+        )
+        .expect("encode");
+        // 24 bytes location + 24 bytes motion + ItemStack + 1 byte hand + 4 bytes pitch + 1 byte self
+        assert_eq!(&bytes[0..8], &1.0f64.to_be_bytes());
+        assert_eq!(&bytes[40..48], &1.0f64.to_be_bytes());
+        let tail = &bytes[bytes.len() - 6..];
+        assert_eq!(tail[0], 1); // MAIN_HAND = true
+        assert_eq!(&tail[1..5], &1.25f32.to_be_bytes());
+        assert_eq!(tail[5], 1); // self_shot = true
     }
 }

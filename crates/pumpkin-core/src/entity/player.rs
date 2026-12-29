@@ -1448,6 +1448,11 @@ impl Player {
             );
         }
 
+        if crate::mods::create::equipment::handle_cardboard_sword_attack(self, victim, &item_stack) {
+            return;
+        }
+        crate::mods::create::equipment::consume_extendo_grip_durability(self);
+
         let base_damage = self
             .living_entity
             .get_attribute_value(&Attributes::GENERIC_ATTACK_DAMAGE);
@@ -1612,6 +1617,10 @@ impl Player {
             // knockback the victim's damage handling applies. A plain hit adds nothing.
             // `handle_knockback` halves `strength`, so these are twice the vanilla amount.
             let mut knockback_strength = f64::from(knockback_level);
+            if crate::mods::create::equipment::is_holding_extendo_grip(self) {
+                // `ExtendoGripItem.attacksByExtendoGripHaveMoreKnockback` adds +2 strength.
+                knockback_strength += 2.0;
+            }
             match attack_type {
                 AttackType::Knockback => knockback_strength += 1.0,
                 AttackType::Sweeping => {
@@ -4514,11 +4523,12 @@ impl Player {
     }
 
     pub fn block_interaction_range(&self) -> f64 {
-        if self.gamemode.load() == GameMode::Creative {
+        let base = if self.gamemode.load() == GameMode::Creative {
             5.0
         } else {
             4.5
-        }
+        };
+        base + crate::mods::create::equipment::extendo_grip_reach_bonus(self)
     }
 
     pub fn can_interact_with_block_at(&self, position: &BlockPos, additional_range: f64) -> bool {
@@ -4538,6 +4548,7 @@ impl Player {
         let range = self
             .living_entity
             .get_attribute_value(&Attributes::PLAYER_ENTITY_INTERACTION_RANGE)
+            + crate::mods::create::equipment::extendo_grip_reach_bonus(self)
             + additional_range;
         let eye_pos = self.living_entity.entity.get_eye_pos();
         entity

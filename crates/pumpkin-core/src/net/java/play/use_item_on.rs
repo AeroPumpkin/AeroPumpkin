@@ -282,6 +282,13 @@ impl JavaClient {
                     final_block_pos,
                     VarInt(new_state.as_u32() as i32),
                 ));
+                crate::mods::create::equipment::consume_extendo_grip_durability(player);
+                crate::mods::create::symmetry::on_block_placed(
+                    &player.world(),
+                    player,
+                    final_block_pos,
+                    new_state,
+                );
                 Ok(true)
             }
             Ok(None) => Ok(false),

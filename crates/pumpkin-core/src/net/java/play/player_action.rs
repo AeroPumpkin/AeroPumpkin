@@ -79,6 +79,17 @@ impl JavaClient {
 
                     let inventory = player.inventory();
                     let held = inventory.held_item();
+                    if held.item.registry_key
+                        == crate::mods::create::worldshaper::HANDHELD_WORLDSHAPER
+                        && crate::mods::create::worldshaper::try_select(player)
+                    {
+                        player.try_send_client_packet(&CBlockUpdate::new(
+                            position,
+                            VarInt(state.id.as_u32() as i32),
+                        ));
+                        self.update_sequence(player_action.sequence.0);
+                        return;
+                    }
                     if !server.item_registry.can_mine(held.item, player) {
                         player.try_send_client_packet(&CBlockUpdate::new(
                             position,
@@ -101,6 +112,10 @@ impl JavaClient {
                             server
                                 .block_registry
                                 .broken(&world, block, player, &position, server, state);
+                            crate::mods::create::equipment::consume_extendo_grip_durability(player);
+                            crate::mods::create::symmetry::on_block_broken(
+                                &world, player, position, block,
+                            );
                         }
                         self.sync_block_state_to_client(&world, position);
                         self.update_sequence(player_action.sequence.0);
@@ -130,6 +145,12 @@ impl JavaClient {
                                     &position,
                                     server,
                                     broken_state,
+                                );
+                                crate::mods::create::equipment::consume_extendo_grip_durability(
+                                    player,
+                                );
+                                crate::mods::create::symmetry::on_block_broken(
+                                    &world, player, position, block,
                                 );
                                 player.apply_tool_damage_for_block_break(broken_state);
                                 if can_harvest {
@@ -239,6 +260,10 @@ impl JavaClient {
                         server
                             .block_registry
                             .broken(&world, block, player, &location, server, state);
+                        crate::mods::create::equipment::consume_extendo_grip_durability(player);
+                        crate::mods::create::symmetry::on_block_broken(
+                            &world, player, location, block,
+                        );
 
                         player.apply_tool_damage_for_block_break(state);
                         if block_drop {

@@ -17,8 +17,10 @@ pub mod redstone;
 pub mod redstone_link;
 pub mod schematics;
 pub mod super_glue;
+pub mod symmetry;
 pub mod trains;
 pub mod value_settings;
+pub mod worldshaper;
 pub mod wrench;
 
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -95,6 +97,8 @@ pub fn register_items(items: &mut ItemRegistry) {
     displays::register_components();
     equipment::register_components();
     schematics::register_components();
+    symmetry::register_components();
+    worldshaper::register_components();
     trains::register_components();
     items.register(super_glue::SuperGlueItem);
     items.register(wrench::WrenchItem);
@@ -115,6 +119,9 @@ pub fn register_items(items: &mut ItemRegistry) {
     items.register(kinetics::machines::burner::EmptyBlazeBurnerItem);
     items.register(contraption::cart::CartAssemblerBlockItem);
     items.register(potato_cannon::PotatoCannonItem);
+    items.register(equipment::SandPaperItem);
+    items.register(symmetry::SymmetryWandItem);
+    items.register(worldshaper::WorldshaperItem);
     decoration::register_items(items);
     fluids::register_items(items);
 }

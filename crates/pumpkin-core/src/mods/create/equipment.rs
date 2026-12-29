@@ -9,15 +9,19 @@ use std::any::Any;
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use pumpkin_data::data_component_impl::EquipmentSlot;
+use pumpkin_data::block_transformer::AXE;
+use pumpkin_data::data_component_impl::{EnchantmentsImpl, EquipmentSlot};
+use pumpkin_data::effect::StatusEffect;
+use pumpkin_data::entity::EntityType;
 use pumpkin_data::item::Item;
 use pumpkin_data::item_stack::ItemStack;
+use pumpkin_data::potion::Effect;
 use pumpkin_data::sound::{Sound, SoundCategory};
 use pumpkin_data::{Block, BlockDirection, BlockId, BlockStateId, HorizontalFacingExt, mods};
 use pumpkin_inventory::player::player_inventory::PlayerInventory;
 use pumpkin_inventory::screen_handler::{
     InventoryPlayer, ScreenHandler, ScreenHandlerBehaviour, ScreenHandlerFactory,
-    SharedScreenHandler,
+    SharedScreenHandler, offer_or_drop_stack,
 };
 use pumpkin_inventory::slot::NormalSlot;
 use pumpkin_inventory::{Clearable, Inventory};
@@ -26,9 +30,13 @@ use pumpkin_nbt::tag::NbtTag;
 use pumpkin_protocol::codec::modded_component::{
     ModdedComponentCodec, read_clipboard_content, register_modded_component,
 };
-use pumpkin_protocol::ser::NetworkReadExt;
+use pumpkin_protocol::java::client::play::CCustomPayload;
+use pumpkin_protocol::ser::{NetworkReadExt, NetworkWriteExt};
+use pumpkin_util::math::boundingbox::BoundingBox;
 use pumpkin_util::math::position::BlockPos;
+use pumpkin_util::math::vector3::Vector3;
 use pumpkin_util::text::TextComponent;
+use pumpkin_util::{GameMode, Hand};
 use pumpkin_world::world::BlockFlags;
 use uuid::Uuid;
 
@@ -43,7 +51,11 @@ use crate::block::{
     OnStateReplacedArgs, PlacedArgs, PlayerPlacedArgs, UseWithItemArgs,
 };
 use crate::entity::EntityBase;
+use crate::entity::item::ItemEntity;
 use crate::entity::player::Player;
+use crate::item::{ItemBehaviour, ItemMetadata};
+use crate::net::ClientPlatform;
+use crate::server::Server;
 use crate::world::World;
 
 /// Block / BE / menu / component / packet IDs.
@@ -70,6 +82,20 @@ pub const TOOLBOX_DISPOSE_ALL: &str = "create:toolbox_dispose_all";
 pub const CLIPBOARD_EDIT: &str = "create:clipboard_edit";
 /// C2S `AllPackets.CONFIGURE_SCHEMATICANNON`.
 pub const CONFIGURE_SCHEMATICANNON: &str = "create:configure_schematicannon";
+/// Create's `AllItems.EXTENDO_GRIP`.
+pub const EXTENDO_GRIP: &str = "create:extendo_grip";
+/// C2S `AllPackets.EXTENDO_INTERACT`.
+pub const EXTENDO_INTERACT: &str = "create:extendo_interact";
+/// Create's `AllItems.CARDBOARD_SWORD`.
+pub const CARDBOARD_SWORD: &str = "create:cardboard_sword";
+/// S2C `AllPackets.KNOCKBACK` (`KnockbackPacket`).
+pub const KNOCKBACK_PACKET: &str = "create:knockback";
+/// Create's sandpaper items (`AllItems.SAND_PAPER`, `AllItems.RED_SAND_PAPER`).
+pub const SAND_PAPER: &str = "create:sand_paper";
+pub const RED_SAND_PAPER: &str = "create:red_sand_paper";
+/// Create's `AllDataComponents.SAND_PAPER_POLISHING` and `SAND_PAPER_JEI`.
+pub const SAND_PAPER_POLISHING: &str = "create:sand_paper_polishing";
+pub const SAND_PAPER_JEI: &str = "create:sand_paper_jei";
 
 const TOOLBOXES: [&str; 16] = [
     "create:white_toolbox",
@@ -124,6 +150,11 @@ pub fn register_components() {
         SCHEMATICANNON_OPTIONS,
         ModdedComponentCodec::SchematicannonOptions,
     );
+    register_modded_component(
+        SAND_PAPER_POLISHING,
+        ModdedComponentCodec::SandPaperItemComponent,
+    );
+    register_modded_component(SAND_PAPER_JEI, ModdedComponentCodec::Unit);
 }
 
 /// The dye colour of `stack`, as the suffix of a toolbox block's name.
@@ -1070,8 +1101,9 @@ impl BlockEntity for BacktankBlockEntity {
 }
 
 /// `DivingHelmetItem.breatheUnderwater`: while a player wearing a diving helmet
-/// and pressurized backtank is underwater, consumes 1 air every 20 ticks and
-/// keeps their vanilla air supply topped up.
+/// and pressurized backtank is underwater (or in lava with netherite diving
+/// gear), consumes 1 air every 20 ticks and keeps their air supply topped up
+/// (plus grants Fire Resistance in lava).
 pub fn tick_backtank_breathing(player: &Player) {
     let world = player.world();
     let age = world
@@ -1079,8 +1111,9 @@ pub fn tick_backtank_breathing(player: &Player) {
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .world_age;
+    let in_lava = player.get_entity().touching_lava.load(Ordering::Relaxed);
     let current_air = player.breath_manager.air_supply.load(Ordering::Relaxed);
-    if current_air >= 300 {
+    if !in_lava && current_air >= 300 {
         return;
     }
     let Some(air_comp_id) = mods::data_component_type_id(BACKTANK_AIR) else {
@@ -1092,17 +1125,18 @@ pub fn tick_backtank_breathing(player: &Player) {
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let head = equipment.get(&EquipmentSlot::HEAD);
-    if !matches!(
-        head.item.registry_key,
-        "create:copper_diving_helmet" | "create:netherite_diving_helmet"
-    ) {
+    let netherite_helm = head.item.registry_key == "create:netherite_diving_helmet";
+    let copper_helm = head.item.registry_key == "create:copper_diving_helmet";
+    if !copper_helm && !netherite_helm {
         return;
     }
     let mut chest = equipment.get(&EquipmentSlot::CHEST);
-    if !matches!(
-        chest.item.registry_key,
-        "create:copper_backtank" | "create:netherite_backtank"
-    ) {
+    let netherite_tank = chest.item.registry_key == "create:netherite_backtank";
+    let copper_tank = chest.item.registry_key == "create:copper_backtank";
+    if !copper_tank && !netherite_tank {
+        return;
+    }
+    if in_lava && (!netherite_helm || !netherite_tank) {
         return;
     }
     let Some(air_left) = read_air(&chest) else {
@@ -1111,10 +1145,23 @@ pub fn tick_backtank_breathing(player: &Player) {
     if air_left <= 0 {
         return;
     }
-    player
-        .breath_manager
-        .air_supply
-        .store(300, Ordering::Relaxed);
+    if current_air < 300 {
+        player
+            .breath_manager
+            .air_supply
+            .store(300, Ordering::Relaxed);
+    }
+    if in_lava {
+        player.living_entity.add_effect(Effect {
+            effect_type: &StatusEffect::FIRE_RESISTANCE,
+            duration: 30,
+            amplifier: 0,
+            ambient: true,
+            show_particles: false,
+            show_icon: true,
+            blend: false,
+        });
+    }
     if age % 20 == 0 {
         chest.set_modded_component(air_comp_id, NbtTag::Int((air_left - 1).max(0)));
         equipment.put(&EquipmentSlot::CHEST, chest.clone());
@@ -1122,6 +1169,468 @@ pub fn tick_backtank_breathing(player: &Player) {
         player
             .living_entity
             .send_equipment_changes(&[(EquipmentSlot::CHEST, chest)]);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Extendo Grip (`create:extendo_grip`)
+// ---------------------------------------------------------------------------
+
+/// Whether `player` holds a `create:extendo_grip` in either hand.
+#[must_use]
+pub fn is_holding_extendo_grip(player: &Player) -> bool {
+    player.inventory.held_item().item.registry_key == EXTENDO_GRIP
+        || player.inventory.off_hand_item().item.registry_key == EXTENDO_GRIP
+}
+
+/// Reach bonus granted by `create:extendo_grip` (`ExtendoGripItem`):
+/// `+3.0` when holding one, `+5.0` when dual-wielding two.
+#[must_use]
+pub fn extendo_grip_reach_bonus(player: &Player) -> f64 {
+    let main = player.inventory.held_item().item.registry_key == EXTENDO_GRIP;
+    let off = player.inventory.off_hand_item().item.registry_key == EXTENDO_GRIP;
+    match (main, off) {
+        (true, true) => 5.0,
+        (true, false) | (false, true) => 3.0,
+        (false, false) => 0.0,
+    }
+}
+
+/// `ExtendoGripItem.findAndDamageExtendoGrip`: consumes 1 backtank air if
+/// available, otherwise damages the held Extendo Grip by 1 and syncs its slot.
+pub fn consume_extendo_grip_durability(player: &Player) {
+    if player.gamemode.load() == GameMode::Creative {
+        return;
+    }
+    let main = player.inventory.held_item();
+    let (hand, mut stack) = if main.item.registry_key == EXTENDO_GRIP {
+        (Hand::Right, main)
+    } else {
+        let off = player.inventory.off_hand_item();
+        if off.item.registry_key == EXTENDO_GRIP {
+            (Hand::Left, off)
+        } else {
+            return;
+        }
+    };
+    if consume_backtank_air(player, 1) {
+        return;
+    }
+    let _ = stack.damage_item(1);
+    let slot_index = match hand {
+        Hand::Right => player.inventory.get_selected_slot() as usize,
+        Hand::Left => PlayerInventory::OFF_HAND_SLOT,
+    };
+    player.inventory.set_stack_in_hand(hand, stack.clone());
+    player.sync_hand_slot(slot_index, stack);
+}
+
+/// C2S `create:extendo_interact` (`ExtendoGripInteractionPacket`):
+/// long-range attack or entity interaction beyond vanilla's 6-block packet cap.
+///
+/// Wire layout:
+/// - `nullable(CatnipStreamCodecs.HAND)`: `bool present` + (`bool main_hand` if present)
+/// - `i32 BE target` (entity ID)
+/// - `nullable(CatnipStreamCodecs.VEC3)`: `bool present` + (`3 * f64 BE` if present)
+pub fn handle_extendo_interact(player: &Arc<Player>, mut data: &[u8]) {
+    let hand = match data.get_bool() {
+        Ok(true) => match data.get_bool() {
+            Ok(true) => Some(Hand::Right),
+            Ok(false) => Some(Hand::Left),
+            Err(_) => return,
+        },
+        Ok(false) => None,
+        Err(_) => return,
+    };
+    let Ok(target_id) = data.get_i32_be() else {
+        return;
+    };
+    let has_point = match data.get_bool() {
+        Ok(true) => {
+            if data.get_f64_be().is_err()
+                || data.get_f64_be().is_err()
+                || data.get_f64_be().is_err()
+            {
+                return;
+            }
+            true
+        }
+        Ok(false) => false,
+        Err(_) => return,
+    };
+
+    if !is_holding_extendo_grip(player) {
+        return;
+    }
+    let world = player.world();
+    let target: Option<Arc<dyn EntityBase>> = world
+        .get_player_by_id(target_id)
+        .map(|p| p as Arc<dyn EntityBase>)
+        .or_else(|| world.get_entity_or_part(target_id));
+    let Some(target) = target else {
+        return;
+    };
+    if target.get_entity().entity_id == player.entity_id() {
+        return;
+    }
+    let reach = player.block_interaction_range() + 1.0;
+    let dist_sq = player
+        .get_entity()
+        .pos
+        .load()
+        .squared_distance_to_vec(&target.get_entity().pos.load());
+    if dist_sq > reach * reach {
+        return;
+    }
+
+    let Some(hand) = hand else {
+        player.attack(&target);
+        return;
+    };
+    if has_point {
+        let _ = super::logistics::stock_ticker::interact_with_logistics_manager(player, &target);
+        return;
+    }
+    let mut stack = player.inventory.get_stack_in_hand(hand);
+    let before = stack.clone();
+    let native = target.interact_with_hand(player, &mut stack, hand);
+    let interacted = native.unwrap_or_else(|| target.interact(player, &mut stack));
+    if !interacted && let Some(server) = world.server.upgrade() {
+        server
+            .item_registry
+            .use_on_entity(&mut stack, player, target);
+    }
+    if !stack.are_equal(&before) {
+        let slot_index = match hand {
+            Hand::Right => player.inventory.get_selected_slot() as usize,
+            Hand::Left => PlayerInventory::OFF_HAND_SLOT,
+        };
+        player.inventory.set_stack_in_hand(hand, stack.clone());
+        player.sync_hand_slot(slot_index, stack);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Cardboard Sword (`create:cardboard_sword`)
+// ---------------------------------------------------------------------------
+
+/// `CardboardSwordItem.cardboardSwordsCannotHurtYou`: non-arthropod living
+/// targets take zero damage, receive strong knockback + `create:knockback`
+/// packet (if a player), and passive mobs get Slowness X for 3 seconds.
+/// Returns `true` when the sword intercepted the attack.
+pub fn handle_cardboard_sword_attack(
+    attacker: &Player,
+    victim: &Arc<dyn EntityBase>,
+    weapon: &ItemStack,
+) -> bool {
+    if weapon.item.registry_key != CARDBOARD_SWORD {
+        return false;
+    }
+    let Some(living) = victim.get_living_entity() else {
+        return false;
+    };
+    let et = victim.get_entity().entity_type;
+    let is_arthropod = *et == EntityType::SPIDER
+        || *et == EntityType::CAVE_SPIDER
+        || *et == EntityType::SILVERFISH
+        || *et == EntityType::ENDERMITE
+        || *et == EntityType::BEE;
+    if is_arthropod {
+        return false;
+    }
+
+    let mut strength = 2.0f32;
+    if let Some(enchants) = weapon.get_data_component::<EnchantmentsImpl>() {
+        for (enchant, level) in enchants.enchantment.iter() {
+            let mut kb = 0.0f32;
+            enchant.modify_knockback(*level, &mut kb);
+            strength += kb;
+        }
+    }
+    if attacker.get_entity().sprinting.load(Ordering::Relaxed) {
+        strength += 1.0;
+    }
+    let yaw = attacker.get_entity().yaw.load();
+    let rad = yaw.to_radians();
+    let dx = f64::from(rad.sin());
+    let dz = f64::from(-rad.cos());
+    victim
+        .get_entity()
+        .knockback(f64::from(strength) * 0.5, dx, dz);
+
+    if let Some(target_player) = victim.get_player() {
+        let mut buf = Vec::with_capacity(8);
+        if buf.write_f32_be(yaw).is_ok() && buf.write_f32_be(strength).is_ok() {
+            let packet = CCustomPayload::new(KNOCKBACK_PACKET, &buf);
+            if let ClientPlatform::Java(client) = &*target_player.client
+                && client.has_mod_channel(KNOCKBACK_PACKET)
+                && let Ok(encoded) = client.serialize_packet(&packet)
+            {
+                client.try_enqueue_packet(encoded);
+            }
+        }
+    } else if victim.get_mob().is_some() {
+        living.add_effect(Effect {
+            effect_type: &StatusEffect::SLOWNESS,
+            duration: 60,
+            amplifier: 9,
+            ambient: true,
+            show_particles: false,
+            show_icon: false,
+            blend: false,
+        });
+    }
+
+    attacker.world().play_sound_fine(
+        Sound::EntityPlayerAttackKnockback,
+        SoundCategory::Players,
+        &attacker.get_entity().pos.load(),
+        0.75,
+        1.85,
+    );
+    attacker.get_entity().set_sprinting(false);
+    true
+}
+
+// ---------------------------------------------------------------------------
+// Sandpaper (`create:sand_paper`, `create:red_sand_paper`)
+// ---------------------------------------------------------------------------
+
+/// `SandPaperItem.getUseDuration` (32 ticks).
+const SANDPAPER_USE_TICKS: i32 = 32;
+
+/// Looks up a `create:sandpaper_polishing` recipe output for `item`.
+#[must_use]
+pub fn sandpaper_polish_result(item: &Item) -> Option<ItemStack> {
+    let recipe = mods::processing_recipe("create:sandpaper_polishing", item)?;
+    let (stack, _chance) = recipe.results.first()?;
+    Some(stack.clone())
+}
+
+fn read_polishing_stack(sandpaper: &ItemStack) -> Option<ItemStack> {
+    let id = mods::data_component_type_id(SAND_PAPER_POLISHING)?;
+    match sandpaper.get_modded_component(id) {
+        Some(NbtTag::Compound(c)) => c.get_compound("item").and_then(ItemStack::read_item_stack),
+        _ => None,
+    }
+}
+
+fn write_polishing_stack(sandpaper: &mut ItemStack, item: Option<&ItemStack>) {
+    let Some(id) = mods::data_component_type_id(SAND_PAPER_POLISHING) else {
+        return;
+    };
+    match item {
+        Some(stack) if !stack.is_empty() => {
+            let mut item_nbt = NbtCompound::new();
+            stack.write_item_stack(&mut item_nbt);
+            let mut wrapper = NbtCompound::new();
+            wrapper.put_compound("item", item_nbt);
+            sandpaper.set_modded_component(id, NbtTag::Compound(wrapper));
+        }
+        _ => sandpaper.remove_modded_component(id),
+    }
+}
+
+/// Create's `SandPaperItem` (`create:sand_paper`, `create:red_sand_paper`).
+pub struct SandPaperItem;
+
+impl ItemMetadata for SandPaperItem {
+    fn ids() -> Box<[u16]> {
+        crate::mods::ported_items("create", &[SAND_PAPER, RED_SAND_PAPER])
+    }
+}
+
+impl ItemBehaviour for SandPaperItem {
+    fn get_use_duration(&self) -> i32 {
+        SANDPAPER_USE_TICKS
+    }
+
+    fn normal_use_with_hand(
+        &self,
+        _item: &Item,
+        player: &Player,
+        yaw: f32,
+        pitch: f32,
+        hand: Hand,
+    ) {
+        let mut paper = player.inventory.get_stack_in_hand(hand);
+        if paper.item.registry_key != SAND_PAPER && paper.item.registry_key != RED_SAND_PAPER {
+            return;
+        }
+        if read_polishing_stack(&paper).is_some() {
+            player
+                .living_entity
+                .set_active_hand(hand, paper, SANDPAPER_USE_TICKS);
+            return;
+        }
+
+        let other_hand = match hand {
+            Hand::Right => Hand::Left,
+            Hand::Left => Hand::Right,
+        };
+        let mut other = player.inventory.get_stack_in_hand(other_hand);
+        let to_polish = if !other.is_empty() && sandpaper_polish_result(other.item).is_some() {
+            let single = other.copy_with_count(1);
+            other.decrement(1);
+            let other_slot = match other_hand {
+                Hand::Right => player.inventory.get_selected_slot() as usize,
+                Hand::Left => PlayerInventory::OFF_HAND_SLOT,
+            };
+            player
+                .inventory
+                .set_stack_in_hand(other_hand, other.clone());
+            player.sync_hand_slot(other_slot, other);
+            Some(single)
+        } else {
+            // Check dropped ItemEntities within 3 blocks of look raycast hit.
+            let start = player.eye_position();
+            let dir = Vector3::rotation_vector(f64::from(pitch), f64::from(yaw));
+            let hit_center = player
+                .world()
+                .raycast(start, start.add(&(dir * 4.5)), |pos, world| {
+                    let b = world.get_block(pos);
+                    b != &Block::AIR && b != &Block::WATER && b != &Block::LAVA
+                })
+                .map_or_else(|| start.add(&(dir * 2.5)), |(pos, _)| pos.to_centered_f64());
+            let search = BoundingBox::new(hit_center, hit_center).expand(1.0, 1.0, 1.0);
+            let player_pos = player.get_entity().pos.load();
+            let mut picked = None;
+            for ent in player.world().get_entities_at_box(&search) {
+                let Some(item_ent) = ent.cast_any().downcast_ref::<ItemEntity>() else {
+                    continue;
+                };
+                if ent
+                    .get_entity()
+                    .pos
+                    .load()
+                    .squared_distance_to_vec(&player_pos)
+                    > 9.0
+                {
+                    continue;
+                }
+                let mut ground = item_ent
+                    .get_item_stack()
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if !ground.is_empty() && sandpaper_polish_result(ground.item).is_some() {
+                    let single = ground.copy_with_count(1);
+                    ground.decrement(1);
+                    let empty = ground.is_empty();
+                    drop(ground);
+                    if empty {
+                        ent.get_entity().remove();
+                    }
+                    picked = Some(single);
+                    break;
+                }
+            }
+            picked
+        };
+
+        let Some(single) = to_polish else {
+            return;
+        };
+        write_polishing_stack(&mut paper, Some(&single));
+        let slot = match hand {
+            Hand::Right => player.inventory.get_selected_slot() as usize,
+            Hand::Left => PlayerInventory::OFF_HAND_SLOT,
+        };
+        player.inventory.set_stack_in_hand(hand, paper.clone());
+        player.sync_hand_slot(slot, paper.clone());
+        player
+            .living_entity
+            .set_active_hand(hand, paper, SANDPAPER_USE_TICKS);
+    }
+
+    fn on_stopped_using(&self, _stack: &ItemStack, player: &Player) {
+        let active_hand = (*player
+            .living_entity
+            .active_hand
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner))
+        .unwrap_or(Hand::Right);
+        let mut paper = player.inventory.get_stack_in_hand(active_hand);
+        let Some(polishing) = read_polishing_stack(&paper) else {
+            return;
+        };
+        write_polishing_stack(&mut paper, None);
+        let slot = match active_hand {
+            Hand::Right => player.inventory.get_selected_slot() as usize,
+            Hand::Left => PlayerInventory::OFF_HAND_SLOT,
+        };
+        player
+            .inventory
+            .set_stack_in_hand(active_hand, paper.clone());
+        player.sync_hand_slot(slot, paper);
+        offer_or_drop_stack(player, polishing);
+    }
+
+    fn on_finish_using(&self, _stack: &ItemStack, player: &Player, hand: Hand) -> bool {
+        let mut paper = player.inventory.get_stack_in_hand(hand);
+        let Some(polishing) = read_polishing_stack(&paper) else {
+            return true;
+        };
+        let output = sandpaper_polish_result(polishing.item).unwrap_or_else(|| polishing.clone());
+        write_polishing_stack(&mut paper, None);
+        if player.gamemode.load() != GameMode::Creative {
+            let _ = paper.damage_item(1);
+        }
+        let slot = match hand {
+            Hand::Right => player.inventory.get_selected_slot() as usize,
+            Hand::Left => PlayerInventory::OFF_HAND_SLOT,
+        };
+        player.inventory.set_stack_in_hand(hand, paper.clone());
+        player.sync_hand_slot(slot, paper);
+        if !output.is_empty() {
+            offer_or_drop_stack(player, output);
+        }
+        player.world().play_sound_fine(
+            Sound::BlockGrindstoneUse,
+            SoundCategory::Players,
+            &player.get_entity().pos.load(),
+            0.5,
+            1.4,
+        );
+        true
+    }
+
+    fn use_on_block(
+        &self,
+        item: &mut ItemStack,
+        player: &Player,
+        location: BlockPos,
+        face: BlockDirection,
+        _cursor_pos: Vector3<f32>,
+        block: &Block,
+        _server: &Server,
+    ) -> BlockActionResult {
+        if !block.name.contains("copper") {
+            return BlockActionResult::Pass;
+        }
+        let world = player.world();
+        let current_state_id = world.get_block_state_id(&location);
+        let get_block = |dx: i8, dy: i8, dz: i8| {
+            let check_pos = BlockPos(location.0 + Vector3::new(dx as i32, dy as i32, dz as i32));
+            world.get_block(&check_pos)
+        };
+        if let Some(result) = AXE.transform(block, current_state_id, face, &get_block) {
+            if let Some(sound) = result.entry.sound {
+                world.play_block_sound_expect(player, sound, SoundCategory::Blocks, location);
+            }
+            if let Some(particle) = result.entry.particle {
+                world.sync_world_event_from(Some(player), particle, location, 0);
+            }
+            world.set_block_state(&location, result.new_state_id, BlockFlags::NOTIFY_ALL);
+            if player.gamemode.load() != GameMode::Creative {
+                let _ = item.damage_item(1);
+            }
+            return BlockActionResult::Success;
+        }
+        BlockActionResult::Pass
+    }
+
+    fn as_any(&self) -> &dyn Any {
+        self
     }
 }
 

@@ -68,6 +68,12 @@ pub trait ItemBehaviour: Send + Sync {
 
     fn on_stopped_using(&self, _stack: &ItemStack, _player: &Player) {}
 
+    /// Called when an active item's use timer reaches 0 (e.g. Create's sandpaper).
+    /// Returning `true` skips vanilla's default food/potion consumption logic.
+    fn on_finish_using(&self, _stack: &ItemStack, _player: &Player, _hand: Hand) -> bool {
+        false
+    }
+
     fn on_spear_jab(&self, _stack: &ItemStack, _player: &Player) {}
 
     fn on_use_tick(&self, _stack: &ItemStack, _player: &Player, _remaining_use_ticks: i32) {}

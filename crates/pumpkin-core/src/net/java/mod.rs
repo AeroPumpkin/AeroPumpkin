@@ -1382,6 +1382,20 @@ impl JavaClient {
                         player,
                         payload.data,
                     );
+                } else if channel_str == crate::mods::create::equipment::EXTENDO_INTERACT {
+                    crate::mods::create::equipment::handle_extendo_interact(player, payload.data);
+                } else if channel_str == crate::mods::create::symmetry::CONFIGURE_SYMMETRY_WAND {
+                    crate::mods::create::symmetry::handle_configure_symmetry_wand(
+                        player,
+                        payload.data,
+                    );
+                } else if channel_str == crate::mods::create::worldshaper::CONFIGURE_WORLDSHAPER {
+                    crate::mods::create::worldshaper::handle_configure_worldshaper(
+                        player,
+                        payload.data,
+                    );
+                } else if channel_str == crate::mods::create::worldshaper::LEFT_CLICK {
+                    crate::mods::create::worldshaper::handle_left_click(player);
                 } else if channel_str == crate::mods::create::schematics::UPLOAD_SCHEMATIC {
                     crate::mods::create::schematics::handle_upload_schematic(player, payload.data);
                 } else if channel_str == crate::mods::create::schematics::INSTANT_SCHEMATIC {

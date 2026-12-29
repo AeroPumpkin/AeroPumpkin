@@ -4170,95 +4170,105 @@ impl EntityBase for LivingEntity {
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .clone();
             if let Some(item) = item_in_use.as_ref() {
-                // Consume item
-                let is_potion = item
-                    .get_data_component::<pumpkin_data::data_component_impl::PotionContentsImpl>()
-                    .is_some();
-                self.consume_food_and_effects(caller, item);
-
                 if let Some(player) = caller.get_player() {
-                    player.trigger_advancement(
-                        crate::entity::player::advancement::trigger::AdvancementTrigger::ConsumeItem {
-                            item_id: format!("minecraft:{}", item.item.registry_key),
-                        },
-                    );
+                    let active_hand = (*self
+                        .active_hand
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner))
+                    .unwrap_or(Hand::Right);
+                    if server
+                        .item_registry
+                        .on_finish_using(item, player, active_hand)
+                    {
+                        self.clear_active_hand();
+                        // Skip vanilla food/potion consumption when custom behaviour handled it.
+                    } else {
+                        // Consume item
+                        let is_potion = item
+                            .get_data_component::<pumpkin_data::data_component_impl::PotionContentsImpl>()
+                            .is_some();
+                        self.consume_food_and_effects(caller, item);
 
-                    // Prefer modifying the exact stack that matches the consumed item:
-                    // 1) selected hotbar (held_item)
-                    // 2) off-hand
-                    // 3) fallback to active_hand if the above didn't match
-                    let mut handled = false;
+                        player.trigger_advancement(
+                            crate::entity::player::advancement::trigger::AdvancementTrigger::ConsumeItem {
+                                item_id: format!("minecraft:{}", item.item.registry_key),
+                            },
+                        );
 
-                    // Check main hand (hotbar selected)
-                    let mut held = player.inventory.held_item();
-                    if held.are_items_and_components_equal(item) {
-                        if is_potion {
-                            if player.gamemode.load() != GameMode::Creative {
-                                held.decrement(1);
-                                if held.is_empty() {
-                                    held = ItemStack::new(1, &Item::GLASS_BOTTLE);
-                                }
-                            }
-                        } else {
-                            held.decrement_unless_creative(player.gamemode.load(), 1);
-                        }
-                        player.inventory.set_held_item(held);
-                        handled = true;
-                    }
+                        // Prefer modifying the exact stack that matches the consumed item:
+                        // 1) selected hotbar (held_item)
+                        // 2) off-hand
+                        // 3) fallback to active_hand if the above didn't match
+                        let mut handled = false;
 
-                    if !handled {
-                        // Check off-hand
-                        let mut off_hand = player.inventory.off_hand_item();
-                        if off_hand.are_items_and_components_equal(item) {
+                        // Check main hand (hotbar selected)
+                        let mut held = player.inventory.held_item();
+                        if held.are_items_and_components_equal(item) {
                             if is_potion {
                                 if player.gamemode.load() != GameMode::Creative {
-                                    off_hand.decrement(1);
-                                    if off_hand.is_empty() {
-                                        off_hand = ItemStack::new(1, &Item::GLASS_BOTTLE);
+                                    held.decrement(1);
+                                    if held.is_empty() {
+                                        held = ItemStack::new(1, &Item::GLASS_BOTTLE);
                                     }
                                 }
                             } else {
-                                off_hand.decrement_unless_creative(player.gamemode.load(), 1);
+                                held.decrement_unless_creative(player.gamemode.load(), 1);
                             }
-                            player.inventory.set_stack_in_hand(Hand::Left, off_hand);
+                            player.inventory.set_held_item(held);
                             handled = true;
                         }
-                    }
 
-                    if !handled {
-                        // Use stored active_hand (as a fallback)
-                        let active_hand = *self
-                            .active_hand
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner);
-                        let hand_to_modify = active_hand.unwrap_or(Hand::Right);
-                        let mut item_stack = self.get_stack_in_hand(caller, hand_to_modify);
-
-                        if is_potion {
-                            if player.gamemode.load() != GameMode::Creative {
-                                item_stack.decrement(1);
-                                if item_stack.is_empty() {
-                                    item_stack = ItemStack::new(1, &Item::GLASS_BOTTLE);
+                        if !handled {
+                            // Check off-hand
+                            let mut off_hand = player.inventory.off_hand_item();
+                            if off_hand.are_items_and_components_equal(item) {
+                                if is_potion {
+                                    if player.gamemode.load() != GameMode::Creative {
+                                        off_hand.decrement(1);
+                                        if off_hand.is_empty() {
+                                            off_hand = ItemStack::new(1, &Item::GLASS_BOTTLE);
+                                        }
+                                    }
+                                } else {
+                                    off_hand.decrement_unless_creative(player.gamemode.load(), 1);
                                 }
+                                player.inventory.set_stack_in_hand(Hand::Left, off_hand);
+                                handled = true;
                             }
-                        } else {
-                            item_stack.decrement_unless_creative(player.gamemode.load(), 1);
                         }
-                        player
-                            .inventory
-                            .set_stack_in_hand(hand_to_modify, item_stack);
-                    }
 
-                    if let Some(cooldown) = item.get_use_cooldown() {
-                        let group = cooldown
-                            .cooldown_group
-                            .clone()
-                            .unwrap_or_else(|| item.item.registry_key.to_string());
-                        player.start_cooldown(&group, (cooldown.seconds * 20.0) as i32);
+                        if !handled {
+                            // Use stored active_hand (as a fallback)
+                            let mut item_stack = self.get_stack_in_hand(caller, active_hand);
+
+                            if is_potion {
+                                if player.gamemode.load() != GameMode::Creative {
+                                    item_stack.decrement(1);
+                                    if item_stack.is_empty() {
+                                        item_stack = ItemStack::new(1, &Item::GLASS_BOTTLE);
+                                    }
+                                }
+                            } else {
+                                item_stack.decrement_unless_creative(player.gamemode.load(), 1);
+                            }
+                            player
+                                .inventory
+                                .set_stack_in_hand(active_hand, item_stack);
+                        }
+
+                        if let Some(cooldown) = item.get_use_cooldown() {
+                            let group = cooldown
+                                .cooldown_group
+                                .clone()
+                                .unwrap_or_else(|| item.item.registry_key.to_string());
+                            player.start_cooldown(&group, (cooldown.seconds * 20.0) as i32);
+                        }
+                        self.clear_active_hand();
                     }
+                } else {
+                    self.consume_food_and_effects(caller, item);
+                    self.clear_active_hand();
                 }
-
-                self.clear_active_hand();
             }
         }
 

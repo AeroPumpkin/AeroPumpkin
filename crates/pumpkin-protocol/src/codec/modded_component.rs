@@ -110,8 +110,24 @@ pub enum ModdedComponentCodec {
     ConnectingFrom,
     /// `BezierTrackPointLocation` (`create:track_targeting_item_bezier`): `BlockPos + i32 BE`.
     BezierTrackPointLocation,
-    /// Unnamed network NBT `CompoundTag` (`create:train_schedule`).
+    /// Unnamed network NBT `CompoundTag` (`create:train_schedule`, `create:shaper_block_data`).
     CompoundTag,
+    /// `SymmetryMirror` (`create:symmetry_wand`): `i32 BE orientation + 3*f64 BE pos + string type + bool enable`.
+    SymmetryMirror,
+    /// `BlockState` via `ByteBufCodecs.idMapper(Block.BLOCK_STATE_REGISTRY)` (`create:shaper_block_used`).
+    BlockStateId,
+    /// `SandPaperItemComponent` (`create:sand_paper_polishing`): `ItemStack.OPTIONAL_STREAM_CODEC`.
+    SandPaperItemComponent,
+    /// `Unit` (`create:sand_paper_jei`): empty on the wire.
+    Unit,
+    /// `PlacementPatterns` (`create:placement_pattern`): enum ordinal `VarInt` 0..6.
+    PlacementPattern,
+    /// `TerrainBrushes` (`create:shaper_brush`): enum ordinal `VarInt` 0..5.
+    TerrainBrush,
+    /// `TerrainTools` (`create:shaper_tool`): enum ordinal `VarInt` 0..6.
+    TerrainTool,
+    /// `PlacementOptions` (`create:shaper_placement_options`): enum ordinal `VarInt` 0..3.
+    PlacementOption,
 }
 
 impl ModdedComponentCodec {
@@ -319,6 +335,71 @@ impl ModdedComponentCodec {
                     .get_nbt_with_version(&JavaMinecraftVersion::V_1_21)?
                     .unwrap_or_else(|| NbtTag::Compound(NbtCompound::new()));
                 Ok(tag)
+            }
+            Self::SymmetryMirror => {
+                let orientation_index = from.get_i32_be()?;
+                let position = read_vec3_tag(from)?;
+                let kind = from.get_str_bounded(MAX_STRING_LEN)?;
+                let enable = from.get_bool()?;
+                let mut tag = NbtCompound::new();
+                tag.put_int("orientation_index", orientation_index);
+                tag.put("position", position);
+                tag.put_string("type", kind.into_string());
+                tag.put_bool("enable", enable);
+                Ok(NbtTag::Compound(tag))
+            }
+            Self::BlockStateId => Ok(NbtTag::Int(from.get_var_int()?.0)),
+            Self::SandPaperItemComponent => {
+                let _guard = DepthGuard::enter()?;
+                let stack = ItemStackSerializer::read(from)?.to_stack();
+                let mut out = NbtCompound::new();
+                if !stack.is_empty() {
+                    let mut item_nbt = NbtCompound::new();
+                    stack.write_item_stack(&mut item_nbt);
+                    out.put_compound("item", item_nbt);
+                }
+                Ok(NbtTag::Compound(out))
+            }
+            Self::Unit => Ok(NbtTag::Compound(NbtCompound::new())),
+            Self::PlacementPattern => {
+                let name = match from.get_var_int()?.0 {
+                    1 => "checkered",
+                    2 => "inversecheckered",
+                    3 => "chance25",
+                    4 => "chance50",
+                    5 => "chance75",
+                    _ => "solid",
+                };
+                Ok(NbtTag::String(name.into()))
+            }
+            Self::TerrainBrush => {
+                let name = match from.get_var_int()?.0 {
+                    1 => "sphere",
+                    2 => "cylinder",
+                    3 => "surface",
+                    4 => "cluster",
+                    _ => "cuboid",
+                };
+                Ok(NbtTag::String(name.into()))
+            }
+            Self::TerrainTool => {
+                let name = match from.get_var_int()?.0 {
+                    1 => "place",
+                    2 => "replace",
+                    3 => "clear",
+                    4 => "overlay",
+                    5 => "flatten",
+                    _ => "fill",
+                };
+                Ok(NbtTag::String(name.into()))
+            }
+            Self::PlacementOption => {
+                let name = match from.get_var_int()?.0 {
+                    1 => "attached",
+                    2 => "inserted",
+                    _ => "merged",
+                };
+                Ok(NbtTag::String(name.into()))
             }
         }
     }
@@ -619,6 +700,90 @@ impl ModdedComponentCodec {
                 to.write_i32_be(tag.get_int("segment").unwrap_or(0))
             }
             Self::CompoundTag => to.write_nbt(value.clone()),
+            Self::SymmetryMirror => {
+                let NbtTag::Compound(tag) = value else {
+                    return Err(WritingError::Message(
+                        "SymmetryMirror component holds a compound".into(),
+                    ));
+                };
+                to.write_i32_be(tag.get_int("orientation_index").unwrap_or(0))?;
+                let list = tag.get_list("position").unwrap_or(&[]);
+                for i in 0..3 {
+                    let v = list.get(i).and_then(NbtTag::extract_double).unwrap_or(0.0);
+                    to.write_f64_be(v)?;
+                }
+                to.write_string(tag.get_string("type").unwrap_or("empty"))?;
+                to.write_bool(tag.get_bool("enable").unwrap_or(true))
+            }
+            Self::BlockStateId => match value {
+                NbtTag::Int(id) => to.put_var_int(&VarInt(*id)),
+                _ => Err(WritingError::Message(
+                    "BlockStateId component holds an int".into(),
+                )),
+            },
+            Self::SandPaperItemComponent => {
+                let stack = match value {
+                    NbtTag::Compound(tag) => tag
+                        .get_compound("item")
+                        .and_then(ItemStack::read_item_stack)
+                        .unwrap_or_else(|| ItemStack::EMPTY.clone()),
+                    _ => ItemStack::EMPTY.clone(),
+                };
+                ItemStackSerializer(Cow::Borrowed(&stack)).write(to)
+            }
+            Self::Unit => Ok(()),
+            Self::PlacementPattern => {
+                let ord = match value {
+                    NbtTag::String(s) => match &**s {
+                        "checkered" => 1,
+                        "inversecheckered" | "inverse_checkered" => 2,
+                        "chance25" => 3,
+                        "chance50" => 4,
+                        "chance75" => 5,
+                        _ => 0,
+                    },
+                    _ => 0,
+                };
+                to.put_var_int(&VarInt(ord))
+            }
+            Self::TerrainBrush => {
+                let ord = match value {
+                    NbtTag::String(s) => match &**s {
+                        "sphere" => 1,
+                        "cylinder" => 2,
+                        "surface" => 3,
+                        "cluster" => 4,
+                        _ => 0,
+                    },
+                    _ => 0,
+                };
+                to.put_var_int(&VarInt(ord))
+            }
+            Self::TerrainTool => {
+                let ord = match value {
+                    NbtTag::String(s) => match &**s {
+                        "place" => 1,
+                        "replace" => 2,
+                        "clear" => 3,
+                        "overlay" => 4,
+                        "flatten" => 5,
+                        _ => 0,
+                    },
+                    _ => 0,
+                };
+                to.put_var_int(&VarInt(ord))
+            }
+            Self::PlacementOption => {
+                let ord = match value {
+                    NbtTag::String(s) => match &**s {
+                        "attached" => 1,
+                        "inserted" => 2,
+                        _ => 0,
+                    },
+                    _ => 0,
+                };
+                to.put_var_int(&VarInt(ord))
+            }
         }
     }
 }
@@ -1277,5 +1442,100 @@ mod tests {
             panic!("expected compound");
         };
         assert_eq!(dec.get_int("segment"), Some(7));
+    }
+
+    #[test]
+    fn tool_modded_components_round_trip_with_create_wire_layouts() {
+        use pumpkin_data::item::Item;
+
+        // SymmetryMirror: i32 BE orientation + 3*f64 BE pos + string type + bool enable
+        let mut mirror = NbtCompound::new();
+        mirror.put_int("orientation_index", 1);
+        mirror.put(
+            "position",
+            NbtTag::List(vec![
+                NbtTag::Double(10.0),
+                NbtTag::Double(64.0),
+                NbtTag::Double(-5.0),
+            ]),
+        );
+        mirror.put_string("type", "plane".to_owned());
+        mirror.put_bool("enable", true);
+        let mut buf = Vec::new();
+        ModdedComponentCodec::SymmetryMirror
+            .write(&NbtTag::Compound(mirror), &mut buf)
+            .unwrap();
+        assert_eq!(&buf[0..4], &1i32.to_be_bytes());
+        assert_eq!(&buf[4..12], &10.0f64.to_be_bytes());
+        assert_eq!(*buf.last().unwrap(), 1);
+        let NbtTag::Compound(dec) = ModdedComponentCodec::SymmetryMirror
+            .read(&mut buf.as_slice())
+            .unwrap()
+        else {
+            panic!("expected compound");
+        };
+        assert_eq!(dec.get_int("orientation_index"), Some(1));
+        assert_eq!(dec.get_string("type"), Some("plane"));
+        assert_eq!(dec.get_bool("enable"), Some(true));
+
+        // Worldshaper enums + BlockStateId
+        buf.clear();
+        ModdedComponentCodec::PlacementPattern
+            .write(&NbtTag::String("checkered".into()), &mut buf)
+            .unwrap();
+        assert_eq!(buf, vec![1]);
+        assert_eq!(
+            ModdedComponentCodec::PlacementPattern
+                .read(&mut buf.as_slice())
+                .unwrap(),
+            NbtTag::String("checkered".into())
+        );
+
+        buf.clear();
+        ModdedComponentCodec::TerrainBrush
+            .write(&NbtTag::String("sphere".into()), &mut buf)
+            .unwrap();
+        assert_eq!(buf, vec![1]);
+
+        buf.clear();
+        ModdedComponentCodec::TerrainTool
+            .write(&NbtTag::String("flatten".into()), &mut buf)
+            .unwrap();
+        assert_eq!(buf, vec![5]);
+
+        buf.clear();
+        ModdedComponentCodec::PlacementOption
+            .write(&NbtTag::String("attached".into()), &mut buf)
+            .unwrap();
+        assert_eq!(buf, vec![1]);
+
+        buf.clear();
+        ModdedComponentCodec::BlockStateId
+            .write(&NbtTag::Int(42), &mut buf)
+            .unwrap();
+        assert_eq!(
+            ModdedComponentCodec::BlockStateId
+                .read(&mut buf.as_slice())
+                .unwrap(),
+            NbtTag::Int(42)
+        );
+
+        // SandPaperItemComponent
+        let mut item_nbt = NbtCompound::new();
+        ItemStack::new(1, &Item::QUARTZ).write_item_stack(&mut item_nbt);
+        let mut sp = NbtCompound::new();
+        sp.put_compound("item", item_nbt);
+        buf.clear();
+        ModdedComponentCodec::SandPaperItemComponent
+            .write(&NbtTag::Compound(sp), &mut buf)
+            .unwrap();
+        let NbtTag::Compound(dec) = ModdedComponentCodec::SandPaperItemComponent
+            .read(&mut buf.as_slice())
+            .unwrap()
+        else {
+            panic!("expected compound");
+        };
+        let stack = ItemStack::read_item_stack(dec.get_compound("item").unwrap()).unwrap();
+        assert_eq!(stack.item.id, Item::QUARTZ.id);
     }
 }
