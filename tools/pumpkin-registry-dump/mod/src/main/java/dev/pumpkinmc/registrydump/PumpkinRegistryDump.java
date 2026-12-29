@@ -61,11 +61,13 @@ import net.minecraft.world.level.block.state.properties.Property;
 import net.minecraft.world.level.material.PushReaction;
 import net.minecraft.world.phys.AABB;
 import net.minecraft.world.phys.shapes.VoxelShape;
+import net.neoforged.fml.ModContainer;
 import net.neoforged.fml.ModList;
 import net.neoforged.fml.common.Mod;
 import net.neoforged.fml.config.ModConfig;
 import net.neoforged.fml.config.ModConfigs;
 import net.neoforged.fml.loading.FMLPaths;
+import net.neoforged.neoforgespi.language.IModInfo;
 import net.neoforged.neoforge.common.NeoForge;
 import net.neoforged.neoforge.event.server.ServerStartedEvent;
 import org.slf4j.Logger;
@@ -78,9 +80,13 @@ import java.util.ArrayList;
 import java.util.Base64;
 import java.util.Collection;
 import java.util.Comparator;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
+import java.util.Optional;
+import java.util.Set;
 import java.util.TreeMap;
 
 /**
@@ -118,12 +124,24 @@ public final class PumpkinRegistryDump {
             Path dir = FMLPaths.GAMEDIR.get().resolve(DIR_NAME);
             Files.createDirectories(dir);
             Map<String, JsonObject> perMod = dumpPerMod(event.getServer());
+            Set<String> usedNames = new HashSet<>();
             for (Map.Entry<String, JsonObject> entry : perMod.entrySet()) {
-                String fileName = entry.getKey().equals("minecraft")
-                    ? VANILLA_FILE
-                    : entry.getKey() + ".json";
+                String ns = entry.getKey();
+                JsonObject obj = entry.getValue();
+                String fileName;
+                if (ns.equals("minecraft")) {
+                    fileName = VANILLA_FILE;
+                } else {
+                    String displayName = obj.has("name") ? obj.get("name").getAsString() : ns;
+                    String slug = slugOf(displayName, ns);
+                    if (!usedNames.add(slug)) {
+                        slug = slug + "-" + ns;
+                        usedNames.add(slug);
+                    }
+                    fileName = slug + ".json";
+                }
                 Path path = dir.resolve(fileName);
-                Files.writeString(path, GSON.toJson(entry.getValue()), StandardCharsets.UTF_8);
+                Files.writeString(path, GSON.toJson(obj), StandardCharsets.UTF_8);
             }
             LOG.info(
                 "wrote {} minified mod dump(s) to {} in {} ms",
@@ -168,6 +186,12 @@ public final class PumpkinRegistryDump {
             game.addProperty("version", version);
             out.add("game", game);
             out.addProperty("mod", namespace);
+            Optional<? extends ModContainer> container = ModList.get().getModContainerById(namespace);
+            if (container.isPresent()) {
+                IModInfo info = container.get().getModInfo();
+                out.addProperty("name", info.getDisplayName());
+                out.addProperty("version", info.getVersion().toString());
+            }
 
             JsonObject regs = new JsonObject();
             for (Map.Entry<String, RegistryBucket> entry : registries.entrySet()) {
@@ -177,14 +201,8 @@ public final class PumpkinRegistryDump {
                 JsonObject reg = new JsonObject();
                 reg.addProperty("sync", entry.getValue().sync);
                 JsonArray arr = new JsonArray();
-                if (namespace.equals("minecraft")) {
-                    for (RegistryEntry item : entry.getValue().entries) {
-                        arr.add(array(item.id, item.name));
-                    }
-                } else {
-                    for (RegistryEntry item : entry.getValue().entries) {
-                        arr.add(item.name);
-                    }
+                for (RegistryEntry item : entry.getValue().entries) {
+                    arr.add(array(item.id, item.name));
                 }
                 reg.add("entries", arr);
                 regs.add(entry.getKey(), reg);
@@ -257,8 +275,9 @@ public final class PumpkinRegistryDump {
             boolean sync = registry.doesSync();
             List<RegistryEntry> sorted = new ArrayList<>();
             for (var held : registry.entrySet()) {
-                int id = registry.getId(held.getValue());
-                sorted.add(new RegistryEntry(id, held.getKey().location().toString()));
+                ResourceLocation loc = held.getKey().location();
+                int id = registry.getId(loc);
+                sorted.add(new RegistryEntry(id, loc.toString()));
             }
             sorted.sort(Comparator.comparingInt(RegistryEntry::id));
             for (RegistryEntry item : sorted) {
@@ -692,6 +711,16 @@ public final class PumpkinRegistryDump {
     private static String namespaceOf(String id) {
         int colon = id.indexOf(':');
         return colon > 0 ? id.substring(0, colon) : "minecraft";
+    }
+
+    private static String slugOf(String displayName, String fallbackModId) {
+        if (displayName == null || displayName.isBlank()) {
+            return fallbackModId;
+        }
+        String slug = displayName.toLowerCase(Locale.ROOT)
+            .replaceAll("[^a-z0-9]+", "-")
+            .replaceAll("^-+|-+$", "");
+        return slug.isEmpty() ? fallbackModId : slug;
     }
 
     /** What the server asks of one block state; `nothing` answers for the world around it. */

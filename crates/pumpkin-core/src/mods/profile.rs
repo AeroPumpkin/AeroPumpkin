@@ -325,8 +325,13 @@ pub(crate) fn load_dir(dir: &Path, config: &ModsConfig) -> Result<Option<Profile
                 .ok_or_else(|| format!("{} has no mod id", path.display()))?;
             if mod_id == "minecraft" || path.file_name().is_some_and(|n| n == "_vanilla.json") {
                 vanilla_dump = Some(parsed);
-            } else if config.enabled(&mod_id) {
-                mod_dumps.push((mod_id, path, parsed));
+            } else {
+                let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("");
+                let enabled = config.enabled(&mod_id)
+                    && (stem.is_empty() || stem == mod_id || config.enabled(stem));
+                if enabled {
+                    mod_dumps.push((mod_id, path, parsed));
+                }
             }
         } else if FORMATS.contains(&header.format) {
             legacy_candidates.push(path);
@@ -344,9 +349,12 @@ pub(crate) fn load_dir(dir: &Path, config: &ModsConfig) -> Result<Option<Profile
 
     let mut wasm_mods = Vec::new();
     for (mod_id, json_path, _) in &mod_dumps {
-        let wasm_path = json_path.with_extension("wasm");
-        if wasm_path.is_file() {
-            wasm_mods.push((mod_id.clone(), wasm_path));
+        let stem_wasm = json_path.with_extension("wasm");
+        let id_wasm = dir.join(format!("{mod_id}.wasm"));
+        if stem_wasm.is_file() {
+            wasm_mods.push((mod_id.clone(), stem_wasm));
+        } else if id_wasm.is_file() {
+            wasm_mods.push((mod_id.clone(), id_wasm));
         }
     }
 
@@ -448,6 +456,14 @@ struct ModDump {
     game: Option<Game>,
     #[serde(default, rename = "mod")]
     mod_id: Option<String>,
+    /// Human display name retrieved from `ModList` (e.g. `"Create Aeronautics"`).
+    #[allow(dead_code)]
+    #[serde(default)]
+    name: Option<String>,
+    /// Mod version string retrieved from `ModList`.
+    #[allow(dead_code)]
+    #[serde(default)]
+    version: Option<String>,
     /// Optional registration order hint written by `pumpkin-registry-dump` so
     /// full modpacks preserve identical numeric IDs across per-mod JSONs.
     #[serde(default, rename = "loadOrder")]
@@ -800,6 +816,7 @@ fn assemble_per_mod_dump(
     let mut reg_sync: HashMap<String, bool> = HashMap::new();
     let mut reg_entries: HashMap<String, Vec<(u32, String)>> = HashMap::new();
     let mut reg_seen: HashMap<String, HashSet<String>> = HashMap::new();
+    let mut reg_used_ids: HashMap<String, HashSet<u32>> = HashMap::new();
 
     for core in [
         "minecraft:block",
@@ -810,7 +827,9 @@ fn assemble_per_mod_dump(
         if let Some(base) = vanilla_core_registry(core) {
             reg_sync.insert(core.to_owned(), true);
             let seen: HashSet<String> = base.iter().map(|(_, n)| n.clone()).collect();
+            let used: HashSet<u32> = base.iter().map(|(id, _)| *id).collect();
             reg_seen.insert(core.to_owned(), seen);
+            reg_used_ids.insert(core.to_owned(), used);
             reg_entries.insert(core.to_owned(), base);
         }
     }
@@ -823,6 +842,7 @@ fn assemble_per_mod_dump(
             }
             let mut list = Vec::with_capacity(reg.entries.len());
             let mut seen = HashSet::with_capacity(reg.entries.len());
+            let mut used = HashSet::with_capacity(reg.entries.len());
             let mut next_id = 0u32;
             for entry in reg.entries {
                 let (id, name) = match entry {
@@ -831,34 +851,65 @@ fn assemble_per_mod_dump(
                 };
                 next_id = next_id.max(id.saturating_add(1));
                 if seen.insert(name.clone()) {
+                    used.insert(id);
                     list.push((id, name));
                 }
             }
             list.sort_by_key(|(id, _)| *id);
             reg_seen.insert(reg_name.clone(), seen);
+            reg_used_ids.insert(reg_name.clone(), used);
             reg_entries.insert(reg_name, list);
         }
     }
 
-    // Helper to append a modded entry into a registry at the next free sequential ID.
+    // Minimum numeric ID for modded entries in each registry (blocks must pack
+    // contiguously from `BlockId::COUNT` so `modded_blocks` has no gaps).
+    let min_mod_id = |reg_name: &str| -> u32 {
+        match reg_name {
+            "minecraft:block" => u32::from(BlockId::COUNT),
+            "minecraft:item" => u32::from(Item::COUNT),
+            "minecraft:entity_type" => EntityType::ALL.len() as u32,
+            "minecraft:block_entity_type" => BLOCK_ENTITY_TYPES.len() as u32,
+            _ => 0,
+        }
+    };
+
+    // Helper to append a modded entry into a registry:
+    // - `minecraft:block` always packs contiguously past `BlockId::COUNT`
+    // - other registries honor `preferred_id` when free, otherwise fill the
+    //   lowest unused ID (so interleaved vanilla entries like `minecraft:milk`
+    //   at fluid ID 15 never create holes at IDs 5..14).
     let append_entry = |reg_name: &str,
                         sync: bool,
+                        preferred_id: Option<u32>,
                         entry_name: String,
                         reg_sync: &mut HashMap<String, bool>,
                         reg_entries: &mut HashMap<String, Vec<(u32, String)>>,
-                        reg_seen: &mut HashMap<String, HashSet<String>>| {
+                        reg_seen: &mut HashMap<String, HashSet<String>>,
+                        reg_used_ids: &mut HashMap<String, HashSet<u32>>| {
         reg_sync.entry(reg_name.to_owned()).or_insert(sync);
         let seen = reg_seen.entry(reg_name.to_owned()).or_default();
         if !seen.insert(entry_name.clone()) {
             return;
         }
         let list = reg_entries.entry(reg_name.to_owned()).or_default();
-        let next_id = list
-            .iter()
-            .map(|(id, _)| id.saturating_add(1))
-            .max()
-            .unwrap_or(0);
-        list.push((next_id, entry_name));
+        let used = reg_used_ids.entry(reg_name.to_owned()).or_default();
+        let floor = min_mod_id(reg_name);
+        let chosen = if reg_name != "minecraft:block"
+            && let Some(pref) = preferred_id
+            && pref >= floor
+            && !used.contains(&pref)
+        {
+            pref
+        } else {
+            let mut candidate = floor;
+            while used.contains(&candidate) {
+                candidate = candidate.saturating_add(1);
+            }
+            candidate
+        };
+        used.insert(chosen);
+        list.push((chosen, entry_name));
     };
 
     // 2. Append every enabled mod's registry entries, blocks, items, entities, recipes, configs.
@@ -876,16 +927,19 @@ fn assemble_per_mod_dump(
         for reg_name in reg_names {
             let reg = &dump.registries[&reg_name];
             for entry in &reg.entries {
-                let name = match entry {
-                    ModRegistryEntry::Name(n) | ModRegistryEntry::Indexed(_, n) => n.clone(),
+                let (pref, name) = match entry {
+                    ModRegistryEntry::Name(n) => (None, n.clone()),
+                    ModRegistryEntry::Indexed(id, n) => (Some(*id), n.clone()),
                 };
                 append_entry(
                     &reg_name,
                     reg.sync,
+                    pref,
                     name,
                     &mut reg_sync,
                     &mut reg_entries,
                     &mut reg_seen,
+                    &mut reg_used_ids,
                 );
             }
         }
@@ -894,10 +948,12 @@ fn assemble_per_mod_dump(
             append_entry(
                 "minecraft:block",
                 true,
+                None,
                 name.clone(),
                 &mut reg_sync,
                 &mut reg_entries,
                 &mut reg_seen,
+                &mut reg_used_ids,
             );
             // If the mod JSON didn't explicitly declare a matching block item, create a
             // standard 64-stack item automatically for hand-authored static blocks.
@@ -910,10 +966,12 @@ fn assemble_per_mod_dump(
                 append_entry(
                     "minecraft:item",
                     true,
+                    None,
                     name.clone(),
                     &mut reg_sync,
                     &mut reg_entries,
                     &mut reg_seen,
+                    &mut reg_used_ids,
                 );
                 items_map.entry(name.clone()).or_insert(DumpItem {
                     max_stack: 64,
@@ -924,10 +982,12 @@ fn assemble_per_mod_dump(
                 append_entry(
                     "minecraft:block_entity_type",
                     true,
+                    None,
                     be.clone(),
                     &mut reg_sync,
                     &mut reg_entries,
                     &mut reg_seen,
+                    &mut reg_used_ids,
                 );
             }
             blocks_raw.push((name, blk));
@@ -937,10 +997,12 @@ fn assemble_per_mod_dump(
             append_entry(
                 "minecraft:item",
                 true,
+                None,
                 name.clone(),
                 &mut reg_sync,
                 &mut reg_entries,
                 &mut reg_seen,
+                &mut reg_used_ids,
             );
             items_map.insert(name, item);
         }
@@ -962,10 +1024,12 @@ fn assemble_per_mod_dump(
             append_entry(
                 "minecraft:entity_type",
                 true,
+                None,
                 name.clone(),
                 &mut reg_sync,
                 &mut reg_entries,
                 &mut reg_seen,
+                &mut reg_used_ids,
             );
             entities_map.insert(name, entity);
         }
@@ -1057,7 +1121,8 @@ fn assemble_per_mod_dump(
 
     let registries = reg_entries
         .into_iter()
-        .map(|(name, entries)| {
+        .map(|(name, mut entries)| {
+            entries.sort_by_key(|(id, _)| *id);
             let sync = reg_sync.get(&name).copied().unwrap_or(false);
             (name, Registry { sync, entries })
         })
@@ -3169,5 +3234,73 @@ pub(crate) mod tests {
             .expect("minecraft:block synced");
         assert!(block_sync.1.iter().any(|(_, n)| n == "minecraft:air"));
         assert!(block_sync.1.iter().any(|(_, n)| n == "chairs:oak_chair"));
+    }
+
+    #[test]
+    fn format5_preserves_interleaved_fluid_ids_without_gaps() {
+        let dir = std::env::temp_dir().join(format!("pumpkin-mods-fluids-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let vanilla = serde_json::json!({
+            "format": 5,
+            "game": { "version": "1.21.1" },
+            "mod": "minecraft",
+            "registries": {
+                "minecraft:fluid": {
+                    "sync": true,
+                    "entries": [
+                        [0, "minecraft:empty"],
+                        [1, "minecraft:flowing_water"],
+                        [2, "minecraft:water"],
+                        [3, "minecraft:flowing_lava"],
+                        [4, "minecraft:lava"],
+                        [7, "minecraft:milk"],
+                        [8, "minecraft:flowing_milk"]
+                    ]
+                }
+            }
+        });
+        let create_mod = serde_json::json!({
+            "format": 5,
+            "game": { "version": "1.21.1" },
+            "mod": "create",
+            "name": "Create",
+            "registries": {
+                "minecraft:fluid": {
+                    "sync": true,
+                    "entries": [
+                        [5, "create:honey"],
+                        [6, "create:flowing_honey"]
+                    ]
+                }
+            }
+        });
+        std::fs::write(
+            dir.join("_vanilla.json"),
+            serde_json::to_string(&vanilla).unwrap(),
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("create.json"),
+            serde_json::to_string(&create_mod).unwrap(),
+        )
+        .unwrap();
+
+        let profile = load_dir(&dir, &ModsConfig::default())
+            .expect("fluid dump should load")
+            .expect("profile present");
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let fluids = profile
+            .synced_registries
+            .iter()
+            .find(|(name, _)| name == "minecraft:fluid")
+            .expect("minecraft:fluid synced");
+        let ids: Vec<u32> = fluids.1.iter().map(|(id, _)| *id).collect();
+        assert_eq!(ids, vec![0, 1, 2, 3, 4, 5, 6, 7, 8]);
+        assert_eq!(fluids.1[5].1, "create:honey");
+        assert_eq!(fluids.1[6].1, "create:flowing_honey");
+        assert_eq!(fluids.1[7].1, "minecraft:milk");
     }
 }
