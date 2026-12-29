@@ -29,13 +29,12 @@ impl World {
     /// with the magnets within reach that stand elsewhere, on another
     /// sub-level or in the world.
     pub(super) fn magnet_pairs(&self) -> Vec<MagnetPair> {
-        let mut pairs = Vec::new();
         if !magnet::any_loaded() {
-            return pairs;
+            return Vec::new();
         }
         let manager = self.lock_sublevels();
         if manager.is_empty() {
-            return pairs;
+            return Vec::new();
         }
         let mut found = Vec::new();
         for chunk in &self.block_entities {
@@ -43,24 +42,28 @@ impl World {
                 found.extend(found_magnet(&manager, entity, self));
             }
         }
-        for (index, first) in found.iter().enumerate() {
-            // A magnet in the world finds no one; one on a sub-level finds
-            // those that stand elsewhere.
-            if first.sublevel.is_none() {
+        pair_magnets(&found)
+    }
+}
+
+/// Pairs every two active magnets within reach that do not share the same
+/// sub-level (and are not both in the world), independent of iteration order.
+fn pair_magnets(found: &[Found]) -> Vec<MagnetPair> {
+    let mut pairs = Vec::new();
+    for (index, first) in found.iter().enumerate() {
+        for second in &found[index + 1..] {
+            // `None == None` skips world-world pairs; `Some(a) == Some(a)`
+            // skips pairs on the same sub-level.
+            if first.sublevel == second.sublevel || !within_reach(first, second) {
                 continue;
             }
-            for second in &found[index + 1..] {
-                if second.sublevel == first.sublevel || !within_reach(first, second) {
-                    continue;
-                }
-                pairs.push(MagnetPair {
-                    first: first.end,
-                    second: second.end,
-                });
-            }
+            pairs.push(MagnetPair {
+                first: first.end,
+                second: second.end,
+            });
         }
-        pairs
     }
+    pairs
 }
 
 /// The magnet behind `entity` as the physics takes it: the middle of its
@@ -71,6 +74,9 @@ fn found_magnet(
     world: &World,
 ) -> Option<Found> {
     let magnet = RedstoneMagnetBlockEntity::of(entity)?;
+    if !magnet.is_active() {
+        return None;
+    }
     let position = entity.get_position();
     let moment = magnet.moment(world.get_block_state_id(&position));
     let centre = position.to_centered_f64();
@@ -110,4 +116,42 @@ fn within_reach(first: &Found, second: &Found) -> bool {
     [apart.x, apart.y, apart.z]
         .iter()
         .all(|distance| distance.abs() < REACH)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn world_magnet(x: f64) -> Found {
+        Found {
+            sublevel: None,
+            at: Vector3::new(x, 0.0, 0.0),
+            end: MagnetEnd::World {
+                centre: [x as f32, 0.0, 0.0],
+                moment: [1.0, 0.0, 0.0],
+            },
+        }
+    }
+
+    fn sublevel_magnet(id: u32, x: f64) -> Found {
+        Found {
+            sublevel: Some(id),
+            at: Vector3::new(x, 0.0, 0.0),
+            end: MagnetEnd::SubLevel {
+                sublevel: id,
+                centre: [0.0, 0.0, 0.0],
+                moment: [1.0, 0.0, 0.0],
+            },
+        }
+    }
+
+    #[test]
+    fn pairs_world_and_sublevel_regardless_of_iteration_order() {
+        let world_first = pair_magnets(&[world_magnet(0.0), sublevel_magnet(1, 3.0)]);
+        assert_eq!(world_first.len(), 1);
+        let sublevel_first = pair_magnets(&[sublevel_magnet(1, 3.0), world_magnet(0.0)]);
+        assert_eq!(sublevel_first.len(), 1);
+        assert!(pair_magnets(&[world_magnet(0.0), world_magnet(3.0)]).is_empty());
+        assert!(pair_magnets(&[sublevel_magnet(1, 0.0), sublevel_magnet(1, 3.0)]).is_empty());
+    }
 }

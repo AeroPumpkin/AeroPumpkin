@@ -5,11 +5,11 @@
 //! `S:` is `dev.simulated_team.simulated.content.blocks.redstone_magnet`.
 
 use std::any::Any;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use pumpkin_data::mods;
-use pumpkin_data::{BlockDirection, BlockId, BlockStateId, FacingExt};
+use pumpkin_data::{BlockDirection, BlockId, BlockState, BlockStateId, FacingExt};
 use pumpkin_nbt::compound::NbtCompound;
 use pumpkin_util::math::position::BlockPos;
 use pumpkin_world::world::BlockFlags;
@@ -18,7 +18,7 @@ use crate::block::blocks::redstone::{best_neighbor_signal, block_receives_redsto
 use crate::block::entities::BlockEntity;
 use crate::block::registry::BlockActionResult;
 use crate::block::{
-    BlockBehaviour, BlockMetadata, OnNeighborUpdateArgs, OnPlaceArgs, UseWithItemArgs,
+    BlockBehaviour, BlockMetadata, OnNeighborUpdateArgs, OnPlaceArgs, PlacedArgs, UseWithItemArgs,
 };
 use crate::entity::EntityBase;
 use crate::mods::create::wrench;
@@ -90,6 +90,20 @@ impl BlockBehaviour for RedstoneMagnetBlock {
         }
     }
 
+    /// `onPlace`: sync the freshly created block entity with adjacent power.
+    fn placed(&self, args: PlacedArgs<'_>) {
+        if let Some(entity) = args.world.get_block_entity(args.position)
+            && let Some(magnet) = RedstoneMagnetBlockEntity::of(&entity)
+        {
+            magnet.update_signal(args.world);
+        }
+    }
+
+    /// `Properties.noOcclusion()` does not disable `isRedstoneConductor`.
+    fn should_check_weak_power(&self, state: &BlockState) -> bool {
+        state.is_full_cube()
+    }
+
     /// The wrench turns it: `WrenchableDirectionalBlock` turns the facing a
     /// quarter about the face, and leaves one that lies along the face.
     fn use_with_item(&self, args: UseWithItemArgs<'_>) -> BlockActionResult {
@@ -117,6 +131,7 @@ struct MagnetData {
 pub struct RedstoneMagnetBlockEntity {
     position: BlockPos,
     data: Mutex<MagnetData>,
+    initialized: AtomicBool,
 }
 
 impl RedstoneMagnetBlockEntity {
@@ -127,6 +142,7 @@ impl RedstoneMagnetBlockEntity {
         Self {
             position,
             data: Mutex::new(MagnetData::default()),
+            initialized: AtomicBool::new(false),
         }
     }
 
@@ -187,6 +203,13 @@ impl Drop for RedstoneMagnetBlockEntity {
 }
 
 impl BlockEntity for RedstoneMagnetBlockEntity {
+    /// `RedstoneMagnetBlockEntity.initialize`: refresh signal on first tick.
+    fn tick(&self, world: &Arc<World>) {
+        if !self.initialized.swap(true, Ordering::Relaxed) {
+            self.update_signal(world);
+        }
+    }
+
     /// `write`: what the client draws its field by, and all the server keeps.
     fn write_nbt(&self, nbt: &mut NbtCompound) {
         let data = self.lock();
