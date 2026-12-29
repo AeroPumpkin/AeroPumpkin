@@ -190,6 +190,11 @@ impl BlockBehaviour for EnvelopeEncasedShaftBlock {
         kinetics::reset(args.world, args.position);
     }
 
+    /// `Properties.noOcclusion()` does not disable `isRedstoneConductor`.
+    fn should_check_weak_power(&self, state: &pumpkin_data::BlockState) -> bool {
+        state.is_full_cube()
+    }
+
     /// `useItemOn` with a dye, then `EncasedShaftBlock`'s wrench: turned,
     /// or sneaking, its casing taken off for the shaft.
     fn use_with_item(&self, args: UseWithItemArgs<'_>) -> BlockActionResult {

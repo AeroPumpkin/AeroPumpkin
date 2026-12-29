@@ -1012,6 +1012,12 @@ impl BlockBehaviour for ShaftBlock {
         }
         wrenched(&args)
     }
+
+    /// `Properties.noOcclusion()` does not disable `isRedstoneConductor`; full
+    /// encased shafts conduct strong redstone signals while bare shafts do not.
+    fn should_check_weak_power(&self, state: &BlockState) -> bool {
+        state.is_full_cube()
+    }
 }
 
 /// Create's `CogWheelBlock.getStateForPlacement` by `getAxisForPlacement`:
@@ -1510,6 +1516,11 @@ impl BlockBehaviour for ClutchBlock {
     fn use_with_item(&self, args: UseWithItemArgs<'_>) -> BlockActionResult {
         wrenched(&args)
     }
+
+    /// `Properties.noOcclusion()` does not disable `isRedstoneConductor`.
+    fn should_check_weak_power(&self, state: &BlockState) -> bool {
+        state.is_full_cube()
+    }
 }
 
 /// Create's `GearshiftBlock`: a shaft whose far half redstone turns the
@@ -1543,6 +1554,11 @@ impl BlockBehaviour for GearshiftBlock {
     fn use_with_item(&self, args: UseWithItemArgs<'_>) -> BlockActionResult {
         wrenched(&args)
     }
+
+    /// `Properties.noOcclusion()` does not disable `isRedstoneConductor`.
+    fn should_check_weak_power(&self, state: &BlockState) -> bool {
+        state.is_full_cube()
+    }
 }
 
 /// Create's `GearboxBlock`: shafts off its axis that turn against each other.
@@ -1567,6 +1583,11 @@ impl BlockBehaviour for GearboxBlock {
 
     fn use_with_item(&self, args: UseWithItemArgs<'_>) -> BlockActionResult {
         wrenched(&args)
+    }
+
+    /// `Properties.noOcclusion()` does not disable `isRedstoneConductor`.
+    fn should_check_weak_power(&self, state: &BlockState) -> bool {
+        state.is_full_cube()
     }
 }
 

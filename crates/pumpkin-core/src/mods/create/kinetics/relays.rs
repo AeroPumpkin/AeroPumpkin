@@ -1082,6 +1082,12 @@ impl<const LARGE: bool> BlockBehaviour for EncasedCogwheelBlock<LARGE> {
         }
         blocks::wrenched(&args)
     }
+
+    /// `Properties.noOcclusion()` does not disable `isRedstoneConductor`; full
+    /// encased cogwheels still conduct strong redstone signals.
+    fn should_check_weak_power(&self, state: &BlockState) -> bool {
+        state.is_full_cube()
+    }
 }
 
 /// Create's `ChainDriveBlock`, and its adjustable gearshift: a shaft with a

@@ -370,4 +370,9 @@ impl BlockBehaviour for AnalogTransmissionBlock {
     fn placed(&self, args: PlacedArgs<'_>) {
         kinetics::reset(args.world, args.position);
     }
+
+    /// `Properties.noOcclusion()` does not disable `isRedstoneConductor`.
+    fn should_check_weak_power(&self, state: &pumpkin_data::BlockState) -> bool {
+        state.is_full_cube()
+    }
 }
