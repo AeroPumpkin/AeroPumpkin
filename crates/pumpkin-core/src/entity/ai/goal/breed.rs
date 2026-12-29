@@ -159,7 +159,7 @@ impl BreedGoal {
         }
 
         if animal.is_none_or(Animal::shows_breeding_hearts) {
-            world_full.send_entity_status(entity, EntityStatus::InLoveHearts, None);
+            world_full.send_entity_status(entity, EntityStatus::InLoveHearts);
         }
         if world.level_info.load().game_rules.mob_drops
             && let Ok(experience) = u32::try_from(experience)

@@ -13,8 +13,7 @@ use crate::entity::{
     ageable::AgeableData,
     mob::{Mob, MobEntity},
     passive::abstract_horse::{
-        AbstractHorse, AbstractHorseData, BEDROCK_CHESTED_INVENTORY_SIZE,
-        BEDROCK_SADDLE_INVENTORY_SIZE, CHESTED_INVENTORY_COLUMNS, JUMP_SOUND_VOLUME,
+        AbstractHorse, AbstractHorseData, CHESTED_INVENTORY_COLUMNS, JUMP_SOUND_VOLUME,
         add_horse_behaviour_goals, generate_max_health, register_horse_goals,
     },
     passive::animal::Animal,
@@ -60,14 +59,6 @@ crate::impl_abstract_horse!(DonkeyEntity, {
 
     fn can_carry_chest(&self) -> bool {
         true
-    }
-
-    fn bedrock_inventory_size(&self) -> i32 {
-        if self.has_chest() {
-            BEDROCK_CHESTED_INVENTORY_SIZE
-        } else {
-            BEDROCK_SADDLE_INVENTORY_SIZE
-        }
     }
 
     fn get_inventory_columns(&self) -> i32 {

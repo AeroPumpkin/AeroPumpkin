@@ -6,8 +6,6 @@ interface text {
         text: static func(plain: string) -> text-component;
         /// Creates a translation component.
         translate: static func(key: string, %with: list<text-component>) -> text-component;
-        /// Creates a translation component with a Bedrock-specific fallback key.
-        translate-cross: static func(java-key: string, bedrock-key: string, %with: list<text-component>) -> text-component;
         /// Creates an entity names / selector text component.
         entity-names: static func(selector: string, separator: option<string>) -> text-component;
         /// Creates a keybind text component (e.g., "key.jump").

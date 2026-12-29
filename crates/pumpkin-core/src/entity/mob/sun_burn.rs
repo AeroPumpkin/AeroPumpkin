@@ -73,7 +73,7 @@ fn burn(mob: &dyn Mob) {
             entity
                 .world
                 .load()
-                .send_entity_status(entity, equipment_break_status(&slot), None);
+                .send_entity_status(entity, equipment_break_status(&slot));
         }
     }
 }

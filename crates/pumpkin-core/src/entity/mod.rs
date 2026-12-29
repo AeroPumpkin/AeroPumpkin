@@ -1,6 +1,6 @@
 use crate::{
     entity::item::ItemEntity,
-    net::{ClientPlatform, bedrock::BedrockClient, java::JavaClient},
+    net::java::JavaClient,
     server::Server,
     world::{
         World,
@@ -31,16 +31,9 @@ use pumpkin_data::{
     sound::{Sound, SoundCategory},
 };
 use pumpkin_nbt::{compound::NbtCompound, tag::NbtTag};
-use pumpkin_protocol::bedrock::client::{CAddActor, CSetActorMotion};
-use pumpkin_protocol::codec::var_long::VarLong;
 use pumpkin_protocol::{
     PositionFlag,
-    bedrock::client::set_actor_data::{
-        CSetActorData, MetadataValue, PropertySyncData, SyncedActorDataList, entity_data_flag,
-        entity_data_key,
-    },
     codec::var_int::VarInt,
-    codec::var_ulong::VarULong,
     java::client::play::{
         CEntityVelocity, CPlayerPosition, CSetEntityMetadata, CSetPassengers, CSpawnEntity,
         CTeleportEntity, Metadata, MetadataSerializer,
@@ -303,10 +296,7 @@ pub trait EntityBase: Send + Sync + std::any::Any {
         let is_baby = entity.age.load(Ordering::Relaxed) < 0;
 
         if is_baby {
-            let mut bedrock_meta = SyncedActorDataList::new();
-            bedrock_meta.set_flag(entity_data_key::FLAGS, entity_data_flag::BABY as u8, true);
             entity.set_synced_data(tracked_data::animal_entity::DATA_BABY_ID, true);
-            entity.send_bedrock_actor_data(&bedrock_meta);
         }
     }
     fn set_variant_name(&self, _name: &str) {}
@@ -339,18 +329,6 @@ pub trait EntityBase: Send + Sync + std::any::Any {
 
     fn get_gravity(&self) -> f64 {
         0.0
-    }
-
-    /// Bedrock network Y above the feet. Endstone `getBaseOffset`.
-    fn bedrock_y_offset(&self) -> f64 {
-        0.0
-    }
-
-    fn bedrock_pos(&self) -> Vector3<f64> {
-        self.get_entity()
-            .pos
-            .load()
-            .add_raw(0.0, self.bedrock_y_offset(), 0.0)
     }
 
     /// What this entity can touch next tick; `None` means a conservative reach.
@@ -595,44 +573,6 @@ pub trait EntityBase: Send + Sync + std::any::Any {
             },
             |mob| mob.mob_java_spawn_metadata(version),
         )
-    }
-
-    fn send_bedrock_spawn_packet(&self, client: &BedrockClient) {
-        let entity = self.get_entity();
-        let runtime_id = entity.entity_id as u64;
-        let identifier = self
-            .get_mob()
-            .and_then(mob::Mob::mob_bedrock_identifier)
-            .unwrap_or(entity.entity_type.resource_name);
-        // TODO: non-mob spawn metadata hook like `mob_bedrock_spawn_metadata` (falling block, TNT).
-        let mut metadata = entity.bedrock_metadata();
-        if let Some(mob) = self.get_mob()
-            && let Some(mob_metadata) = mob.mob_bedrock_spawn_metadata()
-        {
-            metadata.0.extend(mob_metadata.0);
-        }
-        let packet = CAddActor {
-            target_actor_id: VarLong(runtime_id as i64),
-            target_runtime_id: VarULong(runtime_id),
-            actor_type: identifier.to_string(),
-            position: self.bedrock_pos().to_f32_lossy(),
-            velocity: entity.velocity.load().to_f32_lossy(),
-            rotation: Vector2::new(entity.pitch.load(), entity.yaw.load()),
-            y_head_rotation: entity.head_yaw.load(),
-            y_body_rotation: entity.body_yaw.load(),
-            attributes_list: Vec::new(),
-            actor_data: metadata,
-            // TODO: Bedrock `climate_variant` property for pig/cow/chicken (`TemperatureVariantAnimal`)
-            // empty -> client picks its own variant.
-            synced_properties: PropertySyncData {
-                int_entries_list: std::collections::HashMap::new(),
-                float_entries_list: std::collections::HashMap::new(),
-            },
-            actor_links: Vec::new(),
-        };
-        if let Ok(data) = client.serialize_packet(&packet) {
-            client.try_enqueue_packet(data);
-        }
     }
 
     /// What a `NeoForge` client reads about the entity right after its
@@ -1161,10 +1101,6 @@ pub struct Entity {
     pub data: AtomicI32,
     /// Stores entity boolean flags (on fire, sneaking, invisible, glowing, etc.)
     pub flags: std::sync::atomic::AtomicI8,
-    /// Stores Bedrock-specific entity boolean flags (bit 0-63)
-    pub bedrock_flags: std::sync::atomic::AtomicI64,
-    /// Stores more Bedrock-specific entity boolean flags (bit 0-63)
-    pub bedrock_flags_two: std::sync::atomic::AtomicI64,
     /// If true, the entity bypasses physics, collisions, and block effects (e.g. spectator, markers, display entities)
     pub no_physics: AtomicBool,
     pub synched_data: synched_entity_data::SynchedEntityData,
@@ -1340,8 +1276,6 @@ impl Entity {
             damage_immunities: std::sync::Mutex::new(Vec::new()),
             data: AtomicI32::new(0),
             flags: std::sync::atomic::AtomicI8::new(0),
-            bedrock_flags: std::sync::atomic::AtomicI64::new(0),
-            bedrock_flags_two: std::sync::atomic::AtomicI64::new(0),
             fire_immune: AtomicBool::new(false),
             fire_ticks: AtomicI32::new(-1),
             has_visual_fire: AtomicBool::new(false),
@@ -1439,66 +1373,6 @@ impl Entity {
         self.world.store(world);
     }
 
-    fn init_bedrock_flags(&self) {
-        if self.bedrock_flags.load(Ordering::Relaxed) == 0 {
-            self.bedrock_flags.fetch_or(
-                (1i64 << entity_data_flag::HAS_GRAVITY)
-                    | (1i64 << entity_data_flag::CLIMB)
-                    | (1i64 << entity_data_flag::HAS_COLLISION)
-                    | (1i64 << entity_data_flag::BREATHING),
-                Ordering::Relaxed,
-            );
-        }
-    }
-
-    pub fn bedrock_metadata(&self) -> SyncedActorDataList {
-        self.init_bedrock_flags();
-
-        let mut metadata = SyncedActorDataList::new();
-        let dimensions = self
-            .default_dimensions
-            .load()
-            .unwrap_or_else(|| Self::type_dimensions(self.entity_type));
-        metadata.set(
-            entity_data_key::WIDTH,
-            MetadataValue::Float(dimensions.width),
-        );
-        metadata.set(
-            entity_data_key::HEIGHT,
-            MetadataValue::Float(dimensions.height),
-        );
-        metadata.set(entity_data_key::SCALE, MetadataValue::Float(1.0));
-        metadata.set(
-            entity_data_key::FLAGS,
-            MetadataValue::Int64(self.bedrock_flags.load(Ordering::Relaxed)),
-        );
-        metadata.set(
-            entity_data_key::FLAGS_TWO,
-            MetadataValue::Int64(self.bedrock_flags_two.load(Ordering::Relaxed)),
-        );
-
-        if let Some(name) = &**self.custom_name.load() {
-            metadata.set(
-                entity_data_key::NAME,
-                MetadataValue::String(name.clone().get_text()),
-            );
-            if self.custom_name_visible.load(Ordering::Relaxed) {
-                metadata.set_flag(
-                    entity_data_key::FLAGS,
-                    entity_data_flag::SHOW_NAME as u8,
-                    true,
-                );
-                metadata.set_flag(
-                    entity_data_key::FLAGS,
-                    entity_data_flag::ALWAYS_SHOW_NAME as u8,
-                    true,
-                );
-            }
-        }
-
-        metadata
-    }
-
     /// The type's baby size (scaled by 0.5 in 1.21.1) for babies, its adult size otherwise.
     #[must_use]
     pub fn age_dimensions(entity_type: &EntityType, baby: bool) -> EntityDimensions {
@@ -1550,47 +1424,12 @@ impl Entity {
     /// Sets a custom name for the entity, typically used with nametags
     pub fn set_custom_name(&self, name: TextComponent) {
         self.custom_name.store(Arc::new(Some(name.clone())));
-        let mut bedrock_meta = SyncedActorDataList::new();
-        bedrock_meta.set(
-            entity_data_key::NAME,
-            MetadataValue::String(name.clone().get_text()),
-        );
-        let visible = self.custom_name_visible.load(Ordering::Relaxed);
-        bedrock_meta.set_flag(
-            entity_data_key::FLAGS,
-            entity_data_flag::SHOW_NAME as u8,
-            visible,
-        );
-        bedrock_meta.set_flag(
-            entity_data_key::FLAGS,
-            entity_data_flag::ALWAYS_SHOW_NAME as u8,
-            visible,
-        );
         self.set_synced_data(tracked_data::entity::DATA_CUSTOM_NAME, Some(name));
-        self.send_bedrock_actor_data(&bedrock_meta);
     }
 
     pub fn set_custom_name_visible(&self, visible: bool) {
         self.custom_name_visible.store(visible, Ordering::Relaxed);
-        let mut bedrock_meta = SyncedActorDataList::new();
-        if let Some(name) = &**self.custom_name.load() {
-            bedrock_meta.set(
-                entity_data_key::NAME,
-                MetadataValue::String(name.clone().get_text()),
-            );
-        }
-        bedrock_meta.set_flag(
-            entity_data_key::FLAGS,
-            entity_data_flag::SHOW_NAME as u8,
-            visible,
-        );
-        bedrock_meta.set_flag(
-            entity_data_key::FLAGS,
-            entity_data_flag::ALWAYS_SHOW_NAME as u8,
-            visible,
-        );
         self.set_synced_data(tracked_data::entity::DATA_CUSTOM_NAME_VISIBLE, visible);
-        self.send_bedrock_actor_data(&bedrock_meta);
     }
 
     pub fn set_air_supply(&self, mut air: i32) {
@@ -1635,17 +1474,10 @@ impl Entity {
     pub fn send_velocity(&self) {
         let velocity = self.velocity.load();
         self.last_sent_velocity.store(velocity);
-        self.world
-            .load()
-            .send_to_tracking_players_and_self_editioned(
-                self,
-                &CEntityVelocity::new(self.entity_id.into(), velocity),
-                &CSetActorMotion {
-                    target_runtime_id: VarULong(self.entity_id as u64),
-                    motion: Vector3::new(velocity.x as f32, velocity.y as f32, velocity.z as f32),
-                    tick: VarULong(0),
-                },
-            );
+        self.world.load().send_to_tracking_players_and_self(
+            self,
+            &CEntityVelocity::new(self.entity_id.into(), velocity),
+        );
     }
 
     #[must_use]
@@ -1674,26 +1506,12 @@ impl Entity {
     }
 
     pub fn refresh_dimensions(&self) {
-        let mut metadata = SyncedActorDataList::new();
-        self.refresh_dimensions_into(&mut metadata);
-        self.send_bedrock_actor_data(&metadata);
-    }
-
-    fn refresh_dimensions_into(&self, metadata: &mut SyncedActorDataList) {
         let old_dimensions = self.entity_dimension.load();
         let dimensions = self.get_dimensions(self.pose.load());
         self.entity_dimension.store(dimensions);
         let pos = self.pos.load();
         self.bounding_box
             .store(BoundingBox::new_from_pos(pos.x, pos.y, pos.z, &dimensions));
-        metadata.set(
-            entity_data_key::WIDTH,
-            MetadataValue::Float(dimensions.width),
-        );
-        metadata.set(
-            entity_data_key::HEIGHT,
-            MetadataValue::Float(dimensions.height),
-        );
         let is_small = dimensions.width <= 4.0 && dimensions.height <= 4.0;
         if self.tick_count.load(Relaxed) > 0
             && !self.no_physics.load(Relaxed)
@@ -2861,16 +2679,10 @@ impl Entity {
         // Only update and send metadata if the value changed
         if new_frozen_ticks != old_frozen_ticks {
             self.frozen_ticks.store(new_frozen_ticks, Ordering::Relaxed);
-            let mut bedrock_meta = SyncedActorDataList::new();
-            bedrock_meta.set(
-                entity_data_key::FREEZING_EFFECT_STRENGTH,
-                MetadataValue::Float(new_frozen_ticks as f32),
-            );
             self.set_synced_data(
                 tracked_data::entity::DATA_TICKS_FROZEN,
                 VarInt(new_frozen_ticks),
             );
-            self.send_bedrock_actor_data(&bedrock_meta);
         }
 
         // Vanilla parity: full-freeze damage is tick-phase based.
@@ -2891,16 +2703,10 @@ impl Entity {
     pub fn set_frozen_ticks(&self, ticks: i32) {
         let new_frozen_ticks = ticks.clamp(0, Self::MAX_FROZEN_TICKS);
         self.frozen_ticks.store(new_frozen_ticks, Ordering::Relaxed);
-        let mut bedrock_meta = SyncedActorDataList::new();
-        bedrock_meta.set(
-            entity_data_key::FREEZING_EFFECT_STRENGTH,
-            MetadataValue::Float(new_frozen_ticks as f32),
-        );
         self.set_synced_data(
             tracked_data::entity::DATA_TICKS_FROZEN,
             VarInt(new_frozen_ticks),
         );
-        self.send_bedrock_actor_data(&bedrock_meta);
     }
 
     /// Returns the number of ticks the entity has been frozen.
@@ -3281,58 +3087,6 @@ impl Entity {
         };
 
         self.set_synced_data(tracked_data::entity::DATA_SHARED_FLAGS_ID, new_je_flags);
-
-        if let Some(bedrock_flag) = flag.to_bedrock() {
-            self.set_bedrock_flag(bedrock_flag, value);
-        }
-    }
-
-    /// Sets an actor flag only Bedrock has and sends the flag words to Bedrock viewers.
-    pub fn set_bedrock_flag(&self, bedrock_flag: u32, value: bool) {
-        self.init_bedrock_flags();
-        let (key, index) = if bedrock_flag >= 64 {
-            (entity_data_key::FLAGS_TWO, (bedrock_flag - 64) as u8)
-        } else {
-            (entity_data_key::FLAGS, bedrock_flag as u8)
-        };
-
-        if value {
-            let mask = 1i64 << index;
-            if key == entity_data_key::FLAGS {
-                self.bedrock_flags.fetch_or(mask, Ordering::Relaxed);
-            } else {
-                self.bedrock_flags_two.fetch_or(mask, Ordering::Relaxed);
-            }
-        } else {
-            let mask = !(1i64 << index);
-            if key == entity_data_key::FLAGS {
-                self.bedrock_flags.fetch_and(mask, Ordering::Relaxed);
-            } else {
-                self.bedrock_flags_two.fetch_and(mask, Ordering::Relaxed);
-            }
-        }
-
-        let world = self.world.load();
-        let chunk_pos = self.chunk_pos.load();
-        let mut metadata = SyncedActorDataList(std::collections::HashMap::new());
-        metadata.set(
-            entity_data_key::FLAGS,
-            MetadataValue::Int64(self.bedrock_flags.load(Ordering::Relaxed)),
-        );
-        metadata.set(
-            entity_data_key::FLAGS_TWO,
-            MetadataValue::Int64(self.bedrock_flags_two.load(Ordering::Relaxed)),
-        );
-        let packet = CSetActorData {
-            target_runtime_id: VarULong(self.entity_id as u64),
-            actor_data: metadata,
-            synced_properties: PropertySyncData {
-                int_entries_list: std::collections::HashMap::new(),
-                float_entries_list: std::collections::HashMap::new(),
-            },
-            tick: VarULong(0),
-        };
-        world.broadcast_to_chunk_bedrock(chunk_pos, &packet);
     }
 
     /// Vanilla `gameEvent(event)`: at the entity, with itself as the source.
@@ -3366,71 +3120,6 @@ impl Entity {
         self.synched_data.set(tracked, value)
     }
 
-    pub fn send_bedrock_actor_data(&self, bedrock_meta: &SyncedActorDataList) {
-        let world = self.world.load();
-
-        if let Some(tracked) = world.entity_tracker.get_tracked_entity(self.entity_id) {
-            let self_bedrock = tracked
-                .entity
-                .get_player()
-                .and_then(|p| match p.client.as_ref() {
-                    ClientPlatform::Bedrock(client) => Some(client),
-                    ClientPlatform::Java(_) => None,
-                });
-            if !tracked.has_bedrock_watchers() && self_bedrock.is_none() {
-                return;
-            }
-            let packet = CSetActorData {
-                target_runtime_id: VarULong(self.entity_id as u64),
-                actor_data: SyncedActorDataList(bedrock_meta.0.clone()),
-                synced_properties: PropertySyncData {
-                    int_entries_list: std::collections::HashMap::new(),
-                    float_entries_list: std::collections::HashMap::new(),
-                },
-                tick: VarULong(0),
-            };
-            tracked.send_to_tracking_players_bedrock(&packet, &world);
-            if let Some(client) = self_bedrock
-                && let Ok(packet_data) = client.serialize_packet(&packet)
-            {
-                client.try_enqueue_packet(packet_data);
-            }
-            return;
-        }
-
-        let players = world.players.load();
-        let chunk_pos = self.chunk_pos.load();
-        let mut bedrock_recipients = Vec::new();
-        for player in players.iter() {
-            if player
-                .watched_section
-                .load()
-                .is_within_distance(chunk_pos.x, chunk_pos.y)
-                && let ClientPlatform::Bedrock(client) = player.client.as_ref()
-            {
-                bedrock_recipients.push(client);
-            }
-        }
-        if bedrock_recipients.is_empty() {
-            return;
-        }
-
-        let packet = CSetActorData {
-            target_runtime_id: VarULong(self.entity_id as u64),
-            actor_data: SyncedActorDataList(bedrock_meta.0.clone()),
-            synced_properties: PropertySyncData {
-                int_entries_list: std::collections::HashMap::new(),
-                float_entries_list: std::collections::HashMap::new(),
-            },
-            tick: VarULong(0),
-        };
-        for recipient in bedrock_recipients {
-            if let Ok(packet_data) = recipient.serialize_packet(&packet) {
-                recipient.try_enqueue_packet(packet_data);
-            }
-        }
-    }
-
     fn send_java_metadata_packet(&self, world: &World, packet: &CSetEntityMetadata) {
         if let Some(tracked) = world.entity_tracker.get_tracked_entity(self.entity_id) {
             tracked.send_to_tracking_players(packet, world);
@@ -3457,13 +3146,8 @@ impl Entity {
         }
     }
 
-    /// Sends the given metadata entries to this entity's viewers, and the matching
-    /// actor data to the Bedrock ones when `bedrock_meta` is given.
-    pub fn send_meta_data<T: MetadataSerializer>(
-        &self,
-        meta: &[Metadata<T>],
-        bedrock_meta: Option<&SyncedActorDataList>,
-    ) {
+    /// Sends the given metadata entries to this entity's viewers.
+    pub fn send_meta_data<T: MetadataSerializer>(&self, meta: &[Metadata<T>]) {
         let world = self.world.load();
         let version = CURRENT_MC_VERSION;
         let mut buf = Vec::new();
@@ -3474,10 +3158,6 @@ impl Entity {
             buf.put_u8(255);
             let packet = CSetEntityMetadata::new(self.entity_id.into(), buf.into());
             self.send_java_metadata_packet(&world, &packet);
-        }
-
-        if let Some(bedrock_meta) = bedrock_meta {
-            self.send_bedrock_actor_data(bedrock_meta);
         }
     }
 
@@ -3550,11 +3230,8 @@ impl Entity {
 
         self.pose.store(pose);
         let pose = pose as i32;
-        let mut bedrock_meta = SyncedActorDataList::new();
-        bedrock_meta.set(entity_data_key::POSE_INDEX, MetadataValue::Int(pose));
-        self.refresh_dimensions_into(&mut bedrock_meta);
+        self.refresh_dimensions();
         self.set_synced_data(tracked_data::entity::DATA_POSE, VarInt(pose));
-        self.send_bedrock_actor_data(&bedrock_meta);
     }
 
     /// Vanilla `Entity.fireImmune`: the entity type.
@@ -3821,24 +3498,10 @@ impl Entity {
             holder_entity_id,
             true,
         );
-        let be_packet = pumpkin_protocol::bedrock::client::CSetActorLink {
-            link: pumpkin_protocol::bedrock::client::common::ActorLink {
-                ridden_unique_id: pumpkin_protocol::codec::var_long::VarLong(self.entity_id as i64),
-                rider_unique_id: pumpkin_protocol::codec::var_long::VarLong(
-                    holder_entity_id as i64,
-                ),
-                link_type: 1, // Leash link
-                immediate: true,
-                rider_initiated: false,
-                vehicle_angular_velocity: 0.0,
-            },
-        };
 
-        self.world.load().broadcast_to_chunk_editioned(
-            self.chunk_pos.load(),
-            &je_packet,
-            &be_packet,
-        );
+        self.world
+            .load()
+            .broadcast_to_chunk(self.chunk_pos.load(), &je_packet);
     }
 
     /// Removes the leash unless plugins cancel, returning whether this call removed it.
@@ -3885,22 +3548,10 @@ impl Entity {
 
         let je_packet =
             pumpkin_protocol::java::client::play::CSetEntityLink::new(self.entity_id, -1, true);
-        let be_packet = pumpkin_protocol::bedrock::client::CSetActorLink {
-            link: pumpkin_protocol::bedrock::client::common::ActorLink {
-                ridden_unique_id: pumpkin_protocol::codec::var_long::VarLong(self.entity_id as i64),
-                rider_unique_id: pumpkin_protocol::codec::var_long::VarLong(-1),
-                link_type: 0, // Unlink
-                immediate: true,
-                rider_initiated: false,
-                vehicle_angular_velocity: 0.0,
-            },
-        };
 
-        self.world.load().broadcast_to_chunk_editioned(
-            self.chunk_pos.load(),
-            &je_packet,
-            &be_packet,
-        );
+        self.world
+            .load()
+            .broadcast_to_chunk(self.chunk_pos.load(), &je_packet);
         true
     }
 
@@ -4909,21 +4560,6 @@ pub enum Flag {
     Glowing = 6,
     /// Indicates if the entity is flying due to a fall.
     FallFlying = 7,
-}
-
-impl Flag {
-    #[must_use]
-    pub const fn to_bedrock(&self) -> Option<u32> {
-        match self {
-            Self::OnFire => Some(entity_data_flag::ON_FIRE),
-            Self::Sneaking => Some(entity_data_flag::SNEAKING),
-            Self::Sprinting => Some(entity_data_flag::SPRINTING),
-            Self::Swimming => Some(entity_data_flag::SWIMMING),
-            Self::Invisible => Some(entity_data_flag::INVISIBLE),
-            Self::FallFlying => Some(entity_data_flag::GLIDING),
-            Self::Glowing => None,
-        }
-    }
 }
 
 #[cfg(test)]

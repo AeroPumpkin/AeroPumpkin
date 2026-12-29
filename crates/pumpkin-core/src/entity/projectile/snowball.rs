@@ -8,7 +8,6 @@ use crate::{
 };
 use pumpkin_data::damage::DamageType;
 use pumpkin_data::entity::{EntityStatus, EntityType};
-use pumpkin_protocol::bedrock::server::actor_event::ActorEventID;
 
 const GRAVITY: f64 = 0.03;
 
@@ -72,11 +71,7 @@ impl EntityBase for SnowballEntity {
                 owner.as_deref(),
             );
         }
-        world.send_entity_status(
-            self.get_entity(),
-            EntityStatus::Death,
-            Some(ActorEventID::Death),
-        );
+        world.send_entity_status(self.get_entity(), EntityStatus::Death);
     }
 }
 

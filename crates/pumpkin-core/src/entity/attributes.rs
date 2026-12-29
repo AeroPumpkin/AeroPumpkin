@@ -106,21 +106,15 @@ pub fn send_attribute_updates_for_living(
     living: &crate::entity::living::LivingEntity,
     attributes: Vec<Attributes>,
 ) {
-    use pumpkin_protocol::bedrock::client::update_attributes::{
-        AttributeData as BeAttribute, CUpdateAttributes as BePacket,
-    };
     use pumpkin_protocol::codec::var_int::VarInt;
-    use pumpkin_protocol::codec::var_ulong::VarULong;
     use pumpkin_protocol::java::client::play::AttributeModifier as JeAttrMod;
     use pumpkin_protocol::java::client::play::CUpdateAttributes as JePacket;
     use pumpkin_protocol::java::client::play::Property as JeProperty;
 
     let mut je_properties: Vec<JeProperty> = Vec::with_capacity(attributes.len());
-    let mut be_attributes: Vec<BeAttribute> = Vec::with_capacity(attributes.len());
 
     for attribute in attributes {
         let base_value = living.get_attribute_base(&attribute);
-        let effective_value = living.get_attribute_value(&attribute);
 
         // Pull modifiers for this attribute
         let mut modifiers = Vec::new();
@@ -145,57 +139,11 @@ pub fn send_attribute_updates_for_living(
             base_value,
             modifiers,
         ));
-
-        let name = match attribute.id {
-            id if id == Attributes::GENERIC_MOVEMENT_SPEED.id => "minecraft:movement".to_string(),
-            id if id == Attributes::GENERIC_MAX_HEALTH.id => "minecraft:health".to_string(),
-            id if id == Attributes::GENERIC_MAX_ABSORPTION.id => "minecraft:absorption".to_string(),
-            id if id == Attributes::GENERIC_ATTACK_DAMAGE.id => {
-                "minecraft:attack_damage".to_string()
-            }
-            id if id == Attributes::GENERIC_KNOCKBACK_RESISTANCE.id => {
-                "minecraft:knockback_resistance".to_string()
-            }
-            id if id == Attributes::GENERIC_LUCK.id => "minecraft:luck".to_string(),
-            id if id == Attributes::GENERIC_FOLLOW_RANGE.id => "minecraft:follow_range".to_string(),
-            id if id == Attributes::GENERIC_JUMP_STRENGTH.id => {
-                "minecraft:horse.jump_strength".to_string()
-            }
-            // Java-only attributes must not be sent under unsupported Bedrock names.
-            _ => continue,
-        };
-
-        let be_attribute = BeAttribute {
-            min_value: 0.0,
-            max_value: 3.402_823_5E38,
-            current_value: effective_value as f32,
-            default_min_value: 0.0,
-            default_max_value: 3.402_823_5E38,
-            default_value: base_value as f32,
-            name,
-            // Bedrock receives the already-computed effective value above. Do not advertise
-            // modifier entries until their payload is encoded as well.
-            modifiers: Vec::new(),
-        };
-
-        be_attributes.push(be_attribute);
     }
 
     let je_packet = JePacket::new(living.entity.entity_id.into(), je_properties);
     let world = living.entity.world.load();
-    if be_attributes.is_empty() {
-        world.broadcast_packet_all(&je_packet);
-        return;
-    }
-
-    let runtime_id = living.entity.entity_id as u64;
-    let be_packet = BePacket {
-        target_runtime_id: VarULong(runtime_id),
-        attribute_list: be_attributes,
-        tick: VarULong(0),
-    };
-
-    world.broadcast_editioned(&je_packet, &be_packet);
+    world.broadcast_packet_all(&je_packet);
 }
 
 impl Clone for AttributeInstance {

@@ -27,7 +27,6 @@ use crate::entity::living::LivingEntity;
 use crate::entity::player::Player;
 use crate::mods::create::decoration::{bool_str, set_props};
 use crate::mods::is_item;
-use crate::net::bedrock::BedrockClient;
 use crate::server::Server;
 use crate::world::World;
 
@@ -182,10 +181,6 @@ impl EntityBase for SeatEntity {
     }
 
     fn write_custom_nbt(&self, _nbt: &mut NbtCompound) {}
-
-    fn send_bedrock_spawn_packet(&self, _client: &BedrockClient) {
-        // Bedrock has no Create to carry the seat.
-    }
 }
 
 /// Every seat entity in the block at `pos`, as `getEntitiesOfClass` finds
@@ -251,11 +246,14 @@ pub(super) fn leashed(world: &Arc<World>, player: &Arc<Player>) -> Option<Arc<dy
         .load()
         .iter()
         .find(|entity| {
-            entity.get_entity().get_leash_holder().is_some_and(|holder| {
-                holder.get_entity().entity_id == player.entity_id()
-                    && can_be_picked_up(entity.as_ref())
-                    && player_box.intersects(&entity.get_entity().bounding_box.load())
-            })
+            entity
+                .get_entity()
+                .get_leash_holder()
+                .is_some_and(|holder| {
+                    holder.get_entity().entity_id == player.entity_id()
+                        && can_be_picked_up(entity.as_ref())
+                        && player_box.intersects(&entity.get_entity().bounding_box.load())
+                })
         })
         .cloned()
 }

@@ -163,11 +163,6 @@ impl EntityBase for TNTEntity {
         0.04
     }
 
-    // TODO: currently Bedrock has no fuse metadata, so the TNT doesn't blink.
-    fn bedrock_y_offset(&self) -> f64 {
-        0.49
-    }
-
     fn cast_any(&self) -> &dyn std::any::Any {
         self
     }

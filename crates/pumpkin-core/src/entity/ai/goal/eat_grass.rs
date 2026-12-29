@@ -74,7 +74,7 @@ impl Goal for EatGrassGoal {
         entity
             .world
             .load()
-            .send_entity_status(entity, EntityStatus::EatGrass, None);
+            .send_entity_status(entity, EntityStatus::EatGrass);
         let steered = mob.get_mob_entity().steered();
         let mut navigator = steered.navigator();
         navigator.stop();

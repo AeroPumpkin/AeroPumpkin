@@ -36,7 +36,6 @@ pub use chat::{AntiSpamConfig, ChatConfig};
 pub use commands::{CommandOverride, CommandsConfig};
 pub use mods::ModsConfig;
 pub use networking::auth::AuthenticationConfig;
-pub use networking::bedrock::BedrockConfig;
 pub use networking::compression::CompressionConfig;
 pub use networking::java::JavaConfig;
 pub use networking::lan_broadcast::LANBroadcastConfig;
@@ -127,15 +126,6 @@ impl LoadConfiguration for PumpkinConfig {
             );
         }
 
-        // Validate Bedrock
-        assert!(
-            self.advanced.networking.bedrock.view_distance >= min_vd,
-            "Bedrock View distance must be at least 2"
-        );
-        assert!(
-            self.advanced.networking.bedrock.view_distance <= max_vd,
-            "Bedrock View distance must be less than 64"
-        );
         if self.basic.allow_chat_reports {
             assert!(
                 self.advanced.networking.java.online_mode,

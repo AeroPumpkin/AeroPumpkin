@@ -40,22 +40,6 @@ impl pumpkin::plugin::text::HostTextComponent for PluginHostState {
             .map_err(|_| wasmtime::Error::msg("Failed to add text component"))
     }
 
-    fn translate_cross(
-        &mut self,
-        java_key: String,
-        bedrock_key: String,
-        with: Vec<Resource<TextComponent>>,
-    ) -> wasmtime::Result<Resource<TextComponent>> {
-        let mut components = Vec::with_capacity(with.len());
-        for r in with {
-            components.push(self.take(r)?);
-        }
-        #[allow(deprecated)]
-        let tc = InternalTextComponent::translate_cross(java_key, bedrock_key, components);
-        self.add(tc)
-            .map_err(|_| wasmtime::Error::msg("Failed to add text component"))
-    }
-
     fn entity_names(
         &mut self,
         selector: String,

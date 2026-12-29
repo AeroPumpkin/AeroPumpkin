@@ -213,9 +213,7 @@ colored = { version = "3.1", default-features = false }
 console-subscriber = { version = "0.5.0", default-features = false }
 crc32c = { version = "0.6.8", default-features = false }
 criterion = { version = "0.8", default-features = false }
-crypto-bigint = { version = "0.7.5", default-features = false }
 dashmap = { version = "6.2", default-features = false }
-ecdsa = { version = "0.17.0", default-features = false, features = ["std"] }
 flate2 = { version = "1.1.10", default-features = false, features = ["zlib-rs"] }
 heck = { version = "0.5", default-features = false }
 hmac = { version = "=0.13.0", default-features = false }
@@ -229,7 +227,6 @@ md5 = { version = "0.8", default-features = false }
 num-bigint = { version = "0.5", default-features = false, features = ["std"] }
 num-derive = { version = "0.5", default-features = false }
 num-traits = { version = "0.2", default-features = false, features = ["std"] }
-p384 = { version = "0.14.0", default-features = false, features = ["std", "arithmetic", "pkcs8"] }
 phf = { version = "0.14.0", default-features = false, features = ["std"] }
 proc-macro2 = { version = "1.0", default-features = false, features = ["proc-macro"] }
 pumpkin-api-macros = { path = "crates/pumpkin-api-macros", default-features = false }
@@ -294,7 +291,6 @@ wasmtime-wasi-http = { git = "https://github.com/bytecodealliance/wasmtime", rev
 hyper = { version = "^1.11", default-features = false }
 axum = { version = "0.8.9", default-features = false, features = ["http1", "tokio", "ws"] }
 subtle = { version = "2.6", default-features = false }
-webrtc = { version = "0.21.0" }
 async-trait = "0.1"
 wit-bindgen = { version = "0.62", default-features = false, features = ["macros"] }
 

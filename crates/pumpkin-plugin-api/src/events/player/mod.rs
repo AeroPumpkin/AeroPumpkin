@@ -2,8 +2,6 @@
 pub mod async_player_chat;
 /// Asynchronous player pre-login event.
 pub mod async_player_pre_login;
-/// Bedrock form response event.
-pub mod bedrock_form_response;
 /// Player main hand change event.
 pub mod changed_main_hand;
 /// Egg throw event.
@@ -151,7 +149,6 @@ pub mod player_velocity;
 
 pub use async_player_chat::*;
 pub use async_player_pre_login::*;
-pub use bedrock_form_response::*;
 pub use changed_main_hand::*;
 pub use egg_throw::*;
 pub use exp_change::*;

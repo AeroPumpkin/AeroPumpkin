@@ -22,7 +22,6 @@ use pumpkin_util::math::vector3::Vector3;
 
 use crate::entity::player::Player;
 use crate::entity::{Entity, EntityBase, living::LivingEntity};
-use crate::net::bedrock::BedrockClient;
 use crate::server::Server;
 use crate::world::World;
 
@@ -493,10 +492,6 @@ impl EntityBase for GlueEntity {
             .ok()?;
         out.extend_from_slice(&data);
         Some(out)
-    }
-
-    fn send_bedrock_spawn_packet(&self, _client: &BedrockClient) {
-        // Bedrock has no mods to carry the glue.
     }
 }
 

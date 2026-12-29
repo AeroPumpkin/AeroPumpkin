@@ -8,7 +8,6 @@ use pumpkin_data::game_event::GameEvent;
 use pumpkin_data::sound::Sound;
 use pumpkin_data::tag::{self, Taggable};
 use pumpkin_nbt::compound::NbtCompound;
-use pumpkin_protocol::bedrock::server::ActorEventID;
 use pumpkin_util::math::position::BlockPos;
 
 use pumpkin_world::world::BlockFlags;
@@ -172,7 +171,7 @@ impl RavagerEntity {
                 source_entity: Some(self),
             },
         );
-        world.send_entity_status(entity, EntityStatus::RavagerRoared, None);
+        world.send_entity_status(entity, EntityStatus::RavagerRoared);
     }
 }
 
@@ -243,11 +242,10 @@ impl Mob for RavagerEntity {
     fn do_hurt_target(&self, target: &dyn EntityBase) -> bool {
         let entity = self.get_entity();
         self.attack_tick.store(ATTACK_DURATION, Ordering::Relaxed);
-        entity.world.load().send_entity_status(
-            entity,
-            EntityStatus::StartAttacking,
-            Some(ActorEventID::StartAttacking),
-        );
+        entity
+            .world
+            .load()
+            .send_entity_status(entity, EntityStatus::StartAttacking);
         self.play_entity_sound(Sound::EntityRavagerAttack, 1.0, 1.0);
         self.mob_entity.try_attack(self, target)
     }
@@ -264,7 +262,7 @@ impl Mob for RavagerEntity {
             entity
                 .world
                 .load()
-                .send_entity_status(entity, EntityStatus::RavagerStunned, None);
+                .send_entity_status(entity, EntityStatus::RavagerStunned);
             defender.get_entity().push_entity(entity);
         } else {
             self.strong_knockback(defender);

@@ -1,12 +1,10 @@
 use pumpkin_data::Block;
-use pumpkin_data::BlockState;
 use pumpkin_data::BlockStateId;
 use pumpkin_data::damage::DamageType;
 use pumpkin_data::entity::EntityType;
 use pumpkin_data::item::Item;
 use pumpkin_data::item_stack::ItemStack;
 use pumpkin_data::tag::{self, Taggable};
-use pumpkin_protocol::bedrock::client::CUpdateBlock;
 use pumpkin_protocol::java::client::play::CBlockUpdate;
 use pumpkin_util::math::position::BlockPos;
 use pumpkin_world::world::BlockFlags;
@@ -97,10 +95,9 @@ impl EntityBase for FallingEntity {
                     world.set_block_state(&landing_pos, state_id, BlockFlags::NOTIFY_ALL);
                     // block updates to watchers before the despawn, else a invisible block gap until the tick flush.
                     let placed = world.get_block_state_id(&landing_pos);
-                    world.send_to_tracking_players_editioned(
+                    world.send_to_tracking_players(
                         entity,
                         &CBlockUpdate::new(landing_pos, (placed.as_u32() as i32).into()),
-                        &CUpdateBlock::new(landing_pos, BlockState::to_be_network_id(placed)),
                     );
                 } else if world.level_info.load().game_rules.entity_drops
                     && let Some(item) = Item::from_id(block.item_id)
@@ -134,11 +131,6 @@ impl EntityBase for FallingEntity {
 
     fn get_gravity(&self) -> f64 {
         0.04
-    }
-
-    // TODO: Bedrock spawn metadata lacks the block variant (renders grey while falling)
-    fn bedrock_y_offset(&self) -> f64 {
-        0.49
     }
 
     fn cast_any(&self) -> &dyn std::any::Any {

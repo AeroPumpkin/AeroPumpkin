@@ -88,7 +88,7 @@ impl EntityBase for EvokerFangsEntity {
             }
 
             if !self.sent_spike_event.swap(true, Ordering::SeqCst) {
-                world.send_entity_status(entity, EntityStatus::StartAttacking, None);
+                world.send_entity_status(entity, EntityStatus::StartAttacking);
                 if !entity.silent.load(Ordering::Relaxed) {
                     entity.play_sound(Sound::EntityEvokerFangsAttack);
                 }

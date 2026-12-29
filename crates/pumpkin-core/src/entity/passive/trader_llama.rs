@@ -292,12 +292,6 @@ impl Mob for TraderLlamaEntity {
         self.llama.mob_init_data_tracker();
     }
 
-    fn mob_bedrock_spawn_metadata(
-        &self,
-    ) -> Option<pumpkin_protocol::bedrock::client::set_actor_data::SyncedActorDataList> {
-        self.llama.mob_bedrock_spawn_metadata()
-    }
-
     fn mob_interact(&self, player: &Arc<Player>, item_stack: &mut ItemStack) -> bool {
         self.llama.mob_interact(player, item_stack)
     }

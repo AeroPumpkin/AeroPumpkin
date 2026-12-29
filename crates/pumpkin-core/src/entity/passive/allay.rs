@@ -347,7 +347,7 @@ impl AllayEntity {
             && stack.item.id == Item::AMETHYST_SHARD.id
         {
             self.duplicate_allay();
-            world.send_entity_status(entity, EntityStatus::InLoveHearts, None);
+            world.send_entity_status(entity, EntityStatus::InLoveHearts);
             sound = Sound::BlockAmethystBlockChime;
             stack.decrement_unless_creative(player.gamemode.load(), 1);
         } else if self.sample().is_empty() && !stack.is_empty() {

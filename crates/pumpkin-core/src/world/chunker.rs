@@ -1,26 +1,17 @@
 use pumpkin_util::math::vector2::Vector2;
 use std::{num::NonZero, sync::Arc};
 
-use pumpkin_protocol::{
-    bedrock::client::network_chunk_publisher_update::CNetworkChunkPublisherUpdate,
-    java::client::play::CCenterChunk,
-};
+use pumpkin_protocol::java::client::play::CCenterChunk;
 use pumpkin_world::cylindrical_chunk_iterator::Cylindrical;
 
-use crate::{
-    entity::{EntityBase, player::Player},
-    net::ClientPlatform,
-};
+use crate::entity::{EntityBase, player::Player};
 
 pub fn get_view_distance(player: &Player) -> NonZero<u8> {
     let fallback = NonZero::new(2).unwrap_or(NonZero::<u8>::MIN);
     let Some(server) = player.world().server.upgrade() else {
         return fallback;
     };
-    let max_view_distance = match player.client.as_ref() {
-        ClientPlatform::Java(_) => server.advanced_config.networking.java.view_distance,
-        ClientPlatform::Bedrock(_) => server.advanced_config.networking.bedrock.view_distance,
-    };
+    let max_view_distance = server.advanced_config.networking.java.view_distance;
     player
         .config
         .load()
@@ -61,22 +52,10 @@ pub fn update_position(player: &Arc<Player>) {
         return;
     }
 
-    match player.client.as_ref() {
-        ClientPlatform::Java(java_client) => {
-            java_client.try_send_packet(&CCenterChunk {
-                chunk_x: new_chunk_center.x.into(),
-                chunk_z: new_chunk_center.y.into(),
-            });
-        }
-        ClientPlatform::Bedrock(bedrock_client) => {
-            if let Ok(data) = bedrock_client.serialize_packet(&CNetworkChunkPublisherUpdate::new(
-                player.get_entity().block_pos.load(),
-                u32::from(view_distance.get()) * 16,
-            )) {
-                bedrock_client.try_enqueue_packet(data);
-            }
-        }
-    }
+    player.try_send_client_packet(&CCenterChunk {
+        chunk_x: new_chunk_center.x.into(),
+        chunk_z: new_chunk_center.y.into(),
+    });
     let (loading_iter, unloading_iter) =
         Cylindrical::changed_chunks(old_cylindrical, new_cylindrical);
     let loading_chunks: Vec<_> = loading_iter.collect();

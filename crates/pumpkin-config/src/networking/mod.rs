@@ -4,13 +4,10 @@ use query::QueryConfig;
 use serde::{Deserialize, Serialize};
 
 use crate::LANBroadcastConfig;
-use bedrock::BedrockConfig;
 use java::JavaConfig;
 
 /// Authentication configuration.
 pub mod auth;
-/// Bedrock protocol networking configuration.
-pub mod bedrock;
 /// Packet compression configuration.
 pub mod compression;
 /// Java protocol networking configuration.
@@ -45,6 +42,4 @@ pub struct NetworkingConfig {
     pub lan_broadcast: LANBroadcastConfig,
     /// Java Edition configuration settings.
     pub java: JavaConfig,
-    /// Bedrock Edition configuration settings.
-    pub bedrock: BedrockConfig,
 }

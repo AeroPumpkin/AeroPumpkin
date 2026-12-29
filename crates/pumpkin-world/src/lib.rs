@@ -21,8 +21,6 @@ pub mod world;
 pub mod world_info;
 
 pub const CURRENT_MC_VERSION: &str = "1.21.1";
-pub const CURRENT_BEDROCK_MC_VERSION: &str = "1.26.51";
-pub const CURRENT_BEDROCK_MC_PROTOCOL: u32 = 2193;
 
 #[macro_export]
 macro_rules! global_path {

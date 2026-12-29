@@ -10,13 +10,7 @@ use pumpkin_data::game_event::GameEvent;
 use pumpkin_data::item_stack::ItemStack;
 use pumpkin_data::tag::Taggable;
 use pumpkin_nbt::compound::NbtCompound;
-use pumpkin_protocol::bedrock::client::CAddItemActor;
-use pumpkin_protocol::bedrock::network_item::ItemStackWrapper;
-use pumpkin_protocol::bedrock::server::actor_event::{ActorEventID, SActorEvent};
 use pumpkin_protocol::codec::item_stack_seralizer::ItemStackSerializer;
-use pumpkin_protocol::codec::var_int::VarInt;
-use pumpkin_protocol::codec::var_long::VarLong;
-use pumpkin_protocol::codec::var_ulong::VarULong;
 use pumpkin_protocol::java::client::play::{CSetEntityMetadata, Metadata};
 use pumpkin_util::math::atomic_f32::AtomicF32;
 use pumpkin_util::math::position::BlockPos;
@@ -410,26 +404,8 @@ impl ItemEntity {
         }
     }
 
-    /// Resends the stack after its count changed. Bedrock item actors ignore the `ITEM`
-    /// metadata, so they get the count as `UpdateStackSize`
     fn on_count_changed(&self) {
         self.init_data_tracker();
-
-        let count = self
-            .item_stack
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .item_count;
-        let packet = SActorEvent {
-            target_runtime_id: VarULong(self.entity.entity_id as u64),
-            event_id: ActorEventID::UpdateStackSize,
-            data: VarInt(i32::from(count)),
-            fire_at_position: None,
-        };
-        self.entity
-            .world
-            .load()
-            .send_to_tracking_players_bedrock(&self.entity, &packet);
     }
 
     fn decrement_pickup_delay(&self) {
@@ -831,10 +807,6 @@ impl EntityBase for ItemEntity {
         0.04
     }
 
-    fn bedrock_y_offset(&self) -> f64 {
-        0.125
-    }
-
     fn write_custom_nbt(&self, nbt: &mut NbtCompound) {
         let item = self
             .item_stack
@@ -886,30 +858,6 @@ impl EntityBase for ItemEntity {
 
     fn cast_any(&self) -> &dyn std::any::Any {
         self
-    }
-
-    fn send_bedrock_spawn_packet(&self, client: &crate::net::bedrock::BedrockClient) {
-        let entity = &self.entity;
-        let runtime_id = entity.entity_id as u64;
-        let data = {
-            let item_stack = self
-                .item_stack
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let packet = CAddItemActor {
-                target_actor_id: VarLong(runtime_id as i64),
-                target_runtime_id: VarULong(runtime_id),
-                item: ItemStackWrapper::from(&*item_stack),
-                position: self.bedrock_pos().to_f32_lossy(),
-                velocity: entity.velocity.load().to_f32_lossy(),
-                entity_data: entity.bedrock_metadata(),
-                is_from_fishing: false,
-            };
-            client.serialize_packet(&packet).ok()
-        };
-        if let Some(data) = data {
-            client.try_enqueue_packet(data);
-        }
     }
 
     fn send_java_spawn_packet(&self, client: &crate::net::java::JavaClient) {

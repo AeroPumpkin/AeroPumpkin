@@ -37,8 +37,6 @@ world plugin {
     import entity;
     /// Provides boss bar creation and management.
     import boss-bar;
-    /// Provides Bedrock custom forms.
-    import forms;
     /// Provides status effect types and instances.
     import status-effect;
     /// Provides block entity types and instances.

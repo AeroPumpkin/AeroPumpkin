@@ -8,18 +8,15 @@ interface event {
     use text.{text-component};
     use %world.{%world};
     use java-packets.{serverbound-packet as java-serverbound-packet, clientbound-packet as java-clientbound-packet};
-    use bedrock-packets.{serverbound-packet as bedrock-serverbound-packet, clientbound-packet as bedrock-clientbound-packet};
     use uuid.{uuid};
 
     variant serverbound-packet {
         java(java-serverbound-packet),
-        bedrock(bedrock-serverbound-packet),
         unknown,
     }
 
     variant clientbound-packet {
         java(java-clientbound-packet),
-        bedrock(bedrock-clientbound-packet),
         unknown,
     }
 
@@ -277,12 +274,6 @@ interface event {
         block-pos: block-pos,
         can-build: bool,
         cancelled: bool
-    }
-
-    record bedrock-form-response-event-data {
-        player: player,
-        form-id: u32,
-        response-data: option<string>,
     }
 
     record server-command-event-data {
@@ -1897,7 +1888,6 @@ interface event {
         block-can-build-event,
         block-grow-event,
         block-place-event,
-        bedrock-form-response-event,
         server-command-event,
         server-list-ping-event,
         server-load-event,
@@ -2170,7 +2160,6 @@ interface event {
         block-can-build-event(block-can-build-event-data),
         block-grow-event(block-grow-event-data),
         block-place-event(block-place-event-data),
-        bedrock-form-response-event(bedrock-form-response-event-data),
         server-command-event(server-command-event-data),
         server-list-ping-event(server-list-ping-event-data),
         server-load-event(server-load-event-data),

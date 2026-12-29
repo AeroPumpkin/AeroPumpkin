@@ -11,13 +11,8 @@ use pumpkin_data::item_stack::ItemStack;
 use pumpkin_data::sound::{Sound, SoundCategory};
 use pumpkin_data::tag::{self, Taggable};
 use pumpkin_data::tracked_data;
-use pumpkin_inventory::mount_screen_handler::{
-    MountEquipFilter, MountEquipFilters, MountScreenHandler,
-};
+use pumpkin_inventory::mount_screen_handler::{MountEquipFilter, MountEquipFilters};
 use pumpkin_nbt::compound::NbtCompound;
-use pumpkin_protocol::bedrock::client::set_actor_data::{
-    MetadataValue, SyncedActorDataList, entity_data_key,
-};
 use pumpkin_protocol::codec::var_int::VarInt;
 use rand::RngExt;
 
@@ -28,8 +23,8 @@ use crate::entity::ai::target_match::TargetMatch;
 use crate::entity::custom_sound::CustomSound;
 use crate::entity::mob::spawn::SpawnGroupData;
 use crate::entity::passive::abstract_horse::{
-    AbstractHorse, AbstractHorseData, BEDROCK_CHESTED_INVENTORY_SIZE, FLAG_TAME,
-    bedrock_equip_slot_nbt, follow_mommy, generate_max_health, spawn_age_up_particle, start_riding,
+    AbstractHorse, AbstractHorseData, FLAG_TAME, follow_mommy, generate_max_health,
+    spawn_age_up_particle, start_riding,
 };
 use crate::entity::passive::tamable::is_untamed;
 use crate::entity::{
@@ -51,7 +46,6 @@ use crate::world::World;
 const MAX_STRENGTH: i32 = 5;
 const MAX_TEMPER: i32 = 30;
 const FOLLOW_CARAVAN_SPEED: f64 = 2.1;
-const BEDROCK_CONTAINER_STRENGTH_MODIFIER: i32 = 3;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 #[repr(i32)]
@@ -248,16 +242,6 @@ impl LlamaEntity {
         self.variant.store(variant);
         let entity = self.get_entity();
         entity.set_synced_data(tracked_data::llama::VARIANT, VarInt(variant.id()));
-        entity.send_bedrock_actor_data(&self.bedrock_variant_data());
-    }
-
-    fn bedrock_variant_data(&self) -> SyncedActorDataList {
-        let mut data = SyncedActorDataList::new();
-        data.set(
-            entity_data_key::VARIANT,
-            MetadataValue::Int(self.get_variant().id()),
-        );
-        data
     }
 
     #[must_use]
@@ -468,39 +452,6 @@ impl AbstractHorse for LlamaEntity {
         }
     }
 
-    fn bedrock_equip_slot(&self) -> usize {
-        MountScreenHandler::SLOT_BODY_ARMOR
-    }
-
-    fn bedrock_equip_slots(&self) -> NbtCompound {
-        bedrock_equip_slot_nbt("minecraft:carpet", 1)
-    }
-
-    fn bedrock_inventory_size(&self) -> i32 {
-        BEDROCK_CHESTED_INVENTORY_SIZE
-    }
-
-    fn bedrock_container_data(&self) -> SyncedActorDataList {
-        let mut data = SyncedActorDataList::new();
-        data.set(
-            entity_data_key::CONTAINER_TYPE,
-            MetadataValue::Byte(self.bedrock_container_type()),
-        );
-        data.set(
-            entity_data_key::CONTAINER_SIZE,
-            MetadataValue::Int(self.bedrock_inventory_size()),
-        );
-        data.set(
-            entity_data_key::CONTAINER_STRENGTH_MODIFIER,
-            MetadataValue::Int(BEDROCK_CONTAINER_STRENGTH_MODIFIER),
-        );
-        data.set(
-            entity_data_key::STRENGTH,
-            MetadataValue::Int(self.get_strength()),
-        );
-        data
-    }
-
     fn get_inventory_columns(&self) -> i32 {
         if self.has_chest() {
             self.get_strength()
@@ -657,13 +608,6 @@ impl Mob for LlamaEntity {
 
     fn get_mob_entity(&self) -> &MobEntity {
         &self.mob_entity
-    }
-
-    fn mob_bedrock_spawn_metadata(&self) -> Option<SyncedActorDataList> {
-        let mut data = SyncedActorDataList::new();
-        data.0.extend(self.bedrock_container_data().0);
-        data.0.extend(self.bedrock_variant_data().0);
-        Some(data)
     }
 
     fn mob_init_data_tracker(&self) {

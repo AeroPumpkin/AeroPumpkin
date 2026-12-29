@@ -80,8 +80,6 @@ pub type MountValidityCheck = Box<dyn Fn(&dyn InventoryPlayer) -> bool + Send + 
 pub struct MountScreenHandler {
     behaviour: ScreenHandlerBehaviour,
     pub validity_check: Option<MountValidityCheck>,
-    /// The slot Bedrock shows as its single mount equipment slot.
-    pub bedrock_equip_slot: Option<usize>,
     pub mount_inventory: Arc<dyn Inventory>,
     pub saddle_inventory: Arc<dyn Inventory>,
     pub armor_inventory: Arc<dyn Inventory>,
@@ -111,7 +109,6 @@ impl MountScreenHandler {
         let mut handler = Self {
             behaviour: ScreenHandlerBehaviour::new(sync_id, None),
             validity_check: None,
-            bedrock_equip_slot: None,
             mount_inventory,
             saddle_inventory: saddle_inventory.clone(),
             armor_inventory: armor_inventory.clone(),

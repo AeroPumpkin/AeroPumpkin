@@ -1,7 +1,6 @@
 use crate::wit::pumpkin::plugin::item_stack::ItemStack;
 use crate::wit::pumpkin::plugin::player::{
-    BanIpOptions, BanPlayerOptions, BedrockDisconnectReason, BedrockKickOptions, JavaKickOptions,
-    Player, SocketTeardownPolicy,
+    BanIpOptions, BanPlayerOptions, JavaKickOptions, Player, SocketTeardownPolicy,
 };
 use crate::wit::pumpkin::plugin::text::TextComponent;
 
@@ -36,31 +35,6 @@ impl JavaKickOptions {
             reason,
             log_to_console: true,
             teardown_policy: SocketTeardownPolicy::Graceful,
-        }
-    }
-}
-
-impl Default for BedrockKickOptions {
-    fn default() -> Self {
-        Self {
-            reason: BedrockDisconnectReason::Kicked,
-            message: String::new(),
-            skip_message: false,
-            filtered_message: String::new(),
-            log_to_console: true,
-            teardown_policy: SocketTeardownPolicy::Graceful,
-        }
-    }
-}
-
-impl BedrockKickOptions {
-    /// Creates a new `BedrockKickOptions` with the given reason, message, and default settings.
-    #[must_use]
-    pub fn new(reason: BedrockDisconnectReason, message: impl Into<String>) -> Self {
-        Self {
-            reason,
-            message: message.into(),
-            ..Default::default()
         }
     }
 }

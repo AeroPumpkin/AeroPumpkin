@@ -5,7 +5,7 @@ use uuid::Uuid;
 use pumpkin_data::Enchantment;
 use pumpkin_data::attributes::Attributes;
 use pumpkin_data::effect::StatusEffect;
-use pumpkin_data::item::{Item, JavaToBedrockItemMapping};
+use pumpkin_data::item::Item;
 use pumpkin_data::item_stack::ItemStack;
 use pumpkin_data::potion::Effect;
 use pumpkin_data::tag::{Enchantment as EnchantmentTag, Taggable};
@@ -17,10 +17,6 @@ use pumpkin_inventory::screen_handler::{
 };
 use pumpkin_nbt::compound::NbtCompound;
 use pumpkin_nbt::tag::NbtTag;
-use pumpkin_protocol::bedrock::{
-    client::set_actor_data::{MetadataValue, SyncedActorDataList, entity_data_key},
-    server::actor_event::ActorEventID,
-};
 use pumpkin_protocol::codec::var_int::VarInt;
 use pumpkin_protocol::java::client::play::{CMerchantOffers, Metadata};
 use pumpkin_util::math::position::BlockPos;
@@ -359,40 +355,6 @@ pub struct VillagerEntity {
 }
 
 impl VillagerEntity {
-    fn bedrock_metadata(data: VillagerData, xp: i32) -> SyncedActorDataList {
-        const PROFESSIONS: [i32; 15] = [0, 8, 11, 6, 7, 1, 2, 4, 12, 5, 13, 14, 3, 10, 9];
-        const REGIONS: [i32; 7] = [1, 2, 0, 3, 4, 5, 6];
-
-        let mut metadata = SyncedActorDataList::new();
-        metadata.set(
-            entity_data_key::VARIANT,
-            MetadataValue::Int(
-                usize::try_from(data.profession.0)
-                    .ok()
-                    .and_then(|id| PROFESSIONS.get(id))
-                    .copied()
-                    .unwrap_or_default(),
-            ),
-        );
-        metadata.set(
-            entity_data_key::MARK_VARIANT,
-            MetadataValue::Int(
-                usize::try_from(data.r#type.0)
-                    .ok()
-                    .and_then(|id| REGIONS.get(id))
-                    .copied()
-                    .unwrap_or_default(),
-            ),
-        );
-        metadata.set(
-            entity_data_key::TRADE_TIER,
-            MetadataValue::Int(data.level.0.saturating_sub(1)),
-        );
-        metadata.set(entity_data_key::MAX_TRADE_TIER, MetadataValue::Int(4));
-        metadata.set(entity_data_key::TRADE_EXPERIENCE, MetadataValue::Int(xp));
-        metadata
-    }
-
     #[allow(clippy::too_many_lines)]
     pub fn new(entity: Entity) -> Arc<Self> {
         let mut mob_entity = MobEntity::new(entity);
@@ -438,13 +400,9 @@ impl VillagerEntity {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Arc::downgrade(&mob_arc));
         // Send initial metadata
-        let bedrock_metadata = Self::bedrock_metadata(villager_data, 0);
         mob_arc
             .get_entity()
             .set_synced_data(tracked_data::villager::VILLAGER_DATA, villager_data);
-        mob_arc
-            .get_entity()
-            .send_bedrock_actor_data(&bedrock_metadata);
 
         mob_arc
     }
@@ -529,10 +487,8 @@ impl VillagerEntity {
             *villager_data = data;
             old_profession
         };
-        let bedrock_metadata = Self::bedrock_metadata(data, self.xp.load(Ordering::Relaxed));
         self.get_entity()
             .set_synced_data(tracked_data::villager::VILLAGER_DATA, data);
-        self.get_entity().send_bedrock_actor_data(&bedrock_metadata);
 
         if old_profession != data.profession {
             self.offers
@@ -806,10 +762,8 @@ impl VillagerEntity {
             .villager_data
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let bedrock_metadata = Self::bedrock_metadata(villager_data, current_xp);
         self.get_entity()
             .set_synced_data(tracked_data::villager::VILLAGER_DATA, villager_data);
-        self.get_entity().send_bedrock_actor_data(&bedrock_metadata);
 
         *self
             .last_traded_player
@@ -1086,112 +1040,6 @@ impl VillagerEntity {
         }
     }
 
-    fn bedrock_trade_item(stack: &ItemStack, count: u8) -> NbtCompound {
-        let mut item = NbtCompound::new();
-        if stack.is_empty() {
-            return item;
-        }
-        let Some(mapping) = JavaToBedrockItemMapping::from_java_item_id(stack.item.id) else {
-            return item;
-        };
-        item.put_byte("Count", count as i8);
-        item.put_short("Damage", mapping.bedrock_data as i16);
-        item.put_string("Name", mapping.bedrock_item.registry_key.to_owned());
-        item
-    }
-
-    fn bedrock_trade_data(
-        offers: &[pumpkin_protocol::java::client::play::MerchantOffer],
-        level: i32,
-    ) -> NbtCompound {
-        use pumpkin_nbt::tag::NbtTag;
-
-        let tier = level.saturating_sub(1).max(0);
-        let mut recipes = Vec::with_capacity(offers.len() + usize::from(level < 5));
-        for (index, offer) in offers.iter().enumerate() {
-            let base_cost = &offer.base_cost_a.0;
-            let demand_bonus = (i32::from(base_cost.item_count).saturating_mul(offer.demand) as f32
-                * offer.price_multiplier)
-                .floor()
-                .max(0.0) as i32;
-            let adjusted_count = i32::from(base_cost.item_count)
-                .saturating_add(demand_bonus)
-                .saturating_add(offer.special_price)
-                .clamp(1, i32::from(base_cost.get_max_stack_size()))
-                as u8;
-
-            let mut recipe = NbtCompound::new();
-            recipe.put_int("netId", index as i32 + 1);
-            recipe.put_int(
-                "maxUses",
-                if offer.is_out_of_stock() {
-                    0
-                } else {
-                    offer.max_uses
-                },
-            );
-            recipe.put_int("traderExp", offer.xp);
-            recipe.put_float("priceMultiplierA", offer.price_multiplier);
-            recipe.put_float("priceMultiplierB", 0.0);
-            recipe.put_compound(
-                "sell",
-                Self::bedrock_trade_item(&offer.output.0, offer.output.0.item_count),
-            );
-            recipe.put_int("buyCountA", i32::from(base_cost.item_count));
-            recipe.put_int(
-                "buyCountB",
-                offer
-                    .cost_b
-                    .as_ref()
-                    .map_or(0, |cost| i32::from(cost.0.item_count)),
-            );
-            recipe.put_int("demand", offer.demand);
-            recipe.put_int("tier", (index as i32 / 2).min(tier));
-            recipe.put_compound("buyA", Self::bedrock_trade_item(base_cost, adjusted_count));
-            recipe.put_compound(
-                "buyB",
-                offer.cost_b.as_ref().map_or_else(NbtCompound::new, |cost| {
-                    Self::bedrock_trade_item(&cost.0, cost.0.item_count)
-                }),
-            );
-            recipe.put_int("uses", offer.uses);
-            recipe.put_byte("rewardExp", i8::from(offer.reward_exp));
-            recipes.push(NbtTag::Compound(recipe));
-        }
-
-        // Bedrock uses this hidden next-tier entry to render the villager XP bar.
-        if level < 5 {
-            let mut recipe = NbtCompound::new();
-            recipe.put_int("maxUses", 0);
-            recipe.put_int("traderExp", 0);
-            recipe.put_float("priceMultiplierA", 0.0);
-            recipe.put_float("priceMultiplierB", 0.0);
-            recipe.put_int("buyCountA", 0);
-            recipe.put_int("buyCountB", 0);
-            recipe.put_int("demand", 0);
-            recipe.put_int("tier", 5);
-            recipe.put_int("uses", 0);
-            recipe.put_byte("rewardExp", 0);
-            recipes.push(NbtTag::Compound(recipe));
-        }
-
-        let mut data = NbtCompound::new();
-        data.put_list("Recipes", recipes);
-        data.put_list(
-            "TierExpRequirements",
-            [0, 10, 70, 150, 250]
-                .into_iter()
-                .enumerate()
-                .map(|(tier, xp)| {
-                    let mut requirement = NbtCompound::new();
-                    requirement.put_int(&tier.to_string(), xp);
-                    NbtTag::Compound(requirement)
-                })
-                .collect(),
-        );
-        data
-    }
-
     fn send_trade_offers(
         &self,
         player: &Player,
@@ -1199,8 +1047,6 @@ impl VillagerEntity {
         offers: &[pumpkin_protocol::java::client::play::MerchantOffer],
         villager_data: VillagerData,
     ) {
-        use pumpkin_protocol::{bedrock::client::CUpdateTrade, codec::var_long::VarLong};
-
         let java = CMerchantOffers::new(
             VarInt(i32::from(sync_id)),
             offers.to_owned(),
@@ -1209,19 +1055,7 @@ impl VillagerEntity {
             true,
             true,
         );
-        let bedrock = CUpdateTrade {
-            container_id: sync_id,
-            r#type: 15,
-            size: VarInt(0),
-            trader_tier: VarInt(villager_data.level.0.saturating_sub(1)),
-            entity_unique_id: VarLong(i64::from(self.get_entity().entity_id)),
-            last_trading_player: VarLong(i64::from(player.entity_id())),
-            display_name: ScreenHandlerFactory::get_display_name(self).to_pretty_console(),
-            use_new_trade_screen: true,
-            using_economy_trade: true,
-            data: Self::bedrock_trade_data(offers, villager_data.level.0),
-        };
-        player.client.try_enqueue_packet_editioned(&java, &bedrock);
+        player.try_send_client_packet(&java);
     }
 }
 
@@ -1376,7 +1210,6 @@ impl VillagerEntity {
             world.send_entity_status(
                 self.get_entity(),
                 pumpkin_data::entity::EntityStatus::VillagerHappy,
-                Some(ActorEventID::VillagerHappy),
             );
         }
 
@@ -1392,7 +1225,6 @@ impl VillagerEntity {
                 world.send_entity_status(
                     self.get_entity(),
                     pumpkin_data::entity::EntityStatus::VillagerSweat,
-                    None,
                 );
             }
         }
@@ -1780,10 +1612,6 @@ impl Mob for VillagerEntity {
         &self.mob_entity
     }
 
-    fn mob_bedrock_identifier(&self) -> Option<&'static str> {
-        Some("minecraft:villager_v2")
-    }
-
     fn mob_java_spawn_metadata(&self, version: JavaMinecraftVersion) -> Option<Box<[u8]>> {
         if version < JavaMinecraftVersion::V_1_9 {
             return None;
@@ -1800,16 +1628,6 @@ impl Mob for VillagerEntity {
         .ok()?;
         metadata.push(255);
         Some(metadata.into_boxed_slice())
-    }
-
-    fn mob_bedrock_spawn_metadata(&self) -> Option<SyncedActorDataList> {
-        Some(Self::bedrock_metadata(
-            *self
-                .villager_data
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner),
-            self.xp.load(Ordering::Relaxed),
-        ))
     }
 
     fn clear_trading_player(&self) {
@@ -1837,9 +1655,7 @@ impl Mob for VillagerEntity {
             .villager_data
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let bedrock_metadata = Self::bedrock_metadata(data, self.xp.load(Ordering::Relaxed));
         entity.set_synced_data(tracked_data::villager::VILLAGER_DATA, data);
-        entity.send_bedrock_actor_data(&bedrock_metadata);
         if entity.age.load(Ordering::Relaxed) < 0 {
             entity.set_synced_data(tracked_data::villager::BABY_ID, true);
         }
@@ -1868,7 +1684,6 @@ impl Mob for VillagerEntity {
                 self.get_entity().world.load().send_entity_status(
                     self.get_entity(),
                     pumpkin_data::entity::EntityStatus::VillagerAngry,
-                    Some(ActorEventID::VillagerAngry),
                 );
             }
         }
@@ -2062,35 +1877,6 @@ mod tests {
         let uncommon = WanderingTraderTrades::UNCOMMON;
         assert!(!uncommon.trades.is_empty());
         assert_eq!(uncommon.amount, 1);
-    }
-
-    #[test]
-    fn villager_data_maps_to_bedrock_appearance_metadata() {
-        let metadata = VillagerEntity::bedrock_metadata(
-            VillagerData::new(VillagerType::Plains, VillagerProfession::Librarian, 3),
-            75,
-        );
-
-        assert!(matches!(
-            metadata.0.get(&entity_data_key::VARIANT),
-            Some(MetadataValue::Int(5))
-        ));
-        assert!(matches!(
-            metadata.0.get(&entity_data_key::MARK_VARIANT),
-            Some(MetadataValue::Int(0))
-        ));
-        assert!(matches!(
-            metadata.0.get(&entity_data_key::TRADE_TIER),
-            Some(MetadataValue::Int(2))
-        ));
-        assert!(matches!(
-            metadata.0.get(&entity_data_key::MAX_TRADE_TIER),
-            Some(MetadataValue::Int(4))
-        ));
-        assert!(matches!(
-            metadata.0.get(&entity_data_key::TRADE_EXPERIENCE),
-            Some(MetadataValue::Int(75))
-        ));
     }
 
     #[test]

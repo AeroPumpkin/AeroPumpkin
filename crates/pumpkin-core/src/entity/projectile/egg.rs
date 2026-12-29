@@ -10,7 +10,6 @@ use crate::{
 use pumpkin_data::entity::{EntityStatus, EntityType};
 use pumpkin_data::item::Item;
 use pumpkin_data::item_stack::ItemStack;
-use pumpkin_protocol::bedrock::server::actor_event::ActorEventID;
 use pumpkin_protocol::codec::item_stack_seralizer::ItemStackSerializer;
 use pumpkin_util::math::vector3::Vector3;
 use uuid::Uuid;
@@ -101,11 +100,7 @@ impl EntityBase for EggEntity {
         let spawn_pos = hit_pos.add(&normal.multiply(0.5, 0.5, 0.5));
 
         // Play egg break particles
-        world.send_entity_status(
-            self.get_entity(),
-            EntityStatus::Death,
-            Some(ActorEventID::Death),
-        );
+        world.send_entity_status(self.get_entity(), EntityStatus::Death);
 
         // Decide spawn count per probabilities:
         // r == 0 -> spawn 4 (1/256)

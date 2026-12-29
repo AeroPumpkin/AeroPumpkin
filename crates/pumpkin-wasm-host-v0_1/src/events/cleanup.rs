@@ -143,9 +143,6 @@ pub fn cleanup_event(event: &Event, state: &mut PluginHostState) {
         Event::BlockPlaceEvent(data) => {
             cleanup_player(state, &data.player);
         }
-        Event::BedrockFormResponseEvent(data) => {
-            cleanup_player(state, &data.player);
-        }
         Event::ServerCommandEvent(_) => {}
         Event::ServerListPingEvent(data) => {
             cleanup_text_component(state, &data.motd);

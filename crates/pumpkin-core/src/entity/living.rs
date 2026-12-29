@@ -5,9 +5,6 @@ use pumpkin_data::tag::{self, Taggable};
 use pumpkin_data::tracked_data;
 use pumpkin_inventory::build_equipment_slots;
 use pumpkin_inventory::player::player_inventory::PlayerInventory;
-use pumpkin_protocol::bedrock::client::take_item_actor::CTakeItemActor;
-use pumpkin_protocol::bedrock::server::actor_event::{ActorEventID, SActorEvent};
-use pumpkin_protocol::codec::var_ulong::VarULong;
 use pumpkin_util::Difficulty;
 use pumpkin_util::GameMode;
 use pumpkin_util::Hand;
@@ -543,42 +540,16 @@ impl LivingEntity {
             .collect();
         let je_packet = CSetEquipment::new(self.entity_id().into(), equipment_java);
 
-        let mut sent_editioned = false;
         for (slot, stack) in equipment {
             if *slot == EquipmentSlot::MAIN_HAND {
                 self.update_weapon_attributes(stack);
             }
-            if *slot == EquipmentSlot::MAIN_HAND || *slot == EquipmentSlot::OFF_HAND {
-                let window_id = if *slot == EquipmentSlot::OFF_HAND {
-                    120
-                } else {
-                    0
-                };
-
-                let be_packet = pumpkin_protocol::bedrock::client::CMobEquipment {
-                    target_runtime_id: (self.entity_id() as u64).into(),
-                    item: pumpkin_protocol::bedrock::network_item::NetworkItemStackDescriptor::from(
-                        stack,
-                    ),
-                    slot: 0,
-                    selected_slot: 0,
-                    container_id: window_id,
-                };
-                self.entity.world.load().send_to_tracking_players_editioned(
-                    &self.entity,
-                    &je_packet,
-                    &be_packet,
-                );
-                sent_editioned = true;
-            }
         }
 
-        if !sent_editioned {
-            self.entity
-                .world
-                .load()
-                .send_to_tracking_players(&self.entity, &je_packet);
-        }
+        self.entity
+            .world
+            .load()
+            .send_to_tracking_players(&self.entity, &je_packet);
     }
 
     /// Applies the held item's attack attribute modifiers to this entity's
@@ -802,17 +773,13 @@ impl LivingEntity {
 
         self.on_item_pickup(item, &before);
         let chunk_pos = self.entity.chunk_pos.load();
-        self.entity.world.load().broadcast_to_chunk_editioned(
+        self.entity.world.load().broadcast_to_chunk(
             chunk_pos,
             &CTakeItemEntity::new(
                 item.get_entity().entity_id.into(),
                 self.entity.entity_id.into(),
                 VarInt(i32::from(taken)),
             ),
-            &CTakeItemActor {
-                item_runtime_id: VarULong(item.get_entity().entity_id as u64),
-                actor_runtime_id: VarULong(self.entity.entity_id as u64),
-            },
         );
         if emptied {
             item.get_entity().remove();
@@ -838,17 +805,13 @@ impl LivingEntity {
         }
 
         let chunk_pos = self.entity.chunk_pos.load();
-        self.entity.world.load().broadcast_to_chunk_editioned(
+        self.entity.world.load().broadcast_to_chunk(
             chunk_pos,
             &CTakeItemEntity::new(
                 item.entity_id.into(),
                 self.entity.entity_id.into(),
                 VarInt(stack_amount as i32),
             ),
-            &CTakeItemActor {
-                item_runtime_id: VarULong(item.entity_id as u64),
-                actor_runtime_id: VarULong(self.entity.entity_id as u64),
-            },
         );
         true
     }
@@ -882,34 +845,8 @@ impl LivingEntity {
         }
         self.livings_flags.store(b, Ordering::Relaxed);
 
-        let bedrock_meta = (flag == Self::USING_ITEM_FLAG).then(|| {
-            let index =
-                pumpkin_protocol::bedrock::client::set_actor_data::entity_data_flag::USING_ITEM;
-            let mask = 1i64 << index;
-            if value {
-                self.entity.bedrock_flags.fetch_or(mask, Ordering::Relaxed);
-            } else {
-                self.entity
-                    .bedrock_flags
-                    .fetch_and(!mask, Ordering::Relaxed);
-            }
-
-            let mut meta =
-                pumpkin_protocol::bedrock::client::set_actor_data::SyncedActorDataList::new();
-            meta.set(
-                pumpkin_protocol::bedrock::client::set_actor_data::entity_data_key::FLAGS,
-                pumpkin_protocol::bedrock::client::set_actor_data::MetadataValue::Int64(
-                    self.entity.bedrock_flags.load(Ordering::Relaxed),
-                ),
-            );
-            meta
-        });
-
         self.entity
             .set_synced_data(tracked_data::living_entity::DATA_LIVING_ENTITY_FLAGS, b);
-        if let Some(bedrock_meta) = &bedrock_meta {
-            self.entity.send_bedrock_actor_data(bedrock_meta);
-        }
     }
 
     pub fn clear_active_hand(&self) {
@@ -954,23 +891,7 @@ impl LivingEntity {
             && item.get_data_component::<BlocksAttacksImpl>().is_some()
         {
             let use_time = self.item_use_time.load(Ordering::Relaxed);
-            let required_time = if let Some(dyn_self) = self
-                .entity
-                .world
-                .load()
-                .get_entity_by_id(self.entity.entity_id)
-                && let Some(player) = dyn_self
-                    .cast_any()
-                    .downcast_ref::<crate::entity::player::Player>()
-                && matches!(
-                    player.client.as_ref(),
-                    crate::net::ClientPlatform::Bedrock(_)
-                ) {
-                0
-            } else {
-                5
-            };
-            return item.get_max_use_time() - use_time >= required_time;
+            return item.get_max_use_time() - use_time >= 5;
         }
         false
     }
@@ -1418,22 +1339,11 @@ impl LivingEntity {
             flag,
         );
 
-        let be_packet = pumpkin_protocol::bedrock::client::CMobEffect {
-            target_runtime_id: VarULong(self.entity.entity_id as u64),
-            event_id: pumpkin_protocol::bedrock::client::CMobEffect::EVENT_ADD,
-            effect_id: VarInt(effect.effect_type.to_bedrock_id()),
-            effect_amplifier: VarInt(i32::from(effect.amplifier)),
-            show_particles: effect.show_particles,
-            effect_duration_ticks: VarInt(effect.duration),
-            tick: VarULong(0),
-            ambient: effect.ambient,
-        };
-
         let chunk_pos = self.entity.chunk_pos.load();
         self.entity
             .world
             .load()
-            .broadcast_to_chunk_editioned(chunk_pos, &je_packet, &be_packet);
+            .broadcast_to_chunk(chunk_pos, &je_packet);
         if effect.effect_type != &StatusEffect::INSTANT_HEALTH
             && effect.effect_type != &StatusEffect::INSTANT_DAMAGE
         {
@@ -1672,14 +1582,8 @@ impl LivingEntity {
 
         let je_packet =
             pumpkin_protocol::java::client::play::CSwingArm::new(entity_id.into(), false);
-        let be_packet = pumpkin_protocol::bedrock::server::animate::SAnimate {
-            action: pumpkin_protocol::bedrock::server::animate::AnimateAction::SwingArm,
-            target_actor_runtime_id: pumpkin_protocol::codec::var_ulong::VarULong(entity_id as u64),
-            data: 0.0,
-            swing_source: None,
-        };
 
-        world.broadcast_editioned(&je_packet, &be_packet);
+        world.broadcast_packet_all(&je_packet);
     }
 
     pub fn swing_off_hand(&self) {
@@ -1690,14 +1594,8 @@ impl LivingEntity {
             entity_id.into(),
             pumpkin_protocol::java::client::play::Animation::SwingOffhand,
         );
-        let be_packet = pumpkin_protocol::bedrock::server::animate::SAnimate {
-            action: pumpkin_protocol::bedrock::server::animate::AnimateAction::SwingArm,
-            target_actor_runtime_id: pumpkin_protocol::codec::var_ulong::VarULong(entity_id as u64),
-            data: 0.0,
-            swing_source: None,
-        };
 
-        world.broadcast_editioned(&je_packet, &be_packet);
+        world.broadcast_packet_all(&je_packet);
     }
 
     fn tick_movement(&self, caller: &dyn EntityBase) {
@@ -2529,7 +2427,7 @@ impl LivingEntity {
             let perished = killer
                 .and_then(EntityBase::get_mob)
                 .is_none_or(|mob| mob.killed_entity(&*dyn_self));
-            world.send_entity_status(&self.entity, EntityStatus::Death, Some(ActorEventID::Death));
+            world.send_entity_status(&self.entity, EntityStatus::Death);
             let looting_level;
             let tool = if let Some(cause_ent) = cause {
                 if let Some(player) = cause_ent
@@ -2909,11 +2807,10 @@ impl LivingEntity {
                         .insert(slot, stack);
                 }
                 self.set_health(1.0);
-                self.entity.world.load().send_entity_status(
-                    &self.entity,
-                    EntityStatus::ProtectedFromDeath,
-                    Some(ActorEventID::InstantDeath),
-                );
+                self.entity
+                    .world
+                    .load()
+                    .send_entity_status(&self.entity, EntityStatus::ProtectedFromDeath);
 
                 // Set Absorption, Regeneration, and Fire Resistance effects
                 self.add_effect(Effect {
@@ -3003,7 +2900,6 @@ impl LivingEntity {
                         world.send_entity_status(
                             &self.entity,
                             super::equipment_break_status(&slot),
-                            None,
                         );
                     }
                     equipment_updates.push((slot.clone(), stack.clone()));
@@ -3120,11 +3016,10 @@ impl LivingEntity {
                 entity.set_air_supply(next_air);
                 if self.should_take_drowning_damage() {
                     entity.set_air_supply(0);
-                    entity.world.load().send_entity_status(
-                        entity,
-                        EntityStatus::DrownParticles,
-                        None,
-                    );
+                    entity
+                        .world
+                        .load()
+                        .send_entity_status(entity, EntityStatus::DrownParticles);
                     caller.damage(
                         caller,
                         crate::entity::breath::DROWNING_DAMAGE,
@@ -3695,7 +3590,6 @@ impl LivingEntity {
                             world.send_entity_status(
                                 &self.entity,
                                 crate::entity::equipment_break_status(&slot),
-                                None,
                             );
                             *stack = ItemStack::EMPTY.clone();
                             let broken_stack = stack.clone();
@@ -3783,18 +3677,8 @@ impl LivingEntity {
                 let tgt = self.entity.pos.load();
                 (src.z - tgt.z).atan2(src.x - tgt.x).to_degrees() as f32 - self.entity.yaw.load()
             });
-            let hurt_event = SActorEvent {
-                target_runtime_id: VarULong(entity_id as u64),
-                event_id: ActorEventID::Hurt,
-                data: VarInt(0),
-                fire_at_position: None,
-            };
             let hurt_animation = CHurtAnimation::new(entity_id.into(), hurt_yaw);
-            world.send_to_tracking_players_and_self_editioned(
-                &self.entity,
-                &hurt_animation,
-                &hurt_event,
-            );
+            world.send_to_tracking_players_and_self(&self.entity, &hurt_animation);
         }
 
         world.broadcast_damage_event(
@@ -4289,15 +4173,6 @@ impl EntityBase for LivingEntity {
                 .unwrap_or_else(|time| time)
                 .saturating_add(1);
             if self.entity.entity_type == &EntityType::PLAYER {
-                // Bedrock keeps a dead remote player actor in its death pose.
-                // Remove Java players after the animation so respawn can
-                // recreate a live, interactable actor with the same identity.
-                if time == 10 {
-                    self.entity
-                        .world
-                        .load()
-                        .despawn_dead_java_player_for_bedrock(&self.entity);
-                }
                 // Players remain part of the world until their client requests a
                 // respawn. Removing one here breaks reconnecting while dead.
                 return;
@@ -4310,7 +4185,7 @@ impl EntityBase for LivingEntity {
                 self.entity
                     .world
                     .load()
-                    .send_entity_status(&self.entity, EntityStatus::Poof, None);
+                    .send_entity_status(&self.entity, EntityStatus::Poof);
                 self.entity.remove();
             }
         }
@@ -4372,11 +4247,6 @@ impl LivingEntity {
             player
                 .hunger_manager
                 .eat(player, food.nutrition as u8, food.saturation);
-            self.entity.world.load().play_bedrock_level_sound(
-                "burp",
-                &self.entity.pos.load(),
-                -1,
-            );
         }
 
         if caller.get_player().is_none() && item.get_data_component::<ConsumableImpl>().is_some() {
@@ -4558,7 +4428,7 @@ impl LivingEntity {
                     if destination != center {
                         self.fall_distance.store(0.0);
                         // Vanilla broadcasts entity event 46 (teleport particles) on success.
-                        world.send_entity_status(&self.entity, EntityStatus::Teleport, None);
+                        world.send_entity_status(&self.entity, EntityStatus::Teleport);
                         world.emit_game_event("teleport", center);
                         let (sound, category) =
                             if caller.get_entity().entity_type == &EntityType::FOX {
@@ -4649,7 +4519,7 @@ impl LivingEntity {
         }
         entity.teleport(new_pos, None, None, &world);
         if show_particles {
-            world.send_entity_status(entity, EntityStatus::Teleport, None);
+            world.send_entity_status(entity, EntityStatus::Teleport);
         }
         if let Some(mob) = caller.get_mob() {
             mob.get_mob_entity().steered().navigator().stop();

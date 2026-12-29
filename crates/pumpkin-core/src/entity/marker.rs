@@ -2,7 +2,7 @@ use std::sync::{Arc, Mutex, atomic::Ordering};
 
 use crate::{
     entity::{Entity, EntityBase, living::LivingEntity},
-    net::{bedrock::BedrockClient, java::JavaClient},
+    net::java::JavaClient,
     server::Server,
 };
 use pumpkin_data::damage::DamageType;
@@ -89,6 +89,4 @@ impl EntityBase for MarkerEntity {
     }
 
     fn send_java_spawn_packet(&self, _client: &JavaClient) {}
-
-    fn send_bedrock_spawn_packet(&self, _client: &BedrockClient) {}
 }

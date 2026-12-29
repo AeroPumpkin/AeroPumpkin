@@ -4,9 +4,7 @@ use std::io::{Read, Write};
 
 use crate::{
     FixedBitSet,
-    codec::{
-        bit_set::BitSet, var_int::VarInt, var_long::VarLong, var_uint::VarUInt, var_ulong::VarULong,
-    },
+    codec::{bit_set::BitSet, var_int::VarInt, var_long::VarLong},
 };
 
 use pumpkin_nbt::{
@@ -169,9 +167,7 @@ pub trait NetworkReadExt {
 
     fn get_bool(&mut self) -> Result<bool, ReadingError>;
     fn get_var_int(&mut self) -> Result<VarInt, ReadingError>;
-    fn get_var_uint(&mut self) -> Result<VarUInt, ReadingError>;
     fn get_var_long(&mut self) -> Result<VarLong, ReadingError>;
-    fn get_var_ulong(&mut self) -> Result<VarULong, ReadingError>;
     fn get_str_bounded(&mut self, bound: usize) -> Result<Box<str>, ReadingError>;
     #[inline]
     fn get_str(&mut self) -> Result<Box<str>, ReadingError> {
@@ -404,7 +400,7 @@ impl<'a> NetworkReadSliceExt<'a> for &'a [u8] {
 
     #[inline]
     fn get_str_bounded_borrowed(&mut self, bound: usize) -> Result<&'a str, ReadingError> {
-        let bytes_len = self.get_var_uint()?.0 as usize;
+        let bytes_len = self.get_var_int()?.0 as u32 as usize;
 
         let maximum_utf8_bytes = bound.saturating_mul(3).min(crate::MAX_PACKET_DATA_SIZE);
         if bytes_len > maximum_utf8_bytes {
@@ -617,10 +613,6 @@ impl<R: Read> NetworkReadExt for R {
     fn get_var_int(&mut self) -> Result<VarInt, ReadingError> {
         VarInt::decode(self)
     }
-    #[inline]
-    fn get_var_uint(&mut self) -> Result<VarUInt, ReadingError> {
-        VarUInt::decode(self)
-    }
 
     #[inline]
     fn get_var_long(&mut self) -> Result<VarLong, ReadingError> {
@@ -628,13 +620,8 @@ impl<R: Read> NetworkReadExt for R {
     }
 
     #[inline]
-    fn get_var_ulong(&mut self) -> Result<VarULong, ReadingError> {
-        VarULong::decode(self)
-    }
-
-    #[inline]
     fn get_str_bounded(&mut self, bound: usize) -> Result<Box<str>, ReadingError> {
-        let bytes_len = self.get_var_uint()?.0 as usize;
+        let bytes_len = self.get_var_int()?.0 as u32 as usize;
 
         // We treat `bound` as the maximum number of Java `char`s allowed.
 
@@ -1000,7 +987,6 @@ pub trait NetworkWriteExt {
     fn write_fixed_bitset(&mut self, bits: usize, bit_set: FixedBitSet)
     -> Result<(), WritingError>;
     fn write_var_int(&mut self, data: &VarInt) -> Result<(), WritingError>;
-    fn write_var_uint(&mut self, data: &VarUInt) -> Result<(), WritingError>;
     fn write_var_long(&mut self, data: &VarLong) -> Result<(), WritingError>;
     fn write_string_bounded(&mut self, data: &str, bound: usize) -> Result<(), WritingError>;
     fn write_string(&mut self, data: &str) -> Result<(), WritingError>;
@@ -1134,10 +1120,6 @@ impl<W: Write> NetworkWriteExt for W {
     }
 
     fn write_var_int(&mut self, data: &VarInt) -> Result<(), WritingError> {
-        data.encode(self)
-    }
-
-    fn write_var_uint(&mut self, data: &VarUInt) -> Result<(), WritingError> {
         data.encode(self)
     }
 

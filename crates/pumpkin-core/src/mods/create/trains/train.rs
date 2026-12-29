@@ -47,7 +47,6 @@ use crate::mods::create::contraption::entity::{
 use crate::mods::create::contraption::gather;
 use crate::mods::create::logistics::inventory;
 use crate::net::ClientPlatform;
-use crate::net::bedrock::BedrockClient;
 use crate::server::Server;
 use crate::world::World;
 
@@ -842,7 +841,6 @@ impl EntityBase for CarriageContraptionEntity {
         client.enqueue_entity_spawn(&self.entity, packets);
     }
 
-    fn send_bedrock_spawn_packet(&self, _client: &BedrockClient) {}
 }
 
 #[expect(clippy::too_many_lines)]

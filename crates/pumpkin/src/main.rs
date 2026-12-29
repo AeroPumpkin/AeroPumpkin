@@ -7,7 +7,6 @@
 compile_error!("Compiling for WASI targets is not supported!");
 
 use pumpkin_data::packet::CURRENT_MC_VERSION;
-use pumpkin_world::{CURRENT_BEDROCK_MC_PROTOCOL, CURRENT_BEDROCK_MC_VERSION};
 use std::{
     backtrace::{Backtrace, BacktraceStatus},
     io::{self},
@@ -79,7 +78,7 @@ async fn main() {
     info!(
         "{}",
         TextComponent::text(format!(
-            "Starting {} {} Java Minecraft (Protocol {}) | {} Bedrock (Protocol {})",
+            "Starting {} {} Java Minecraft (Protocol {})",
             TextComponent::text("Pumpkin")
                 .color_named(NamedColor::Gold)
                 .to_pretty_console(),
@@ -89,12 +88,6 @@ async fn main() {
             TextComponent::text(CURRENT_MC_VERSION.protocol_version().to_string())
                 .color_named(NamedColor::DarkBlue)
                 .to_pretty_console(),
-            TextComponent::text(CURRENT_BEDROCK_MC_VERSION)
-                .color_named(NamedColor::Gold)
-                .to_pretty_console(),
-            TextComponent::text(CURRENT_BEDROCK_MC_PROTOCOL.to_string())
-                .color_named(NamedColor::DarkBlue)
-                .to_pretty_console()
         ))
         .to_pretty_console(),
     );
@@ -154,43 +147,17 @@ async fn main() {
             .to_pretty_console()
     );
     let advanced_config = &pumpkin_server.server.advanced_config;
-    info!(
-        "Server is now running. Connect using port: {}{}{}",
-        if advanced_config.networking.java.enabled {
-            format!(
-                "{} {}",
-                TextComponent::text("Java Edition:")
-                    .color_named(NamedColor::Yellow)
-                    .to_pretty_console(),
-                TextComponent::text(format!("{}", advanced_config.networking.java.address))
-                    .color_named(NamedColor::DarkBlue)
-                    .to_pretty_console()
-            )
-        } else {
-            TextComponent::text(String::new()).to_pretty_console()
-        },
-        if advanced_config.networking.java.enabled && advanced_config.networking.bedrock.enabled {
-            " | " // Separator if both are enabled
-        } else {
-            ""
-        },
-        if advanced_config.networking.bedrock.enabled {
-            format!(
-                "{} {}",
-                TextComponent::text("Bedrock Edition:")
-                    .color_named(NamedColor::Gold)
-                    .to_pretty_console(),
-                TextComponent::text(format!(
-                    "{}",
-                    advanced_config.networking.bedrock.nethernet.address
-                ))
+    if advanced_config.networking.java.enabled {
+        info!(
+            "Server is now running. Connect using port: {} {}",
+            TextComponent::text("Java Edition:")
+                .color_named(NamedColor::Yellow)
+                .to_pretty_console(),
+            TextComponent::text(format!("{}", advanced_config.networking.java.address))
                 .color_named(NamedColor::DarkBlue)
                 .to_pretty_console()
-            )
-        } else {
-            TextComponent::text(String::new()).to_pretty_console()
-        }
-    );
+        );
+    }
 
     pumpkin_server.start().await;
 

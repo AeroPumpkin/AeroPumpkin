@@ -1,6 +1,5 @@
 use pumpkin_data::entity::EntityStatus;
 use pumpkin_data::villager::VillagerProfession;
-use pumpkin_protocol::bedrock::server::actor_event::ActorEventID;
 
 use super::super::super::memory::{MemoryStatus, types};
 use super::super::OneShot;
@@ -28,11 +27,8 @@ pub fn create() -> OneShot {
             }
             tick.state.erase(types::POTENTIAL_JOB_SITE.id());
             tick.state.set(types::JOB_SITE, global_pos);
-            tick.world.send_entity_status(
-                tick.mob.get_entity(),
-                EntityStatus::VillagerHappy,
-                Some(ActorEventID::VillagerHappy),
-            );
+            tick.world
+                .send_entity_status(tick.mob.get_entity(), EntityStatus::VillagerHappy);
             let data = *villager
                 .villager_data
                 .lock()

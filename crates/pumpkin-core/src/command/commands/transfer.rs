@@ -1,8 +1,7 @@
 use std::sync::Arc;
 
-use pumpkin_protocol::bedrock::client::transfer::CTransfer as BedrockCTransfer;
 use pumpkin_protocol::codec::var_int::VarInt;
-use pumpkin_protocol::java::client::play::CTransfer as JavaCTransfer;
+use pumpkin_protocol::java::client::play::CTransfer;
 use pumpkin_util::PermissionLvl;
 use pumpkin_util::permission::{Permission, PermissionDefault, PermissionRegistry};
 use pumpkin_util::text::TextComponent;
@@ -40,9 +39,7 @@ fn transfer_players(
     }
 
     for p in players {
-        let bedrock_packet = BedrockCTransfer::new(hostname.to_string(), port as u16, false);
-        let java_packet = JavaCTransfer::new(hostname, VarInt(port));
-        p.try_enqueue_packet_editioned(&java_packet, &bedrock_packet);
+        p.try_send_client_packet(&CTransfer::new(hostname, VarInt(port)));
 
         info!(
             "[{}: Transferring {} to {hostname}:{port}]",

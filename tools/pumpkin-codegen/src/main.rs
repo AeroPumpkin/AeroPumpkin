@@ -28,8 +28,6 @@ use std::{
 mod advancement;
 mod attributes;
 mod banner_pattern;
-mod bedrock_biome;
-mod bedrock_creative;
 mod biome;
 mod bitsets;
 mod block;
@@ -137,8 +135,6 @@ pub fn main() {
 
     let mut build_functions: Vec<(BuilderFn, &str)> = vec![
         (advancement::build, "advancement.rs"),
-        (bedrock_biome::build, "bedrock_biome.rs"),
-        (bedrock_creative::build, "bedrock_creative.rs"),
         (packet::build, "packet.rs"),
         (screen::build, "screen.rs"),
         (particle::build, "particle.rs"),

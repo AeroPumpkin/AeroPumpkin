@@ -1,5 +1,5 @@
 use std::{
-    io::{Error, Read, Write},
+    io::{Read, Write},
     num::NonZero,
     ops::Deref,
 };
@@ -7,7 +7,6 @@ use std::{
 use crate::{
     WritingError,
     ser::{NetworkReadExt, NetworkWriteExt, ReadingError},
-    serial::{PacketRead, PacketWrite},
 };
 
 pub type VarLongType = i64;
@@ -108,55 +107,6 @@ impl Deref for VarLong {
     }
 }
 
-impl PacketRead for VarLong {
-    fn read<R: Read>(reader: &mut R) -> Result<Self, Error> {
-        let mut val: u64 = 0;
-        let mut shift = 0;
-
-        loop {
-            let byte = u8::read(reader)?;
-            // Reject encodings that set payload bits beyond bit 63 in the final byte.
-            if shift == 63 && (byte & 0x7E) != 0 {
-                return Err(Error::new(
-                    std::io::ErrorKind::InvalidData,
-                    "VarLong is too big (overflow)",
-                ));
-            }
-            val |= ((byte & 0x7F) as u64) << shift;
-
-            if (byte & 0x80) == 0 {
-                break;
-            }
-
-            shift += 7;
-            if shift >= 64 {
-                return Err(Error::new(
-                    std::io::ErrorKind::InvalidData,
-                    "VarLong is too big (overflow)",
-                ));
-            }
-        }
-
-        let decoded = ((val >> 1) as i64) ^ -((val & 1) as i64);
-
-        Ok(Self(decoded))
-    }
-}
-
-impl PacketWrite for VarLong {
-    fn write<W: Write>(&self, writer: &mut W) -> Result<(), Error> {
-        let mut val = ((self.0 << 1) ^ (self.0 >> 63)) as u64;
-
-        while val > 0x7F {
-            ((val as u8 & 0x7F) | 0x80).write(writer)?;
-            val >>= 7;
-        }
-
-        (val as u8).write(writer)?;
-        Ok(())
-    }
-}
-
 #[cfg(test)]
 mod overflow_tests {
     use super::*;
@@ -169,12 +119,5 @@ mod overflow_tests {
         let mut max_ok = vec![0xFF; 9];
         max_ok.push(0x01);
         assert_eq!(VarLong::decode(&mut &max_ok[..]).unwrap().0, -1);
-    }
-
-    #[test]
-    fn packet_read_rejects_overflowing_final_byte() {
-        let mut too_big = vec![0x80; 9];
-        too_big.push(0x02);
-        assert!(VarLong::read(&mut &too_big[..]).is_err());
     }
 }

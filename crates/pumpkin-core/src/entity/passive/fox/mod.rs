@@ -816,7 +816,7 @@ impl Mob for FoxEntity {
                     entity
                         .world
                         .load()
-                        .send_entity_status(entity, EntityStatus::FoxEat, None);
+                        .send_entity_status(entity, EntityStatus::FoxEat);
                 }
             }
 

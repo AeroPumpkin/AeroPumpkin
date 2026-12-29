@@ -141,7 +141,6 @@ impl JavaClient {
                                         crate::entity::equipment_break_status(
                                             &crate::entity::hand_equipment_slot(hand),
                                         ),
-                                        None,
                                     );
                                 }
                             }

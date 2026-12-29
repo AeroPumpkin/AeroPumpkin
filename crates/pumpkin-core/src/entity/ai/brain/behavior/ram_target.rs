@@ -111,11 +111,7 @@ impl RamTarget {
         let get_time_between_rams = self.get_time_between_rams;
         tick.defer_with_update(
             move |mob| {
-                world.send_entity_status(
-                    mob.get_entity(),
-                    EntityStatus::EndRam,
-                    None,
-                );
+                world.send_entity_status(mob.get_entity(), EntityStatus::EndRam);
             },
             move |tick, ()| finish_ram_memories(tick, get_time_between_rams),
         );
@@ -185,7 +181,7 @@ fn perform_ram_impact(
 
     if attacker_present() {
         let sound_pos = attacker.pos.load();
-        world.send_entity_status(attacker, EntityStatus::EndRam, None);
+        world.send_entity_status(attacker, EntityStatus::EndRam);
         world.play_sound_fine(
             get_impact_sound(mob),
             SoundCategory::Neutral,
@@ -222,7 +218,7 @@ fn perform_horn_break(
         );
     }
     if present() {
-        world.send_entity_status(entity, EntityStatus::EndRam, None);
+        world.send_entity_status(entity, EntityStatus::EndRam);
     }
 }
 

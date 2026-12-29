@@ -12,7 +12,6 @@ use pumpkin_inventory::crafting::recipe_provider::RecipeProvider;
 
 use crate::entity::{EntityBase, mob::Mob, player::Player, r#type::from_type};
 use crate::world::World;
-use pumpkin_protocol::bedrock::server::actor_event::ActorEventID;
 use pumpkin_util::math::vector3::Vector3;
 
 /// Vanilla `Animal.getAmbientSoundInterval`.
@@ -71,7 +70,6 @@ pub trait Animal: Mob {
         entity.world.load().send_entity_status(
             entity,
             pumpkin_data::entity::EntityStatus::InLoveHearts,
-            Some(ActorEventID::InLoveHearts),
         );
         true
     }

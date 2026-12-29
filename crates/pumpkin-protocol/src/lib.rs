@@ -2,7 +2,7 @@
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used, clippy::panic))]
 
 use std::{
-    io::{Error, Read, Write},
+    io::Write,
     pin::Pin,
     task::{Context, Poll},
 };
@@ -20,16 +20,14 @@ use ser::{ReadingError, WritingError};
 use thiserror::Error;
 use tokio::io::{AsyncRead, ReadBuf};
 
-pub use crate::packet::{MultiVersionJavaPacket, Packet};
+pub use crate::packet::MultiVersionJavaPacket;
 
-pub mod bedrock;
 pub mod codec;
 pub mod java;
 pub mod packet;
 #[cfg(feature = "query")]
 pub mod query;
 pub mod ser;
-pub mod serial;
 
 pub const MAX_PACKET_SIZE: u64 = 2_097_152;
 pub const MAX_PACKET_DATA_SIZE: usize = 8_388_608;
@@ -185,18 +183,6 @@ pub trait ClientPacket: MultiVersionJavaPacket {
 
 pub trait ServerPacket<'a>: MultiVersionJavaPacket + Sized {
     fn read(read: &mut &'a [u8], version: &JavaMinecraftVersion) -> Result<Self, ReadingError>;
-}
-
-pub trait BClientPacket: Packet {
-    fn write_packet(&self, writer: impl Write) -> Result<(), Error>;
-
-    fn serialize_packet(&self) -> Result<Bytes, Error> {
-        crate::bedrock::packet_encoder::serialize_packet(self)
-    }
-}
-
-pub trait BServerPacket: Packet + Sized {
-    fn read(read: impl Read) -> Result<Self, Error>;
 }
 
 /// Errors that can occur during packet encoding.

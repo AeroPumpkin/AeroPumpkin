@@ -8,7 +8,6 @@ use crate::{
         ServerTickEndEventData, ServerTickStartEventData, ServerboundPacket,
     },
 };
-use pumpkin_core::net::ClientPlatform;
 use pumpkin_core::plugin::server::{
     list_ping::ServerListPingEvent,
     map_initialize::MapInitializeEvent,
@@ -27,23 +26,13 @@ impl ToFromWasmEvent for PacketReceivedEvent {
             .add(self.player.clone())
             .expect("failed to add player resource");
 
-        let packet = match self.player.client.as_ref() {
-            // Typed view is 26.3
-            // for older clients only valid after the multiversion plugin ran.
-            ClientPlatform::Java(_) => generated_packets::deserialize_java_serverbound_packet(
-                self.packet_id,
-                &self.payload,
-                pumpkin_data::packet::CURRENT_MC_VERSION,
-            )
-            .map_or(ServerboundPacket::Unknown, ServerboundPacket::Java),
-            ClientPlatform::Bedrock(_) => {
-                generated_packets::deserialize_bedrock_serverbound_packet(
-                    self.packet_id,
-                    &self.payload,
-                )
-                .map_or(ServerboundPacket::Unknown, ServerboundPacket::Bedrock)
-            }
-        };
+        // Typed view is 26.3; for older clients only valid after the multiversion plugin ran.
+        let packet = generated_packets::deserialize_java_serverbound_packet(
+            self.packet_id,
+            &self.payload,
+            pumpkin_data::packet::CURRENT_MC_VERSION,
+        )
+        .map_or(ServerboundPacket::Unknown, ServerboundPacket::Java);
 
         Event::PacketReceivedEvent(PacketReceivedEventData {
             player: player_res,
@@ -82,16 +71,8 @@ impl ToFromWasmEvent for PacketSentEvent {
             .add(self.player.clone())
             .expect("failed to add player resource");
 
-        let packet = match self.player.client.as_ref() {
-            ClientPlatform::Java(_) => {
-                generated_packets::clientbound_java_any_to_wit(self.packet.as_ref())
-                    .map_or(ClientboundPacket::Unknown, ClientboundPacket::Java)
-            }
-            ClientPlatform::Bedrock(_) => {
-                generated_packets::clientbound_bedrock_any_to_wit(self.packet.as_ref())
-                    .map_or(ClientboundPacket::Unknown, ClientboundPacket::Bedrock)
-            }
-        };
+        let packet = generated_packets::clientbound_java_any_to_wit(self.packet.as_ref())
+            .map_or(ClientboundPacket::Unknown, ClientboundPacket::Java);
 
         Event::PacketSentEvent(PacketSentEventData {
             player: player_res,

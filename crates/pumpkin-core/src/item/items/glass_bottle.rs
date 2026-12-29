@@ -151,7 +151,7 @@ impl ItemBehaviour for GlassBottleItem {
         item: &mut ItemStack,
         player: &Player,
         location: BlockPos,
-        face: BlockDirection,
+        _face: BlockDirection,
         _cursor_pos: Vector3<f32>,
         block: &Block,
         _server: &Server,
@@ -180,29 +180,7 @@ impl ItemBehaviour for GlassBottleItem {
             return BlockActionResult::Success;
         }
 
-        // Bedrock's ClickBlock path calls use_on_block directly; Java sends UseItem after useOn returns PASS.
-        if player.client.bedrock().is_none() {
-            return BlockActionResult::Pass;
-        }
-        let check_pos = if block.id == BlockId::WATER {
-            location
-        } else {
-            location.offset(face.to_offset())
-        };
-        let state_id = world.get_block_state_id(&check_pos);
-        if !is_water_fluid(state_id) {
-            return BlockActionResult::Pass;
-        }
-
-        world.play_sound(
-            Sound::ItemBottleFill,
-            SoundCategory::Neutral,
-            &check_pos.to_f64(),
-        );
-        world.emit_game_event(GameEvent::FluidPickup.name(), check_pos.to_f64());
-        player.increment_stat(StatisticCategory::Used, i32::from(Item::GLASS_BOTTLE.id), 1);
-        create_filled_result(item, player, water_bottle(), true);
-        BlockActionResult::Success
+        BlockActionResult::Pass
     }
 
     fn as_any(&self) -> &dyn Any {

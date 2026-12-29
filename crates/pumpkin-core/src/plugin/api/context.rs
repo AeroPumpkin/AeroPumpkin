@@ -5,7 +5,7 @@ use std::{
 };
 
 use crate::{
-    LoggerOption, command::client_suggestions, net::ClientPlatform, plugin::PluginMetadata,
+    LoggerOption, command::client_suggestions, plugin::PluginMetadata,
     plugin_log,
 };
 use arc_swap::ArcSwap;
@@ -263,15 +263,7 @@ impl Context {
     /// - `player`: The player for which the commands will be reloaded.
     pub fn reload_commands_for(&self, player: &Arc<Player>) {
         let command_dispatcher = self.server.command_dispatcher.load();
-        if let ClientPlatform::Bedrock(_) = player.client.as_ref() {
-            client_suggestions::send_bedrock_commands_packet(
-                player,
-                &self.server,
-                &command_dispatcher,
-            );
-        } else {
-            client_suggestions::send_c_commands_packet(player, &self.server, &command_dispatcher);
-        }
+        client_suggestions::send_c_commands_packet(player, &self.server, &command_dispatcher);
     }
 
     /// Register a permission for this plugin

@@ -172,16 +172,10 @@ impl JavaClient {
                                 .lock()
                                 .unwrap_or_else(std::sync::PoisonError::into_inner) = position;
                             let progress = (speed * 10.0) as i32;
-                            player
-                                .current_block_breaking_speed
-                                .store(speed.to_bits(), Ordering::Relaxed);
                             world.set_block_breaking(
                                 entity,
                                 position,
-                                BlockBreakingProgress::Start {
-                                    stage: progress,
-                                    speed,
-                                },
+                                BlockBreakingProgress::Start { stage: progress },
                             );
                             player
                                 .current_block_destroy_stage

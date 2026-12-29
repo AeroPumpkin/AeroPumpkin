@@ -27,13 +27,6 @@ doc = false
 bench = false
 
 [[bin]]
-name = "deserialize_bedrock"
-path = "fuzz_targets/deserialize_bedrock.rs"
-test = false
-doc = false
-bench = false
-
-[[bin]]
 name = "decompress_gzip"
 path = "fuzz_targets/decompress_gzip.rs"
 test = false

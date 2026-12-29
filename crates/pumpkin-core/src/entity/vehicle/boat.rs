@@ -37,13 +37,10 @@ impl BoatEntity {
         self.left_paddle_moving.store(left, Ordering::Relaxed);
         self.right_paddle_moving.store(right, Ordering::Relaxed);
 
-        self.vehicle.entity.send_meta_data(
-            &[
-                Metadata::new(pumpkin_data::tracked_data::boat::ID_PADDLE_LEFT, left),
-                Metadata::new(pumpkin_data::tracked_data::boat::ID_PADDLE_RIGHT, right),
-            ],
-            None,
-        );
+        self.vehicle.entity.send_meta_data(&[
+            Metadata::new(pumpkin_data::tracked_data::boat::ID_PADDLE_LEFT, left),
+            Metadata::new(pumpkin_data::tracked_data::boat::ID_PADDLE_RIGHT, right),
+        ]);
     }
 
     fn send_wobble_metadata(&self) {

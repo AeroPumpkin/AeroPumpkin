@@ -13,9 +13,9 @@ use crate::{
     gui::{from_wit_screen, to_wit_screen},
     pumpkin::plugin::{
         event::{
-            AsyncPlayerChatEventData, AsyncPlayerPreLoginEventData, BedrockFormResponseEventData,
-            Event, InteractAction as WasmInteractAction, InventoryClickEventData,
-            InventoryCloseEventData, PlayerAdvancementDoneEventData, PlayerAnimationEventData,
+            AsyncPlayerChatEventData, AsyncPlayerPreLoginEventData, Event,
+            InteractAction as WasmInteractAction, InventoryClickEventData, InventoryCloseEventData,
+            PlayerAdvancementDoneEventData, PlayerAnimationEventData,
             PlayerArmorStandManipulateEventData, PlayerBedEnterEventData, PlayerBedLeaveEventData,
             PlayerBucketEmptyEventData, PlayerBucketEntityEventData, PlayerBucketFillEventData,
             PlayerChangeWorldEventData, PlayerChangedMainHandEventData,
@@ -52,7 +52,6 @@ use bytes::Bytes;
 use pumpkin_core::plugin::player::{
     async_player_chat::AsyncPlayerChatEvent,
     async_player_pre_login::AsyncPlayerPreLoginEvent,
-    bedrock_form_response::BedrockFormResponseEvent,
     changed_main_hand::PlayerChangedMainHandEvent,
     egg_throw::PlayerEggThrowEvent,
     exp_change::PlayerExpChangeEvent,
@@ -854,31 +853,6 @@ impl ToFromWasmEvent for PlayerToggleSprintEvent {
                 player: consume_player(state, &data.player),
                 is_sprinting: data.is_sprinting,
                 cancelled: data.cancelled,
-            },
-            _ => panic!("unexpected event type"),
-        }
-    }
-}
-
-impl ToFromWasmEvent for BedrockFormResponseEvent {
-    fn to_wasm_event(&self, state: &mut PluginHostState) -> Event {
-        let player = state
-            .add(self.player.clone())
-            .expect("failed to add player resource");
-
-        Event::BedrockFormResponseEvent(BedrockFormResponseEventData {
-            player,
-            form_id: self.form_id,
-            response_data: self.response_data.clone(),
-        })
-    }
-
-    fn from_wasm_event(event: Event, state: &mut PluginHostState) -> Self {
-        match event {
-            Event::BedrockFormResponseEvent(data) => Self {
-                player: consume_player(state, &data.player),
-                form_id: data.form_id,
-                response_data: data.response_data,
             },
             _ => panic!("unexpected event type"),
         }

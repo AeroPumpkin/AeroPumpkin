@@ -27,7 +27,7 @@ impl JavaClient {
             return false;
         }
         // Sync position with tracking players only.
-        world.send_to_tracking_players_editioned(
+        world.send_to_tracking_players(
             entity,
             &CTeleportEntity::new(
                 entity_id.into(),
@@ -38,12 +38,6 @@ impl JavaClient {
                 &[],
                 on_ground,
             ),
-            &bedrock_move_player_packet(entity, pos, CMovePlayer::MODE_TELEPORT, on_ground),
-        );
-        // Bedrock ignores head yaw on teleport -> follow-up normal move re-asserts.
-        world.send_to_tracking_players_bedrock(
-            entity,
-            &bedrock_move_player_packet(entity, pos, CMovePlayer::MODE_NORMAL, on_ground),
         );
         true
     }
@@ -134,7 +128,7 @@ impl JavaClient {
                 // TODO: Warn when player moves to quickly
                 if !Self::sync_position(player, world, entity, pos, last_pos, packet.collision & FLAG_ON_GROUND != 0) {
                     // Send the new position to tracking players only.
-                    world.send_to_tracking_players_editioned(
+                    world.send_to_tracking_players(
                         entity,
                         &CUpdateEntityPos::new(
                             player.entity_id().into(),
@@ -143,12 +137,6 @@ impl JavaClient {
                                 pos.y.mul_add(4096.0, -(last_pos.y * 4096.0)) as i16,
                                 pos.z.mul_add(4096.0, -(last_pos.z * 4096.0)) as i16,
                             ),
-                            packet.collision & FLAG_ON_GROUND != 0,
-                        ),
-                        &bedrock_move_player_packet(
-                            entity,
-                            pos,
-                            CMovePlayer::MODE_NORMAL,
                             packet.collision & FLAG_ON_GROUND != 0,
                         ),
                     );
@@ -293,7 +281,7 @@ impl JavaClient {
                     (packet.collision & FLAG_ON_GROUND) != 0,
                 ) {
                     // Send the new position to tracking players only.
-                    world.send_to_tracking_players_editioned(
+                    world.send_to_tracking_players(
                         entity,
                         &CUpdateEntityPosRot::new(
                             entity_id.into(),
@@ -304,12 +292,6 @@ impl JavaClient {
                             ),
                             yaw as u8,
                             pitch as u8,
-                            (packet.collision & FLAG_ON_GROUND) != 0,
-                        ),
-                        &bedrock_move_player_packet(
-                            entity,
-                            pos,
-                            CMovePlayer::MODE_NORMAL,
                             (packet.collision & FLAG_ON_GROUND) != 0,
                         ),
                     );

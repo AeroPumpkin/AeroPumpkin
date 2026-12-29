@@ -1,6 +1,6 @@
 use crate::{
     entity::player::ChatMode,
-    net::{bedrock::BedrockClient, java::JavaClient},
+    net::java::JavaClient,
     server::Server,
 };
 use arc_swap::ArcSwap;
@@ -16,11 +16,11 @@ use std::{
 };
 
 use pumpkin_data::translation;
-use pumpkin_protocol::{BClientPacket, ClientPacket, Property};
+use pumpkin_protocol::Property;
 use pumpkin_util::{
     Hand, ProfileAction,
     text::TextComponent,
-    version::{BedrockMinecraftVersion, JavaMinecraftVersion},
+    version::JavaMinecraftVersion,
 };
 use serde::{Deserialize, Deserializer};
 use sha1::Digest;
@@ -30,7 +30,6 @@ use tokio::task::JoinHandle;
 use thiserror::Error;
 use uuid::Uuid;
 pub mod authentication;
-pub mod bedrock;
 pub mod chat;
 pub mod chunk_sender;
 pub use chunk_sender::ChunkSender;
@@ -133,90 +132,55 @@ pub fn decrement_pending_bytes(pending_bytes: &AtomicUsize, bytes: usize) {
     });
 }
 
-/// This is just a Wrapper for both Java & Bedrock connections
-#[expect(clippy::large_enum_variant)]
+/// Wrapper for a Java Edition client connection.
 pub enum ClientPlatform {
     Java(JavaClient),
-    Bedrock(Arc<BedrockClient>),
 }
 
 impl ClientPlatform {
-    pub fn address(&self) -> SocketAddr {
-        match self {
-            Self::Java(java) => java.address,
-            Self::Bedrock(bedrock) => bedrock.address,
-        }
+    pub const fn address(&self) -> SocketAddr {
+        let Self::Java(java) = self;
+        java.address
     }
 
     pub fn clear_player(&self) {
-        match self {
-            Self::Java(java) => java.clear_player(),
-            Self::Bedrock(bedrock) => bedrock.clear_player(),
-        }
+        let Self::Java(java) = self;
+        java.clear_player();
     }
 
-    /// This function should only be used where you know that the client is bedrock!
-    #[inline]
-    #[must_use]
-    pub const fn bedrock(&self) -> Option<&Arc<BedrockClient>> {
-        if let Self::Bedrock(client) = self {
-            return Some(client);
-        }
-        None
-    }
-
-    /// This function should only be used where you know that the client is java!
+    /// Returns the underlying Java client.
     #[inline]
     #[must_use]
     pub const fn java(&self) -> Option<&JavaClient> {
-        if let Self::Java(client) = self {
-            return Some(client);
-        }
-        None
+        let Self::Java(client) = self;
+        Some(client)
     }
 
     #[must_use]
     pub fn closed(&self) -> bool {
-        match self {
-            Self::Java(java) => java.is_closed(),
-            Self::Bedrock(bedrock) => bedrock.is_closed(),
-        }
+        let Self::Java(java) = self;
+        java.is_closed()
     }
 
     pub fn java_version(&self) -> JavaMinecraftVersion {
-        match self {
-            Self::Java(java) => java.version.load(),
-            Self::Bedrock(_) => JavaMinecraftVersion::Unknown,
-        }
-    }
-
-    pub fn bedrock_version(&self) -> BedrockMinecraftVersion {
-        match self {
-            Self::Java(_) => BedrockMinecraftVersion::Unknown,
-            Self::Bedrock(bedrock) => bedrock.version.load(),
-        }
+        let Self::Java(java) = self;
+        java.version.load()
     }
 
     #[must_use]
     pub fn pending_bytes(&self) -> usize {
-        match self {
-            Self::Java(java) => java.pending_bytes.load(Ordering::Relaxed),
-            Self::Bedrock(bedrock) => bedrock.pending_bytes.load(Ordering::Relaxed),
-        }
+        let Self::Java(java) = self;
+        java.pending_bytes.load(Ordering::Relaxed)
     }
 
     pub fn try_enqueue_packet_data(&self, packet_data: Bytes) {
-        match self {
-            Self::Java(java) => java.try_enqueue_packet_data(packet_data),
-            Self::Bedrock(bedrock) => bedrock.try_enqueue_packet_data(packet_data),
-        }
+        let Self::Java(java) = self;
+        java.try_enqueue_packet_data(packet_data);
     }
 
     pub async fn await_close_interrupt(&self) {
-        match self {
-            Self::Java(java) => java.await_close_interrupt().await,
-            Self::Bedrock(bedrock) => bedrock.await_close_interrupt().await,
-        }
+        let Self::Java(java) = self;
+        java.await_close_interrupt().await;
     }
 
     pub fn spawn_task<F>(&self, task: F) -> Option<JoinHandle<F::Output>>
@@ -224,62 +188,18 @@ impl ClientPlatform {
         F: Future + Send + 'static,
         F::Output: Send + 'static,
     {
-        match self {
-            Self::Java(java) => java.spawn_task(task),
-            Self::Bedrock(bedrock) => bedrock.spawn_task(task),
-        }
-    }
-
-    pub async fn enqueue_packet_editioned<J: ClientPacket, B: BClientPacket>(
-        &self,
-        je_packet: &J,
-        be_packet: &B,
-    ) {
-        match self {
-            Self::Java(java) => {
-                if let Ok(data) = java.serialize_packet(je_packet) {
-                    java.enqueue_packet(data).await;
-                }
-            }
-            Self::Bedrock(bedrock) => {
-                if let Ok(data) = bedrock.serialize_packet(be_packet) {
-                    bedrock.enqueue_packet(data).await;
-                }
-            }
-        }
-    }
-
-    pub fn try_enqueue_packet_editioned<J: ClientPacket, B: BClientPacket>(
-        &self,
-        je_packet: &J,
-        be_packet: &B,
-    ) {
-        match self {
-            Self::Java(java) => {
-                if let Ok(data) = java.serialize_packet(je_packet) {
-                    java.try_enqueue_packet(data);
-                }
-            }
-            Self::Bedrock(bedrock) => {
-                if let Ok(data) = bedrock.serialize_packet(be_packet) {
-                    bedrock.try_enqueue_packet(data);
-                }
-            }
-        }
+        let Self::Java(java) = self;
+        java.spawn_task(task)
     }
 
     pub async fn enqueue_packet(&self, packet_data: Bytes) {
-        match self {
-            Self::Java(java) => java.enqueue_packet(packet_data).await,
-            Self::Bedrock(bedrock) => bedrock.enqueue_packet(packet_data).await,
-        }
+        let Self::Java(java) = self;
+        java.enqueue_packet(packet_data).await;
     }
 
     pub fn try_enqueue_packet(&self, packet_data: Bytes) {
-        match self {
-            Self::Java(java) => java.try_enqueue_packet(packet_data),
-            Self::Bedrock(bedrock) => bedrock.try_enqueue_packet(packet_data),
-        }
+        let Self::Java(java) = self;
+        java.try_enqueue_packet(packet_data);
     }
 
     pub fn try_enqueue_spawn_packet(&self, entity: &Arc<dyn crate::entity::EntityBase>) {
@@ -287,61 +207,32 @@ impl ClientPlatform {
     }
 
     pub fn enqueue_spawn_packet(&self, entity: &Arc<dyn crate::entity::EntityBase>) {
-        match self {
-            Self::Java(java) => entity.send_java_spawn_packet(java),
-            Self::Bedrock(bedrock) => entity.send_bedrock_spawn_packet(bedrock),
-        }
+        let Self::Java(java) = self;
+        entity.send_java_spawn_packet(java);
     }
 
     pub async fn send_chunks(&self, chunks: &[SyncChunk]) {
-        match self {
-            Self::Java(java) => java.send_chunks(chunks).await,
-            Self::Bedrock(bedrock) => bedrock.send_chunks(chunks).await,
-        }
+        let Self::Java(java) = self;
+        java.send_chunks(chunks).await;
     }
 
     pub async fn send_packet_now(&self, packet_data: Bytes) {
-        match self {
-            Self::Java(java) => java.send_packet_now(packet_data).await,
-            Self::Bedrock(bedrock) => bedrock.send_game_packet(packet_data).await,
-        }
-    }
-
-    pub async fn send_packet_now_editioned<J: ClientPacket, B: BClientPacket>(
-        &self,
-        je_packet: &J,
-        be_packet: &B,
-    ) {
-        match self {
-            Self::Java(java) => {
-                if let Ok(data) = java.serialize_packet(je_packet) {
-                    java.send_packet_now(data).await;
-                }
-            }
-            Self::Bedrock(bedrock) => {
-                if let Ok(data) = bedrock.serialize_packet(be_packet) {
-                    bedrock.send_game_packet(data).await;
-                }
-            }
-        }
+        let Self::Java(java) = self;
+        java.send_packet_now(packet_data).await;
     }
 
     pub async fn send_packet_now_data(&self, data: Bytes) {
         self.send_packet_now(data).await;
     }
 
-    pub fn try_kick(&self, reason: DisconnectReason, message: &TextComponent) {
-        match self {
-            Self::Java(java) => java.try_kick(message),
-            Self::Bedrock(bedrock) => bedrock.try_kick(reason, message.clone().get_text()),
-        }
+    pub fn try_kick(&self, _reason: DisconnectReason, message: &TextComponent) {
+        let Self::Java(java) = self;
+        java.try_kick(message);
     }
 
-    pub async fn kick(&self, reason: DisconnectReason, message: TextComponent) {
-        match self {
-            Self::Java(java) => java.kick(message).await,
-            Self::Bedrock(bedrock) => bedrock.kick(reason, message.get_text()).await,
-        }
+    pub async fn kick(&self, _reason: DisconnectReason, message: TextComponent) {
+        let Self::Java(java) = self;
+        java.kick(message).await;
     }
 }
 

@@ -111,18 +111,10 @@ impl BreathManager {
     pub fn send_air_supply(&self, player: &Player) {
         let air = self.air_supply.load(Ordering::Relaxed).clamp(0, MAX_AIR);
 
-        let mut bedrock_meta =
-            pumpkin_protocol::bedrock::client::set_actor_data::SyncedActorDataList::new();
-        bedrock_meta.set(
-            pumpkin_protocol::bedrock::client::set_actor_data::entity_data_key::AIR_SUPPLY,
-            pumpkin_protocol::bedrock::client::set_actor_data::MetadataValue::Short(air as i16),
-        );
-
         player.get_entity().set_synced_data(
             pumpkin_data::tracked_data::entity::DATA_AIR_SUPPLY_ID,
             VarInt(air),
         );
-        player.get_entity().send_bedrock_actor_data(&bedrock_meta);
     }
 
     pub fn reset(&self, player: &Player) {

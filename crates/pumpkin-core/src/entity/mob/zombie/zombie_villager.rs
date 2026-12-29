@@ -16,7 +16,6 @@ use pumpkin_data::tracked_data;
 use pumpkin_data::villager::{VillagerProfession, VillagerType};
 use pumpkin_data::world::WorldEvent;
 use pumpkin_nbt::compound::NbtCompound;
-use pumpkin_protocol::bedrock::server::ActorEventID;
 use pumpkin_util::math::position::BlockPos;
 use rand::RngExt;
 use uuid::Uuid;
@@ -210,11 +209,10 @@ impl ZombieVillagerEntity {
             show_icon: true,
             blend: false,
         });
-        entity.world.load().send_entity_status(
-            entity,
-            EntityStatus::ZombieConverting,
-            Some(ActorEventID::ZombieConverting),
-        );
+        entity
+            .world
+            .load()
+            .send_entity_status(entity, EntityStatus::ZombieConverting);
     }
 
     /// Iron bars and beds nearby speed the cure up.

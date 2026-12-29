@@ -3,7 +3,6 @@ use std::cell::RefCell;
 use pumpkin_data::dimension::Dimension;
 use pumpkin_data::entity::EntityStatus;
 use pumpkin_data::poi_type::PoiType;
-use pumpkin_protocol::bedrock::server::actor_event::ActorEventID;
 use pumpkin_util::math::position::BlockPos;
 use pumpkin_world::poi::Occupancy;
 use rand::{Rng, RngExt};
@@ -25,7 +24,7 @@ pub fn create(
     memory_to_validate: MemoryModuleType<GlobalPos>,
     memory_to_acquire: MemoryModuleType<GlobalPos>,
     only_if_adult: bool,
-    on_poi_acquisition_event: Option<fn() -> (EntityStatus, ActorEventID)>,
+    on_poi_acquisition_event: Option<fn() -> EntityStatus>,
     valid_poi: fn(&World, BlockPos) -> bool,
 ) -> OneShot {
     let mut next_scheduled_start = 0i64;
@@ -107,9 +106,8 @@ pub fn create(
                         .set(memory_to_acquire, GlobalPos::new(dimension, target_pos));
                 }
                 if let Some(event) = on_poi_acquisition_event {
-                    let (status, bedrock_status) = event();
-                    tick.world
-                        .send_entity_status(tick.mob.get_entity(), status, Some(bedrock_status));
+                    let status = event();
+                    tick.world.send_entity_status(tick.mob.get_entity(), status);
                 }
                 batch_cache.clear();
             }

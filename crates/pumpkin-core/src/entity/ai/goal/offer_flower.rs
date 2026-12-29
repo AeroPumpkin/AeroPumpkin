@@ -90,7 +90,7 @@ impl Goal for OfferFlowerGoal {
         } else {
             let entity = mob.get_entity();
             let world = entity.world.load();
-            world.send_entity_status(entity, EntityStatus::OfferFlower, None);
+            world.send_entity_status(entity, EntityStatus::OfferFlower);
         }
     }
 
@@ -100,7 +100,7 @@ impl Goal for OfferFlowerGoal {
         } else {
             let entity = mob.get_entity();
             let world = entity.world.load();
-            world.send_entity_status(entity, EntityStatus::StopOfferFlower, None);
+            world.send_entity_status(entity, EntityStatus::StopOfferFlower);
         }
 
         self.target_entity_id = None;

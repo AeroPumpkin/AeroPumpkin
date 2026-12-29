@@ -82,9 +82,6 @@ pub struct Server {
 
     /// Handles cryptographic keys for secure communication.
     key_store: OnceCell<Arc<KeyStore>>,
-    /// Bedrock OIDC provider keys, fetched on startup for 1.26.10+ token validation.
-    pub bedrock_oidc_keys: Arc<OnceCell<(String, pumpkin_auth::jwt::Jwks)>>,
-    /// Cached Bedrock server private key (process-lifetime). Generated on first Bedrock login and reused.
     /// Manages server status information.
     listing: std::sync::Mutex<CachedStatus>,
     /// Saves server branding information.
@@ -298,7 +295,6 @@ impl Server {
             block_registry: block_registry.clone(),
             item_registry: super::item::items::default_registry(),
             key_store: OnceCell::new(),
-            bedrock_oidc_keys: Arc::new(OnceCell::new()),
             listing,
             branding: CachedBranding::new(),
             bossbars: std::sync::Mutex::new(CustomBossbars::new()),
@@ -352,39 +348,6 @@ impl Server {
                         Vec::new()
                     });
                 server_clone.mojang_public_keys.store(Arc::new(keys));
-            });
-        }
-
-        if server.advanced_config.networking.bedrock.online_mode
-            && server
-                .advanced_config
-                .networking
-                .bedrock
-                .authentication
-                .enabled
-        {
-            let server_clone = server.clone();
-            server.spawn_task(async move {
-                let auth = server_clone
-                    .advanced_config
-                    .networking
-                    .bedrock
-                    .authentication
-                    .clone();
-                let keys = match pumpkin_auth::jwt::fetch_oidc_jwks(
-                    auth.url.as_deref(),
-                    auth.connect_timeout,
-                    auth.read_timeout,
-                )
-                .await
-                {
-                    Ok(keys) => keys,
-                    Err(error) => {
-                        error!("Failed to fetch Bedrock OIDC keys: {error}");
-                        (String::new(), pumpkin_auth::jwt::Jwks { keys: Vec::new() })
-                    }
-                };
-                let _ = server_clone.bedrock_oidc_keys.set(keys);
             });
         }
 
@@ -911,12 +874,7 @@ impl Server {
 
         for world in self.worlds.load().iter() {
             world.set_difficulty(new_difficulty);
-            world.broadcast_editioned(
-                &CChangeDifficulty::new(new_difficulty as u8, locked),
-                &pumpkin_protocol::bedrock::client::CSetDifficulty {
-                    difficulty: (new_difficulty as u32).into(),
-                },
-            );
+            world.broadcast_packet_all(&CChangeDifficulty::new(new_difficulty as u8, locked));
         }
     }
 
@@ -929,12 +887,7 @@ impl Server {
         self.level_info.store(Arc::new(new_info));
 
         for world in self.worlds.load().iter() {
-            world.broadcast_editioned(
-                &CChangeDifficulty::new(difficulty as u8, locked),
-                &pumpkin_protocol::bedrock::client::CSetDifficulty {
-                    difficulty: (difficulty as u32).into(),
-                },
-            );
+            world.broadcast_packet_all(&CChangeDifficulty::new(difficulty as u8, locked));
         }
     }
 

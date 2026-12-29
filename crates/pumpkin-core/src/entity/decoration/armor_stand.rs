@@ -389,7 +389,7 @@ impl EntityBase for ArmorStandEntity {
             .query_gametime();
 
         if time - self.last_hit_time.load(Ordering::Relaxed) > 5 && !always_kills {
-            world.send_entity_status(entity, EntityStatus::ArmorstandWobble, None);
+            world.send_entity_status(entity, EntityStatus::ArmorstandWobble);
             world.play_sound(
                 Sound::EntityArmorStandHit,
                 SoundCategory::Neutral,

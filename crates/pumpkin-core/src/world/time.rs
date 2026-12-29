@@ -1,4 +1,4 @@
-use pumpkin_protocol::{bedrock::client::set_time::CSetTime, java::client::play::CUpdateTime};
+use pumpkin_protocol::java::client::play::CUpdateTime;
 
 use super::World;
 
@@ -126,10 +126,13 @@ impl LevelTime {
 
         let (total_ticks, partial_tick, rate) = self.pack_network_state(advance_time);
 
-        world.broadcast_editioned(
-            &CUpdateTime::new_clock(self.world_age, 0, total_ticks, partial_tick, rate),
-            &CSetTime::new(self.time_of_day as _), // TODO do we need to tell bedrock that time is frozen?
-        );
+        world.broadcast_packet_all(&CUpdateTime::new_clock(
+            self.world_age,
+            0,
+            total_ticks,
+            partial_tick,
+            rate,
+        ));
     }
 
     /// Periodic `CUpdateTime` sync sent before `LevelTime::tick`.
@@ -164,8 +167,7 @@ impl LevelTime {
                 } else {
                     CUpdateTime::new_clock(self.world_age, 0, total_ticks, partial_tick, rate)
                 };
-                let bedrock = CSetTime::new(player.client_time_of_day(level_time.time_of_day) as _);
-                player.client.try_enqueue_packet_editioned(&java, &bedrock);
+                player.try_send_client_packet(&java);
             }
         }
     }

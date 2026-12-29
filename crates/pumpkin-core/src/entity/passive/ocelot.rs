@@ -9,7 +9,6 @@ use pumpkin_data::item_stack::ItemStack;
 use pumpkin_data::sound::Sound;
 use pumpkin_data::tag::{self, Taggable};
 use pumpkin_nbt::compound::NbtCompound;
-use pumpkin_protocol::bedrock::server::actor_event::ActorEventID;
 use rand::RngExt;
 
 use crate::entity::{
@@ -203,17 +202,15 @@ impl Mob for OcelotEntity {
 
             if self.get_random().random_range(0..3) == 0 {
                 self.set_trusting(true);
-                self.get_entity().world.load().send_entity_status(
-                    self.get_entity(),
-                    EntityStatus::TrustingSucceeded,
-                    Some(ActorEventID::TamingSucceeded),
-                );
+                self.get_entity()
+                    .world
+                    .load()
+                    .send_entity_status(self.get_entity(), EntityStatus::TrustingSucceeded);
             } else {
-                self.get_entity().world.load().send_entity_status(
-                    self.get_entity(),
-                    EntityStatus::TrustingFailed,
-                    Some(ActorEventID::TamingFailed),
-                );
+                self.get_entity()
+                    .world
+                    .load()
+                    .send_entity_status(self.get_entity(), EntityStatus::TrustingFailed);
             }
 
             return true;

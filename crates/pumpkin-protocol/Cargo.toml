@@ -13,7 +13,7 @@ query = []
 
 [dependencies]
 pumpkin-nbt.workspace = true
-pumpkin-data = { workspace = true, features = ["default", "bedrock_creative", "bedrock_biome"] }
+pumpkin-data = { workspace = true, features = ["default"] }
 pumpkin-macros.workspace = true
 pumpkin-util.workspace = true
 serde = { workspace = true, features = ["derive"] }
@@ -30,7 +30,7 @@ aes.workspace = true
 cfb8.workspace = true
 
 # compression
-async-compression = { workspace = true, features = ["tokio", "zlib", "deflate"] }
+async-compression = { workspace = true, features = ["tokio", "zlib"] }
 flate2.workspace = true
 
 bitflags.workspace = true

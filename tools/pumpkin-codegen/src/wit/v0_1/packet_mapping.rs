@@ -15,10 +15,8 @@ pub fn build_java_mapping() -> String {
     output.push_str("use pumpkin_protocol::codec::var_int::VarInt;\n");
     output.push_str("use pumpkin_util::version::JavaMinecraftVersion;\n");
     output.push_str("use bytes::Bytes;\n");
-    output.push_str("use std::io::Cursor;\n");
     output.push_str("use std::any::Any;\n");
-    output.push_str("use pumpkin_protocol::packet::MultiVersionJavaPacket;\n");
-    output.push_str("use pumpkin_protocol::packet::Packet;\n\n");
+    output.push_str("use pumpkin_protocol::packet::MultiVersionJavaPacket;\n\n");
 
     output.push_str("#[must_use]\n");
     output.push_str("pub fn serialize_java_packet(packet: &ClientboundPacket, version: JavaMinecraftVersion) -> Option<Bytes> {\n");
@@ -35,7 +33,6 @@ pub fn build_java_mapping() -> String {
             "java_packet",
             "ClientboundPacket",
             &format!("pumpkin_protocol::java::client::{}", state),
-            false,
             MappingMode::Serialize,
         );
     }
@@ -56,7 +53,6 @@ pub fn build_java_mapping() -> String {
             "java_packet",
             "ServerboundPacket",
             &format!("pumpkin_protocol::java::server::{}", state),
-            false,
             MappingMode::Deserialize,
         );
     }
@@ -77,7 +73,6 @@ pub fn build_java_mapping() -> String {
             "java_packet",
             "ClientboundPacket",
             &format!("pumpkin_protocol::java::client::{}", state),
-            false,
             MappingMode::ToWit,
         );
     }
@@ -94,88 +89,9 @@ pub fn build_java_mapping() -> String {
             "java_packet",
             "ClientboundPacket",
             &format!("pumpkin_protocol::java::client::{}", state),
-            false,
             MappingMode::Downcast,
         );
     }
-    output.push_str("    None\n");
-    output.push_str("}\n\n");
-
-    output
-}
-
-pub fn build_bedrock_mapping() -> String {
-    let mut output = String::new();
-    output.push_str("\nuse crate::pumpkin::plugin::bedrock_packets::{ClientboundPacket as BClientboundPacket, ServerboundPacket as BServerboundPacket};\n\n");
-    output.push_str("#[must_use]\n");
-    output.push_str(
-        "pub fn serialize_bedrock_packet(packet: &BClientboundPacket) -> Option<Bytes> {\n",
-    );
-    output.push_str("    match packet {\n");
-
-    process_packets(
-        "../../crates/pumpkin-protocol/src/bedrock/client",
-        "",
-        &mut output,
-        "packet",
-        "BClientboundPacket",
-        "pumpkin_protocol::bedrock::client",
-        true,
-        MappingMode::Serialize,
-    );
-
-    output.push_str("        _ => None,\n");
-    output.push_str("    }\n");
-    output.push_str("}\n\n");
-
-    output.push_str("#[must_use]\n");
-    output.push_str("pub fn deserialize_bedrock_serverbound_packet(id: i32, payload: &[u8]) -> Option<BServerboundPacket> {\n");
-    output.push_str("    match id {\n");
-
-    process_packets(
-        "../../crates/pumpkin-protocol/src/bedrock/server",
-        "",
-        &mut output,
-        "packet",
-        "BServerboundPacket",
-        "pumpkin_protocol::bedrock::server",
-        true,
-        MappingMode::Deserialize,
-    );
-
-    output.push_str("        _ => None,\n");
-    output.push_str("    }\n");
-    output.push_str("}\n\n");
-
-    output.push_str("pub trait ToWitClientboundBedrock {\n");
-    output.push_str("    fn to_wit(&self) -> BClientboundPacket;\n");
-    output.push_str("}\n\n");
-
-    process_packets(
-        "../../crates/pumpkin-protocol/src/bedrock/client",
-        "",
-        &mut output,
-        "packet",
-        "BClientboundPacket",
-        "pumpkin_protocol::bedrock::client",
-        true,
-        MappingMode::ToWit,
-    );
-
-    output.push_str("#[must_use]\n");
-    output.push_str(
-        "pub fn clientbound_bedrock_any_to_wit(any: &dyn Any) -> Option<BClientboundPacket> {\n",
-    );
-    process_packets(
-        "../../crates/pumpkin-protocol/src/bedrock/client",
-        "",
-        &mut output,
-        "packet",
-        "BClientboundPacket",
-        "pumpkin_protocol::bedrock::client",
-        true,
-        MappingMode::Downcast,
-    );
     output.push_str("    None\n");
     output.push_str("}\n\n");
 
@@ -551,7 +467,6 @@ fn process_packets(
     attr_name: &str,
     variant_prefix: &str,
     rust_path_prefix: &str,
-    skip_raknet: bool,
     mode: MappingMode,
 ) {
     let paths = fs::read_dir(dir).expect("Failed to read packet directory");
@@ -562,9 +477,6 @@ fn process_packets(
 
     for path in sorted_paths {
         if path.is_dir() {
-            if skip_raknet && path.file_name().unwrap() == "raknet" {
-                continue;
-            }
             process_packets(
                 path.to_str().unwrap(),
                 state,
@@ -572,7 +484,6 @@ fn process_packets(
                 attr_name,
                 variant_prefix,
                 rust_path_prefix,
-                skip_raknet,
                 mode,
             );
             continue;
@@ -740,7 +651,7 @@ fn process_struct(
 fn emit_struct_output(
     output: &mut String,
     mode: MappingMode,
-    attr_name: &str,
+    _attr_name: &str,
     variant_prefix: &str,
     rust_path_prefix: &str,
     struct_name: &str,
@@ -749,11 +660,7 @@ fn emit_struct_output(
     prep_code: &str,
     field_inits: &str,
 ) {
-    let packet_ns = if rust_path_prefix.contains("java") {
-        "java_packets"
-    } else {
-        "bedrock_packets"
-    };
+    let packet_ns = "java_packets";
 
     match mode {
         MappingMode::Serialize => {
@@ -769,11 +676,7 @@ fn emit_struct_output(
             output.push_str(field_inits);
             output.push_str("            };\n");
             output.push_str("            let mut buf = Vec::new();\n");
-            if attr_name == "java_packet" {
-                output.push_str("            pumpkin_core::net::java::JavaClient::write_packet_for_version(&p, version, &mut buf).unwrap();\n");
-            } else {
-                output.push_str("            pumpkin_core::net::bedrock::BedrockClient::write_raw_packet(&p, &mut buf).unwrap();\n");
-            }
+            output.push_str("            pumpkin_core::net::java::JavaClient::write_packet_for_version(&p, version, &mut buf).unwrap();\n");
             output.push_str("            Some(buf.into())\n");
             output.push_str("        }\n");
         }
@@ -781,27 +684,15 @@ fn emit_struct_output(
             if rust_path_prefix.contains("client") {
                 return;
             }
-            if rust_path_prefix.contains("java") {
-                output.push_str(&format!(
-                    "        id if id == {}::{}::to_id(version) => {{\n",
-                    rust_path_prefix, struct_name
-                ));
-                output.push_str("            use pumpkin_protocol::ServerPacket;\n");
-                output.push_str(&format!(
-                    "            let p = <{}::{} as pumpkin_protocol::ServerPacket>::read(&mut payload, &version).ok()?;\n",
-                    rust_path_prefix, struct_name
-                ));
-            } else {
-                output.push_str(&format!(
-                    "        id if id == <{}::{} as pumpkin_protocol::Packet>::PACKET_ID as i32 => {{\n",
-                    rust_path_prefix, struct_name
-                ));
-                output.push_str("            use pumpkin_protocol::BServerPacket;\n");
-                output.push_str(&format!(
-                    "            let p = <{}::{} as pumpkin_protocol::BServerPacket>::read(&mut Cursor::new(payload)).ok()?;\n",
-                    rust_path_prefix, struct_name
-                ));
-            }
+            output.push_str(&format!(
+                "        id if id == {}::{}::to_id(version) => {{\n",
+                rust_path_prefix, struct_name
+            ));
+            output.push_str("            use pumpkin_protocol::ServerPacket;\n");
+            output.push_str(&format!(
+                "            let p = <{}::{} as pumpkin_protocol::ServerPacket>::read(&mut payload, &version).ok()?;\n",
+                rust_path_prefix, struct_name
+            ));
             output.push_str(prep_code);
             output.push_str(&format!(
                 "            Some({}::{}(crate::pumpkin::plugin::{}::{} {{\n",
@@ -812,21 +703,11 @@ fn emit_struct_output(
             output.push_str("        }\n");
         }
         MappingMode::ToWit => {
-            let side = if rust_path_prefix.contains("java") {
-                "Java"
-            } else {
-                "Bedrock"
-            };
-            let wit_type = if rust_path_prefix.contains("java") {
-                "ClientboundPacket"
-            } else {
-                "BClientboundPacket"
-            };
             output.push_str(&format!(
-                "impl ToWitClientbound{} for {}::{} {{\n",
-                side, rust_path_prefix, struct_name_with_lt
+                "impl ToWitClientboundJava for {}::{} {{\n",
+                rust_path_prefix, struct_name_with_lt
             ));
-            output.push_str(&format!("    fn to_wit(&self) -> {} {{\n", wit_type));
+            output.push_str("    fn to_wit(&self) -> ClientboundPacket {\n");
             output.push_str(prep_code);
             output.push_str(&format!(
                 "        {}::{}(crate::pumpkin::plugin::{}::{} {{\n",
@@ -852,7 +733,7 @@ fn process_enum(
     e: syn::ItemEnum,
     state: &str,
     output: &mut String,
-    attr_name: &str,
+    _attr_name: &str,
     variant_prefix: &str,
     rust_path_prefix: &str,
     mode: MappingMode,
@@ -871,11 +752,7 @@ fn process_enum(
     } else {
         enum_name.clone()
     };
-    let packet_ns = if rust_path_prefix.contains("java") {
-        "java_packets"
-    } else {
-        "bedrock_packets"
-    };
+    let packet_ns = "java_packets";
     let wit_ns = format!("crate::pumpkin::plugin::{}::{}", packet_ns, enum_name);
 
     match mode {
@@ -896,11 +773,7 @@ fn process_enum(
             }
             output.push_str("            };\n");
             output.push_str("            let mut buf = Vec::new();\n");
-            if attr_name == "java_packet" {
-                output.push_str("            pumpkin_core::net::java::JavaClient::write_packet_for_version(&p, version, &mut buf).unwrap();\n");
-            } else {
-                output.push_str("            pumpkin_core::net::bedrock::BedrockClient::write_raw_packet(&p, &mut buf).unwrap();\n");
-            }
+            output.push_str("            pumpkin_core::net::java::JavaClient::write_packet_for_version(&p, version, &mut buf).unwrap();\n");
             output.push_str("            Some(buf.into())\n");
             output.push_str("        }\n");
         }
@@ -909,27 +782,15 @@ fn process_enum(
             if rust_path_prefix.contains("client") {
                 return;
             }
-            if rust_path_prefix.contains("java") {
-                output.push_str(&format!(
-                    "        id if id == {}::{}::to_id(version) => {{\n",
-                    rust_path_prefix, enum_name
-                ));
-                output.push_str("            use pumpkin_protocol::ServerPacket;\n");
-                output.push_str(&format!(
-                    "            let p = <{}::{} as pumpkin_protocol::ServerPacket>::read(&mut payload, &version).ok()?;\n",
-                    rust_path_prefix, enum_name
-                ));
-            } else {
-                output.push_str(&format!(
-                    "        id if id == <{}::{} as pumpkin_protocol::Packet>::PACKET_ID as i32 => {{\n",
-                    rust_path_prefix, enum_name
-                ));
-                output.push_str("            use pumpkin_protocol::BServerPacket;\n");
-                output.push_str(&format!(
-                    "            let p = <{}::{} as pumpkin_protocol::BServerPacket>::read(&mut Cursor::new(payload)).ok()?;\n",
-                    rust_path_prefix, enum_name
-                ));
-            }
+            output.push_str(&format!(
+                "        id if id == {}::{}::to_id(version) => {{\n",
+                rust_path_prefix, enum_name
+            ));
+            output.push_str("            use pumpkin_protocol::ServerPacket;\n");
+            output.push_str(&format!(
+                "            let p = <{}::{} as pumpkin_protocol::ServerPacket>::read(&mut payload, &version).ok()?;\n",
+                rust_path_prefix, enum_name
+            ));
             output.push_str(&format!("            Some(match p {{\n"));
             for v in &e.variants {
                 if let Some(arm) = generate_deserialize_arm(
@@ -950,21 +811,11 @@ fn process_enum(
         }
 
         MappingMode::ToWit => {
-            let side = if rust_path_prefix.contains("java") {
-                "Java"
-            } else {
-                "Bedrock"
-            };
-            let wit_type = if rust_path_prefix.contains("java") {
-                "ClientboundPacket"
-            } else {
-                "BClientboundPacket"
-            };
             output.push_str(&format!(
-                "impl ToWitClientbound{} for {}::{} {{\n",
-                side, rust_path_prefix, enum_name_with_lt
+                "impl ToWitClientboundJava for {}::{} {{\n",
+                rust_path_prefix, enum_name_with_lt
             ));
-            output.push_str(&format!("    fn to_wit(&self) -> {} {{\n", wit_type));
+            output.push_str("    fn to_wit(&self) -> ClientboundPacket {\n");
             output.push_str("        match self {\n");
             for v in &e.variants {
                 if let Some(arm) = generate_to_wit_arm(v, variant_prefix, &wit_case, &wit_ns) {

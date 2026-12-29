@@ -197,11 +197,7 @@ impl SnifferEntity {
             VarInt(drop_tick),
         );
         let world = entity.world.load();
-        world.send_entity_status(
-            entity,
-            EntityStatus::SnifferDiggingSound,
-            None,
-        );
+        world.send_entity_status(entity, EntityStatus::SnifferDiggingSound);
     }
 
     #[must_use]

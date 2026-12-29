@@ -1,5 +1,4 @@
 use pumpkin_data::entity::EntityStatus;
-use pumpkin_protocol::bedrock::server::actor_event::ActorEventID;
 use pumpkin_util::math::vector3::Vector3;
 use rand::RngExt;
 
@@ -89,11 +88,7 @@ impl Goal for RunAroundLikeCrazyGoal {
             entity.eject_passengers(&mount);
         }
         horse.make_mad();
-        world.send_entity_status(
-            entity,
-            EntityStatus::TamingFailed,
-            Some(ActorEventID::TamingFailed),
-        );
+        world.send_entity_status(entity, EntityStatus::TamingFailed);
     }
 
     fn controls(&self) -> Controls {

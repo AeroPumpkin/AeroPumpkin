@@ -14,7 +14,6 @@ use pumpkin_data::tag::{self, Taggable, WorldgenBiome};
 use pumpkin_data::world::WorldEvent;
 use pumpkin_data::{Block, translation};
 use pumpkin_nbt::compound::NbtCompound;
-use pumpkin_protocol::bedrock::server::actor_event::ActorEventID;
 use pumpkin_protocol::codec::var_int::VarInt;
 use pumpkin_util::math::position::BlockPos;
 use pumpkin_util::math::vector3::Vector3;
@@ -515,7 +514,7 @@ impl Mob for RabbitEntity {
         entity
             .world
             .load()
-            .send_entity_status(entity, EntityStatus::Jump, Some(ActorEventID::Jump));
+            .send_entity_status(entity, EntityStatus::Jump);
     }
 
     fn finalize_spawn(

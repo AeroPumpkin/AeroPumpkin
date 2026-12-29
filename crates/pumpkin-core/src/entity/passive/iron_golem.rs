@@ -11,7 +11,6 @@ use pumpkin_data::item_stack::ItemStack;
 use pumpkin_data::sound::Sound;
 use pumpkin_data::BlockDirection;
 use pumpkin_nbt::compound::NbtCompound;
-use pumpkin_protocol::bedrock::server::actor_event::ActorEventID;
 use pumpkin_util::math::vector3::Vector3;
 use rand::RngExt;
 
@@ -126,14 +125,10 @@ impl IronGolemEntity {
         if offer {
             self.offer_flower_tick
                 .store(OFFER_FLOWER_TICKS, Ordering::Relaxed);
-            world.send_entity_status(
-                entity,
-                EntityStatus::OfferFlower,
-                Some(ActorEventID::StartOfferFlower),
-            );
+            world.send_entity_status(entity, EntityStatus::OfferFlower);
         } else {
             self.offer_flower_tick.store(0, Ordering::Relaxed);
-            world.send_entity_status(entity, EntityStatus::StopOfferFlower, None);
+            world.send_entity_status(entity, EntityStatus::StopOfferFlower);
         }
     }
 
@@ -233,11 +228,10 @@ impl Mob for IronGolemEntity {
         let entity = self.get_entity();
         self.attack_animation_tick
             .store(ATTACK_ANIMATION_TICKS, Ordering::Relaxed);
-        entity.world.load().send_entity_status(
-            entity,
-            EntityStatus::StartAttacking,
-            Some(ActorEventID::StartAttacking),
-        );
+        entity
+            .world
+            .load()
+            .send_entity_status(entity, EntityStatus::StartAttacking);
         let attack_damage = self
             .mob_entity
             .living_entity

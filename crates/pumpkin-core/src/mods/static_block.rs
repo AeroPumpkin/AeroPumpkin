@@ -306,7 +306,7 @@ impl EntityBase for StaticSeatEntity {
         self.entity.set_invisible(true);
         // Marker (16) | HideBasePlate (8) -> zero hitbox, invisible stand.
         self.entity
-            .send_meta_data(&[Metadata::new(armor_stand::ARMOR_STAND_FLAGS, 24u8)], None);
+            .send_meta_data(&[Metadata::new(armor_stand::ARMOR_STAND_FLAGS, 24u8)]);
     }
 
     fn tick(&self, _caller: &dyn EntityBase, _server: &Server) {

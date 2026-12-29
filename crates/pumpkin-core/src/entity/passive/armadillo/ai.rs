@@ -357,11 +357,8 @@ impl Behavior for ArmadilloBallUp {
         let unrolling_ticks = i64::from(ArmadilloState::Unrolling.animation_duration());
         if state == ArmadilloState::Scared {
             if self.next_peek_timer == 0 && on_ground && danger_is_around {
-                tick.world.send_entity_status(
-                    entity,
-                    EntityStatus::ArmadilloPeek,
-                    None,
-                );
+                tick.world
+                    .send_entity_status(entity, EntityStatus::ArmadilloPeek);
                 self.next_peek_timer = Self::pick_next_peek_timer(tick);
             }
             if danger_ticks < unrolling_ticks {

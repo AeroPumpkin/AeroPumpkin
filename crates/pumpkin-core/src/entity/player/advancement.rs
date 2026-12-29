@@ -8,8 +8,7 @@ use indexmap::IndexMap;
 use pumpkin_data::advancement_data::{
     AdvancementNode, AdvancementProgressData, AdvancementRequirement, AdvancementReward, Criteria,
 };
-use pumpkin_data::{ADVANCEMENT_TREE, Advancement, translation};
-use pumpkin_protocol::bedrock::server::text::SText;
+use pumpkin_data::{ADVANCEMENT_TREE, Advancement};
 use pumpkin_protocol::java::client::play::{
     CSelectAdvancementsTab, CSystemChatMessage, CUpdateAdvancements,
 };
@@ -493,16 +492,7 @@ impl PlayerAdvancement {
                 [player_name.clone(), advancement.name()],
             );
             let je_packet = CSystemChatMessage::new(&je_component, false);
-
-            let be_packet = SText::translation(
-                translation::bedrock::CHAT_TYPE_ACHIEVEMENT.to_string(),
-                vec![
-                    player_name.0.to_bedrock_string(),
-                    display.get_title().0.to_bedrock_string(),
-                ],
-            );
-
-            player.world().broadcast_editioned(&je_packet, &be_packet);
+            player.world().broadcast_packet_all(&je_packet);
         }
     }
 

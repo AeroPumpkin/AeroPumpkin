@@ -12,11 +12,6 @@ use crate::data::VanillaData;
 use crate::logging::{
     ConsoleWriter, GzipRollingLogger, PumpkinCommandCompleter, ReadlineLogWrapper,
 };
-use crate::net::bedrock::{
-    BedrockClient,
-    nethernet::{NetherNetListener, load_or_create_identity_key},
-    status::{IceSocket, StatusResponder},
-};
 use crate::net::java::JavaClient;
 use crate::net::java::pending::PendingConnection;
 use crate::net::{ClientPlatform, DisconnectReason, PacketHandlerResult, PacketRateLimiter};
@@ -32,17 +27,15 @@ use pumpkin_world::world_info::WorldInfoError;
 use rustyline::Editor;
 use rustyline::history::FileHistory;
 use rustyline::{Config, error::ReadlineError};
-use std::collections::HashMap;
 use std::io::{ErrorKind, IsTerminal, stdin};
 use std::process::exit;
 use std::str::FromStr;
+use std::sync::LazyLock;
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
-use std::{net::SocketAddr, sync::LazyLock};
 use tokio::net::TcpListener;
 use tokio::select;
-use tokio::sync::Mutex;
 use tokio::time::sleep;
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
@@ -241,8 +234,6 @@ fn resolve_some<T: Future, D, F: FnOnce(D) -> T>(
 pub struct PumpkinServer {
     pub server: Arc<Server>,
     pub tcp_listener: Option<TcpListener>,
-    pub bedrock_status: Option<StatusResponder>,
-    pub nethernet_listener: Option<NetherNetListener>,
 }
 
 impl PumpkinServer {
@@ -336,77 +327,10 @@ impl PumpkinServer {
             std::process::exit(1);
         }
 
-        let (bedrock_status, ice_socket) = match Self::bind_bedrock_status(&server).await {
-            Some((status, ice)) => (Some(status), Some(ice)),
-            None => (None, None),
-        };
-        let nethernet_listener = Self::bind_nethernet(&server, ice_socket).await;
-
         Ok(Self {
             server,
             tcp_listener,
-            bedrock_status,
-            nethernet_listener,
         })
-    }
-
-    async fn bind_nethernet(
-        server: &Arc<Server>,
-        ice_socket: Option<IceSocket>,
-    ) -> Option<NetherNetListener> {
-        let config = &server.advanced_config.networking.bedrock;
-        if !config.enabled || !config.nethernet.enabled {
-            return None;
-        }
-        let Some(ice_socket) = ice_socket else {
-            error!("Bedrock UDP has to be bound before NetherNet can use it for ICE");
-            return None;
-        };
-        let identity_key = match load_or_create_identity_key(&config.nethernet.identity_key) {
-            Ok(key) => key,
-            Err(err) => {
-                error!("Failed to load or create the Bedrock NetherNet identity key: {err}");
-                return None;
-            }
-        };
-        let oidc_verifier = (config.online_mode && config.authentication.enabled)
-            .then(|| server.bedrock_oidc_keys.clone());
-        match NetherNetListener::bind(server, identity_key, oidc_verifier, ice_socket).await {
-            Ok(l) => Some(l),
-            Err(err) => {
-                error!("Failed to bind Bedrock NetherNet endpoint: {err}");
-                None
-            }
-        }
-    }
-
-    /// Binds the UDP port used by Bedrock status and `NetherNet`'s ICE agent.
-    async fn bind_bedrock_status(server: &Arc<Server>) -> Option<(StatusResponder, IceSocket)> {
-        let config = &server.advanced_config.networking.bedrock;
-        if !config.enabled || !config.nethernet.enabled {
-            return None;
-        }
-        match StatusResponder::bind(config.nethernet.address).await {
-            Ok((status, ice)) => {
-                if let Ok((ipv4, ipv6)) = status.local_addrs() {
-                    info!(
-                        "Bedrock server-list status is listening on {ipv4} (IPv4) and {ipv6} (IPv6)"
-                    );
-                }
-                Some((status, ice))
-            }
-            Err(err) => {
-                error!(
-                    "Failed to bind the Bedrock UDP socket on {}: {err}",
-                    config.nethernet.address
-                );
-                error!(
-                    "Bedrock status and NetherNet ICE use this UDP port; make sure nothing else \
-                     is using it and start the server again"
-                );
-                std::process::exit(1);
-            }
-        }
     }
 
     pub async fn init_plugins(&self) -> std::time::Duration {
@@ -461,7 +385,6 @@ impl PumpkinServer {
 
         let tasks = Arc::new(TaskTracker::new());
         let mut master_client_id: u64 = 0;
-        let bedrock_clients = Arc::new(Mutex::new(HashMap::new()));
 
         self.server
             .plugin_manager
@@ -473,7 +396,7 @@ impl PumpkinServer {
 
         while !SHOULD_STOP.load(Ordering::Relaxed) {
             if !self
-                .unified_listener_task(&mut master_client_id, &tasks, &bedrock_clients)
+                .unified_listener_task(&mut master_client_id, &tasks)
                 .await
             {
                 break;
@@ -545,7 +468,6 @@ impl PumpkinServer {
         &self,
         master_client_id_counter: &mut u64,
         tasks: &Arc<TaskTracker>,
-        bedrock_clients: &Arc<Mutex<HashMap<SocketAddr, Arc<BedrockClient>>>>,
     ) -> bool {
         select! {
             // Branch for TCP connections (Java Edition)
@@ -590,24 +512,20 @@ impl PumpkinServer {
 
                                      if let Some((player, world)) = server_clone
                                          .add_player(Arc::new(ClientPlatform::Java(java_client)), profile, Some(config))
-                                 {
-
-                                     if let ClientPlatform::Java(client) = player.client.as_ref() {
+                                     {
+                                         let ClientPlatform::Java(client) = player.client.as_ref();
                                          client.set_player(player.clone());
-                                     }
-                                     world
-                                         .spawn_java_player(&server_clone.basic_config, &player, &server_clone)
-                                         .await;
+                                         world
+                                             .spawn_java_player(&server_clone.basic_config, &player, &server_clone)
+                                             .await;
 
-                                     if let ClientPlatform::Java(client) = player.client.as_ref() {
                                          client.progress_player_packets(&player, &server_clone).await;
 
                                          // Close when done
                                          client.close();
                                          client.await_tasks().await;
-                                     }
-                                     player.remove().await;
-                                     server_clone.remove_player(&player);
+                                         player.remove().await;
+                                         server_clone.remove_player(&player);
                                     if let Err(e) = server_clone
                                         .player_data_storage
                                         .handle_player_leave(&player)
@@ -640,88 +558,12 @@ impl PumpkinServer {
                 }
             },
 
-            // Branch for Bedrock status and NetherNet ICE packets.
-            status_result = resolve_some(
-                self.bedrock_status.as_ref(),
-                |status: &StatusResponder| status.receive(&self.server),
-            ) => {
-                if let Err(error) = status_result {
-                    debug!("Bedrock status packet failed: {error}");
-                }
-            },
-
-            // Branch for Bedrock NetherNet connections negotiated over HTTP/WebRTC.
-            nethernet_result = resolve_some(self.nethernet_listener.as_ref(), NetherNetListener::accept) => {
-                if let Some((session, client_addr)) = nethernet_result {
-                    *master_client_id_counter += 1;
-                    let be_clients = bedrock_clients.clone();
-                    let packet_limiter = PacketRateLimiter::from_config(
-                        &self.server.advanced_config.networking.bedrock.packet_limiter,
-                    );
-                    let client = Arc::new(BedrockClient::new(
-                        session.clone(),
-                        client_addr,
-                        be_clients,
-                        packet_limiter,
-                    ));
-                    client.start_outgoing_packet_task();
-                    bedrock_clients.lock().await.insert(client_addr, client.clone());
-
-                    let packet_client = client.clone();
-                    let packet_server = self.server.clone();
-                    tasks.spawn(async move {
-                        while let Some(packet) = session.recv().await {
-                            packet_client
-                                .process_nethernet_packet(&packet_server, packet)
-                                .await;
-                            if packet_client.is_closed() {
-                                break;
-                            }
-                        }
-                        packet_client.close().await;
-                    });
-
-                    self.spawn_bedrock_client_task(client, tasks);
-                }
-            },
-
             // Branch for the global stop signal
             () = STOP_INTERRUPT.cancelled() => {
                 return false;
             }
         }
         true
-    }
-
-    fn spawn_bedrock_client_task(&self, client: Arc<BedrockClient>, tasks: &Arc<TaskTracker>) {
-        let server = self.server.clone();
-        tasks.spawn(async move {
-            let login_result = client.handle_login_sequence(&server).await;
-            match login_result {
-                PacketHandlerResult::Stop => {
-                    client.close().await;
-                    client.await_tasks().await;
-                }
-                PacketHandlerResult::ReadyToPlay(profile, config) => {
-                    if let Some((player, _world)) = server.add_player(
-                        Arc::new(ClientPlatform::Bedrock(client.clone())),
-                        profile,
-                        Some(config),
-                    ) {
-                        client.set_player(player.clone());
-                        client.progress_player_packets(&player).await;
-                        client.close().await;
-                        client.await_tasks().await;
-                        player.remove().await;
-                        server.remove_player(&player);
-                        if let Err(error) = server.player_data_storage.handle_player_leave(&player)
-                        {
-                            error!("Failed to save player data on disconnect: {error}");
-                        }
-                    }
-                }
-            }
-        });
     }
 }
 

@@ -21,12 +21,6 @@ use pumpkin_inventory::mount_screen_handler::{
     MountEquipFilter, MountEquipFilters, MountScreenHandler,
 };
 use pumpkin_nbt::compound::NbtCompound;
-use pumpkin_nbt::tag::NbtTag;
-use pumpkin_protocol::bedrock::client::set_actor_data::{
-    MetadataValue, SyncedActorDataList, entity_data_flag, entity_data_key,
-};
-use pumpkin_protocol::bedrock::client::update_equip::HORSE_CONTAINER_TYPE;
-use pumpkin_protocol::bedrock::server::actor_event::ActorEventID;
 use pumpkin_util::math::vector3::Vector3;
 use rand::RngExt;
 use uuid::Uuid;
@@ -60,9 +54,6 @@ pub const FLAG_OPEN_MOUTH: i8 = 64;
 pub const SOUND_VOLUME: f32 = 0.8;
 pub const AMBIENT_SOUND_INTERVAL: i32 = 400;
 pub const CHESTED_INVENTORY_COLUMNS: i32 = 5;
-pub const BEDROCK_HORSE_INVENTORY_SIZE: i32 = 2;
-pub const BEDROCK_SADDLE_INVENTORY_SIZE: i32 = 1;
-pub const BEDROCK_CHESTED_INVENTORY_SIZE: i32 = 16;
 const STAND_TICKS: i32 = 20;
 pub const JUMP_SOUND_VOLUME: f32 = 0.4;
 const GALLOP_START_STEPS: i32 = 5;
@@ -245,10 +236,6 @@ pub trait AbstractHorse: Animal + AgeableMob {
     ) -> Option<SpawnGroupData> {
         self.randomize_attributes();
         self.finalize_spawn_super(group_data)
-    }
-
-    fn bedrock_variant_data(&self) -> SyncedActorDataList {
-        SyncedActorDataList::new()
     }
 
     fn can_parent(&self) -> bool {
@@ -626,11 +613,10 @@ pub trait AbstractHorse: Animal + AgeableMob {
             pumpkin_data::advancement::Advancement::HUSBANDRY_TAME_AN_ANIMAL,
             "tamed_animal",
         );
-        entity.world.load().send_entity_status(
-            entity,
-            EntityStatus::TamingSucceeded,
-            Some(ActorEventID::TamingSucceeded),
-        );
+        entity
+            .world
+            .load()
+            .send_entity_status(entity, EntityStatus::TamingSucceeded);
     }
 
     fn get_flag(&self, flag: i8) -> bool {
@@ -650,9 +636,6 @@ pub trait AbstractHorse: Animal + AgeableMob {
 
     fn set_tamed(&self, tamed: bool) {
         self.set_flag(FLAG_TAME, tamed);
-        let entity = self.get_entity();
-        entity.set_bedrock_flag(entity_data_flag::TAMED, tamed);
-        entity.send_bedrock_actor_data(&self.bedrock_container_data());
     }
 
     /// Mirrors vanilla 1.21.1 `AbstractHorse.syncSaddleToClients`: bit 4 of `DATA_ID_FLAGS`
@@ -721,52 +704,11 @@ pub trait AbstractHorse: Animal + AgeableMob {
     fn set_chest(&self, has_chest: bool) {
         self.horse_data().has_chest.store(has_chest, Relaxed);
         let entity = self.get_entity();
-        entity.set_synced_data(
-            tracked_data::abstract_donkey_entity::CHEST,
-            has_chest,
-        );
-        entity.set_bedrock_flag(entity_data_flag::CHESTED, has_chest);
-        entity.send_bedrock_actor_data(&self.bedrock_container_data());
+        entity.set_synced_data(tracked_data::abstract_donkey_entity::CHEST, has_chest);
     }
 
     fn get_inventory_columns(&self) -> i32 {
         0
-    }
-
-    /// The Java mount screen slot Bedrock shows as its one equipment slot.
-    fn bedrock_equip_slot(&self) -> usize {
-        MountScreenHandler::SLOT_SADDLE
-    }
-
-    /// The `UpdateEquip` slot list Bedrock uses to draw the equipment slot.
-    fn bedrock_equip_slots(&self) -> NbtCompound {
-        bedrock_equip_slot_nbt("minecraft:saddle", 0)
-    }
-
-    fn bedrock_inventory_size(&self) -> i32 {
-        BEDROCK_HORSE_INVENTORY_SIZE
-    }
-
-    /// The actor data Bedrock reads to size and open the mount inventory.
-    fn bedrock_container_data(&self) -> SyncedActorDataList {
-        let mut data = SyncedActorDataList::new();
-        data.set(
-            entity_data_key::CONTAINER_TYPE,
-            MetadataValue::Byte(self.bedrock_container_type()),
-        );
-        data.set(
-            entity_data_key::CONTAINER_SIZE,
-            MetadataValue::Int(self.bedrock_inventory_size()),
-        );
-        data
-    }
-
-    fn bedrock_container_type(&self) -> i8 {
-        if self.is_tamed() {
-            HORSE_CONTAINER_TYPE as i8
-        } else {
-            0
-        }
     }
 
     fn inventory(&self) -> Arc<SimpleInventory> {
@@ -815,12 +757,9 @@ pub trait AbstractHorse: Animal + AgeableMob {
         let inventory = self.inventory();
         let columns = self.get_inventory_columns();
         let filters = self.mount_equip_filters();
-        let bedrock_equip_slot = self.bedrock_equip_slot();
         player.open_mount_screen(
             columns,
             entity.entity_id,
-            bedrock_equip_slot,
-            self.bedrock_equip_slots(),
             |sync_id, player_inventory| {
                 let mut handler = MountScreenHandler::new(
                     sync_id,
@@ -837,7 +776,6 @@ pub trait AbstractHorse: Animal + AgeableMob {
                     filters,
                     usize::try_from(columns).unwrap_or(0),
                 );
-                handler.bedrock_equip_slot = Some(bedrock_equip_slot);
                 handler.validity_check = Some(Box::new(move |player| {
                     let Some(player) = player.as_any().downcast_ref::<Player>() else {
                         return false;
@@ -973,26 +911,6 @@ pub fn generate_jump_strength(mut probability: impl FnMut() -> f64) -> f64 {
 
 pub fn generate_speed(mut probability: impl FnMut() -> f64) -> f64 {
     (f64::from(0.45f32) + probability() * 0.3 + probability() * 0.3 + probability() * 0.3) * 0.25
-}
-
-/// One Bedrock `UpdateEquip` slot that takes any data value of `item`.
-#[must_use]
-pub fn bedrock_equip_slot_nbt(item: &str, slot_number: i32) -> NbtCompound {
-    let slot_item = || {
-        let mut compound = NbtCompound::new();
-        compound.put_short("Aux", i16::MAX);
-        compound.put_string("Name", item.to_string());
-        compound
-    };
-    let mut accepted = NbtCompound::new();
-    accepted.put_compound("slotItem", slot_item());
-    let mut slot = NbtCompound::new();
-    slot.put_list("acceptedItems", vec![NbtTag::Compound(accepted)]);
-    slot.put_compound("item", slot_item());
-    slot.put_int("slotNumber", slot_number);
-    let mut data = NbtCompound::new();
-    data.put_list("slots", vec![NbtTag::Compound(slot)]);
-    data
 }
 
 /// The goals every horse registers before its behaviour goals.
@@ -1301,24 +1219,6 @@ macro_rules! abstract_horse_mob_hooks {
 
         fn mob_tick(&self, _caller: &dyn $crate::entity::EntityBase) {
             $crate::entity::passive::abstract_horse::AbstractHorse::tick_horse_counters(self);
-        }
-
-        fn mob_bedrock_spawn_metadata(
-            &self,
-        ) -> Option<pumpkin_protocol::bedrock::client::set_actor_data::SyncedActorDataList> {
-            let mut data =
-                pumpkin_protocol::bedrock::client::set_actor_data::SyncedActorDataList::new();
-            data.0.extend(
-                $crate::entity::passive::abstract_horse::AbstractHorse::bedrock_container_data(
-                    self,
-                )
-                .0,
-            );
-            data.0.extend(
-                $crate::entity::passive::abstract_horse::AbstractHorse::bedrock_variant_data(self)
-                    .0,
-            );
-            Some(data)
         }
     };
 }

@@ -9,22 +9,13 @@ use crossbeam::atomic::AtomicCell;
 use dashmap::DashMap;
 use pumpkin_data::entity::EntityType;
 use pumpkin_data::packet::CURRENT_MC_VERSION;
-use pumpkin_protocol::bedrock::client::CSetActorMotion;
-use pumpkin_protocol::bedrock::client::move_actor_delta::{
-    CMoveActorDelta, MOVE_ACTOR_DELTA_FLAG_HAS_HEAD_YAW, MOVE_ACTOR_DELTA_FLAG_HAS_PITCH,
-    MOVE_ACTOR_DELTA_FLAG_HAS_X, MOVE_ACTOR_DELTA_FLAG_HAS_Y, MOVE_ACTOR_DELTA_FLAG_HAS_YAW,
-    MOVE_ACTOR_DELTA_FLAG_HAS_Z, MOVE_ACTOR_DELTA_FLAG_ON_GROUND,
-};
-use pumpkin_protocol::bedrock::client::remove_actor::CRemoveActor;
 use pumpkin_protocol::codec::item_stack_seralizer::ItemStackSerializer;
 use pumpkin_protocol::codec::var_int::VarInt;
-use pumpkin_protocol::codec::var_long::VarLong;
-use pumpkin_protocol::codec::var_ulong::VarULong;
 use pumpkin_protocol::java::client::play::{
     CEntityVelocity, CHeadRot, CRemoveEntities, CSetEntityMetadata, CSetEquipment, CSetPassengers,
     CTeleportEntity, CUpdateEntityPos, CUpdateEntityPosRot, CUpdateEntityRot, Metadata,
 };
-use pumpkin_protocol::{BClientPacket, ClientPacket};
+use pumpkin_protocol::ClientPacket;
 use pumpkin_util::GameMode;
 use pumpkin_util::math::vector2::Vector2;
 use pumpkin_util::math::vector3::Vector3;
@@ -81,8 +72,6 @@ pub struct TrackedEntity {
     pub update_interval: u32,
     pub track_deltas: bool,
     seen_by: RwLock<FxHashMap<Uuid, Arc<Player>>>,
-    /// Bedrock players in `seen_by`.
-    bedrock_watchers: AtomicU32,
     pub last_section_pos: AtomicCell<Vector3<i32>>,
     pos_dirty: AtomicBool,
     tick_count: AtomicU32,
@@ -92,9 +81,6 @@ pub struct TrackedEntity {
     /// Where the next position packet sends the entity, ahead of where it
     /// stands: what carried it this tick (see [`Self::set_sync_lead`]).
     sync_lead: AtomicCell<Vector3<f64>>,
-    bedrock_pos: AtomicCell<Vector3<f64>>,
-    /// Packed pitch, yaw, head yaw.
-    bedrock_rot: AtomicCell<[u8; 3]>,
 }
 
 impl TrackedEntity {
@@ -109,7 +95,6 @@ impl TrackedEntity {
         let entity_id = base.entity_id;
         let pos = base.pos.load();
         let on_ground = base.on_ground.load(Relaxed);
-        let bedrock_pos = entity.bedrock_pos();
         let rot = [
             pack_degrees(base.pitch.load()),
             pack_degrees(base.yaw.load()),
@@ -133,7 +118,6 @@ impl TrackedEntity {
             update_interval,
             track_deltas,
             seen_by: RwLock::default(),
-            bedrock_watchers: AtomicU32::new(0),
             last_section_pos: AtomicCell::new(last_section_pos),
             pos_dirty: AtomicBool::new(false),
             tick_count: AtomicU32::new(0),
@@ -141,14 +125,7 @@ impl TrackedEntity {
             was_on_ground: AtomicBool::new(on_ground),
             was_riding: AtomicBool::new(false),
             sync_lead: AtomicCell::new(Vector3::default()),
-            bedrock_pos: AtomicCell::new(bedrock_pos),
-            bedrock_rot: AtomicCell::new(rot),
         }
-    }
-
-    #[must_use]
-    pub fn has_bedrock_watchers(&self) -> bool {
-        self.bedrock_watchers.load(Relaxed) > 0
     }
 
     /// What carried the entity this tick says where its next position packet
@@ -189,7 +166,6 @@ impl TrackedEntity {
 
     fn send_changes_inner(&self, world: &World) {
         let entity = self.entity.get_entity();
-        self.send_bedrock_move(entity, world);
         let tick = self.tick_count.fetch_add(1, Relaxed);
         let needs_sync = entity.velocity_dirty.swap(false, Ordering::SeqCst);
         // Head yaw stays live every tick, only position/rotation sync is throttled.
@@ -302,20 +278,14 @@ impl TrackedEntity {
         let diff = (velocity - entity.last_sent_velocity.load()).length_squared();
         if diff > 1.0e-7 || (diff > 0.0 && velocity.length_squared() == 0.0) {
             entity.last_sent_velocity.store(velocity);
-            self.send_to_tracking_players_editioned(
+            self.send_to_tracking_players(
                 &CEntityVelocity::new(VarInt(self.entity_id), velocity),
-                &CSetActorMotion {
-                    target_runtime_id: VarULong(self.entity_id as u64),
-                    motion: Vector3::new(velocity.x as f32, velocity.y as f32, velocity.z as f32),
-                    tick: VarULong(0),
-                },
                 world,
             );
         }
     }
 
-    /// Java only -> Bedrock uses [`Self::send_bedrock_move`]. `pos` is where
-    /// the entity is sent, lead included.
+    /// `pos` is where the entity is sent, lead included.
     fn send_move(
         &self,
         entity: &Entity,
@@ -354,75 +324,6 @@ impl TrackedEntity {
                 world,
             ),
         }
-    }
-
-    /// Bedrock -> every tick, only changed fields.
-    fn send_bedrock_move(&self, entity: &Entity, world: &World) {
-        let pos = self.entity.bedrock_pos();
-        let rot = [
-            pack_degrees(entity.pitch.load()),
-            pack_degrees(entity.yaw.load()),
-            pack_degrees(entity.head_yaw.load()),
-        ];
-        let last_pos = self.bedrock_pos.load();
-        let last_rot = self.bedrock_rot.load();
-
-        let mut flags = 0;
-        if !self.entity.is_passenger() {
-            for (now, last, flag) in [
-                (pos.x, last_pos.x, MOVE_ACTOR_DELTA_FLAG_HAS_X),
-                (pos.y, last_pos.y, MOVE_ACTOR_DELTA_FLAG_HAS_Y),
-                (pos.z, last_pos.z, MOVE_ACTOR_DELTA_FLAG_HAS_Z),
-            ] {
-                if (now as f32).to_bits() != (last as f32).to_bits() {
-                    flags |= flag;
-                }
-            }
-        }
-        for (i, flag) in [
-            MOVE_ACTOR_DELTA_FLAG_HAS_PITCH,
-            MOVE_ACTOR_DELTA_FLAG_HAS_YAW,
-            MOVE_ACTOR_DELTA_FLAG_HAS_HEAD_YAW,
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            if rot[i] != last_rot[i] {
-                flags |= flag;
-            }
-        }
-        if flags == 0 {
-            return;
-        }
-
-        if flags
-            & (MOVE_ACTOR_DELTA_FLAG_HAS_X
-                | MOVE_ACTOR_DELTA_FLAG_HAS_Y
-                | MOVE_ACTOR_DELTA_FLAG_HAS_Z)
-            != 0
-        {
-            self.bedrock_pos.store(pos);
-        }
-        self.bedrock_rot.store(rot);
-        if !self.has_bedrock_watchers() {
-            return;
-        }
-        if entity.on_ground.load(Relaxed) {
-            flags |= MOVE_ACTOR_DELTA_FLAG_ON_GROUND;
-        }
-        self.send_to_tracking_players_bedrock(
-            &CMoveActorDelta::new(
-                VarULong(self.entity_id as u64),
-                flags,
-                pos.x as f32,
-                pos.y as f32,
-                pos.z as f32,
-                rot[0],
-                rot[1],
-                rot[2],
-            ),
-            world,
-        );
     }
 
     fn collect_indirect_passengers(
@@ -476,9 +377,6 @@ impl TrackedEntity {
             .insert(player.gameprofile.id, player.clone())
             .is_none();
         if inserted {
-            if matches!(player.client.as_ref(), ClientPlatform::Bedrock(_)) {
-                self.bedrock_watchers.fetch_add(1, Relaxed);
-            }
             self.add_pairing(player);
         }
         inserted
@@ -665,48 +563,44 @@ impl TrackedEntity {
     pub fn add_pairing(&self, player: &Arc<Player>) {
         player.client.try_enqueue_spawn_packet(&self.entity);
         player.try_restore_vehicle(&self.entity);
+        let ClientPlatform::Java(client) = player.client.as_ref();
 
         if let Some(target_player) = self.entity.get_player() {
             let skin_parts = target_player.config.load().skin_parts;
             let target_entity = target_player.get_entity();
             let target_id = target_entity.entity_id;
 
-            if let ClientPlatform::Java(client) = player.client.as_ref() {
-                let version = CURRENT_MC_VERSION;
-                let mut buf = Vec::new();
-                for meta in [
-                    Metadata::new(
-                        pumpkin_data::tracked_data::player::PLAYER_MODE_CUSTOMISATION,
-                        skin_parts,
-                    ),
-                    Metadata::new(
-                        pumpkin_data::tracked_data::player::PLAYER_MODE_CUSTOMIZATION_ID,
-                        skin_parts,
-                    ),
-                ] {
-                    let _ = meta.write(&mut buf, &version);
-                }
-                buf.put_u8(255);
-                let meta_packet = CSetEntityMetadata::new(target_id.into(), buf.into());
-                if let Ok(packet_data) =
-                    JavaClient::serialize_packet_for_version(&meta_packet, version)
-                {
-                    client.try_enqueue_packet(packet_data);
-                }
-
-                let head_yaw = target_entity.head_yaw.load();
-                // TODO: use `pumpkin_util::math::pack_degrees`.
-                let head_rot_packet = CHeadRot::new(
-                    target_id.into(),
-                    (head_yaw * 256.0 / 360.0).rem_euclid(256.0) as u8,
-                );
-                if let Ok(data) = client.serialize_packet(&head_rot_packet) {
-                    client.try_enqueue_packet(data);
-                }
+            let version = CURRENT_MC_VERSION;
+            let mut buf = Vec::new();
+            for meta in [
+                Metadata::new(
+                    pumpkin_data::tracked_data::player::PLAYER_MODE_CUSTOMISATION,
+                    skin_parts,
+                ),
+                Metadata::new(
+                    pumpkin_data::tracked_data::player::PLAYER_MODE_CUSTOMIZATION_ID,
+                    skin_parts,
+                ),
+            ] {
+                let _ = meta.write(&mut buf, &version);
             }
-        } else if self.entity.get_living_entity().is_some()
-            && let ClientPlatform::Java(client) = player.client.as_ref()
-        {
+            buf.put_u8(255);
+            let meta_packet = CSetEntityMetadata::new(target_id.into(), buf.into());
+            if let Ok(packet_data) = JavaClient::serialize_packet_for_version(&meta_packet, version)
+            {
+                client.try_enqueue_packet(packet_data);
+            }
+
+            let head_yaw = target_entity.head_yaw.load();
+            // TODO: use `pumpkin_util::math::pack_degrees`.
+            let head_rot_packet = CHeadRot::new(
+                target_id.into(),
+                (head_yaw * 256.0 / 360.0).rem_euclid(256.0) as u8,
+            );
+            if let Ok(data) = client.serialize_packet(&head_rot_packet) {
+                client.try_enqueue_packet(data);
+            }
+        } else if self.entity.get_living_entity().is_some() {
             let head_yaw = self.entity.get_entity().head_yaw.load();
             // TODO: use `pumpkin_util::math::pack_degrees`.
             let head_rot_packet = CHeadRot::new(
@@ -719,28 +613,23 @@ impl TrackedEntity {
         }
 
         let vel = self.entity.get_entity().velocity.load();
-        if vel.length_squared() > 1e-4
-            && let ClientPlatform::Java(client) = player.client.as_ref()
-        {
+        if vel.length_squared() > 1e-4 {
             let motion = CEntityVelocity::new(self.entity_id.into(), vel);
             if let Ok(data) = client.serialize_packet(&motion) {
                 client.try_enqueue_packet(data);
             }
         }
 
-        if let ClientPlatform::Java(client) = player.client.as_ref() {
-            let version = CURRENT_MC_VERSION;
-            if let Some(non_default) = self
-                .entity
-                .get_entity()
-                .synched_data
-                .get_non_default_values_for_version(&version)
-            {
-                let packet = CSetEntityMetadata::new(self.entity_id.into(), non_default);
-                if let Ok(packet_data) = JavaClient::serialize_packet_for_version(&packet, version)
-                {
-                    client.try_enqueue_packet(packet_data);
-                }
+        let version = CURRENT_MC_VERSION;
+        if let Some(non_default) = self
+            .entity
+            .get_entity()
+            .synched_data
+            .get_non_default_values_for_version(&version)
+        {
+            let packet = CSetEntityMetadata::new(self.entity_id.into(), non_default);
+            if let Ok(packet_data) = JavaClient::serialize_packet_for_version(&packet, version) {
+                client.try_enqueue_packet(packet_data);
             }
         }
 
@@ -759,9 +648,7 @@ impl TrackedEntity {
                     .map(|(slot, stack)| (*slot, ItemStackSerializer::from(stack.clone())))
                     .collect();
                 let packet = CSetEquipment::new(self.entity_id.into(), equipment);
-                if let ClientPlatform::Java(client) = player.client.as_ref()
-                    && let Ok(data) = client.serialize_packet(&packet)
-                {
+                if let Ok(data) = client.serialize_packet(&packet) {
                     client.try_enqueue_packet(data);
                 }
             }
@@ -775,9 +662,7 @@ impl TrackedEntity {
                 .map(|p| VarInt(p.get_entity().entity_id))
                 .collect();
             let packet = CSetPassengers::new(VarInt(self.entity_id), &passenger_ids);
-            if let ClientPlatform::Java(client) = player.client.as_ref()
-                && let Ok(data) = client.serialize_packet(&packet)
-            {
+            if let Ok(data) = client.serialize_packet(&packet) {
                 client.try_enqueue_packet(data);
             }
         }
@@ -792,9 +677,7 @@ impl TrackedEntity {
                 .collect();
             let packet =
                 CSetPassengers::new(VarInt(vehicle.get_entity().entity_id), &passenger_ids);
-            if let ClientPlatform::Java(client) = player.client.as_ref()
-                && let Ok(data) = client.serialize_packet(&packet)
-            {
+            if let Ok(data) = client.serialize_packet(&packet) {
                 client.try_enqueue_packet(data);
             }
         }
@@ -802,24 +685,14 @@ impl TrackedEntity {
 
     pub fn remove_pairing(&self, player: &Player) {
         let entity_ids = [self.entity_id.into()];
-        match player.client.as_ref() {
-            ClientPlatform::Java(client) => {
-                let packet = CRemoveEntities::new(&entity_ids);
-                if let Ok(data) = client.serialize_packet(&packet) {
-                    client.try_enqueue_packet(data);
-                }
-            }
-            ClientPlatform::Bedrock(client) => {
-                let packet = CRemoveActor::new(VarLong(i64::from(self.entity_id)));
-                if let Ok(data) = client.serialize_packet(&packet) {
-                    client.try_enqueue_packet(data);
-                }
-            }
+        let ClientPlatform::Java(client) = player.client.as_ref();
+        let packet = CRemoveEntities::new(&entity_ids);
+        if let Ok(data) = client.serialize_packet(&packet) {
+            client.try_enqueue_packet(data);
         }
     }
 
     pub fn broadcast_removed(&self, _world: &World) {
-        let had_bedrock = self.bedrock_watchers.swap(0, Relaxed) > 0;
         let seen_by = {
             let mut guard = self
                 .seen_by
@@ -833,16 +706,6 @@ impl TrackedEntity {
         let entity_ids = [self.entity_id.into()];
         let je_packet = CRemoveEntities::new(&entity_ids);
         World::broadcast_java_players(&je_packet, seen_by.values());
-        if had_bedrock {
-            let be_packet = CRemoveActor::new(VarLong(i64::from(self.entity_id)));
-            World::broadcast_bedrock_grouped(
-                &be_packet,
-                seen_by.values().filter_map(|p| match p.client.as_ref() {
-                    ClientPlatform::Bedrock(be_client) => Some(be_client),
-                    ClientPlatform::Java(_) => None,
-                }),
-            );
-        }
     }
 
     /// Vanilla `TrackedEntity.removePlayer`: despawn on the client, only if it was paired.
@@ -862,9 +725,6 @@ impl TrackedEntity {
             .remove(&player.gameprofile.id)
             .is_some();
         if removed {
-            if matches!(player.client.as_ref(), ClientPlatform::Bedrock(_)) {
-                self.bedrock_watchers.fetch_sub(1, Relaxed);
-            }
             self.remove_pairing(player);
         }
     }
@@ -879,15 +739,10 @@ impl TrackedEntity {
         {
             return;
         }
-        let removed = self
-            .seen_by
+        self.seen_by
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .remove(&player.gameprofile.id)
-            .is_some();
-        if removed && matches!(player.client.as_ref(), ClientPlatform::Bedrock(_)) {
-            self.bedrock_watchers.fetch_sub(1, Relaxed);
-        }
+            .remove(&player.gameprofile.id);
     }
 
     pub fn send_to_tracking_players<P: ClientPacket + Sync>(&self, packet: &P, _world: &World) {
@@ -901,52 +756,6 @@ impl TrackedEntity {
         World::broadcast_java_players(packet, seen_by.values());
     }
 
-    pub fn send_to_tracking_players_bedrock<P: BClientPacket + Sync>(
-        &self,
-        packet: &P,
-        _world: &World,
-    ) {
-        if !self.has_bedrock_watchers() {
-            return;
-        }
-        let seen_by = self
-            .seen_by
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let recipients = seen_by.values().filter_map(|p| {
-            if let ClientPlatform::Bedrock(client) = p.client.as_ref() {
-                return Some(client);
-            }
-            None
-        });
-        World::broadcast_bedrock_grouped(packet, recipients);
-    }
-
-    pub fn send_to_tracking_players_editioned<J: ClientPacket + Sync, B: BClientPacket + Sync>(
-        &self,
-        je_packet: &J,
-        be_packet: &B,
-        _world: &World,
-    ) {
-        let seen_by = self
-            .seen_by
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if seen_by.is_empty() {
-            return;
-        }
-        World::broadcast_java_players(je_packet, seen_by.values());
-        if self.has_bedrock_watchers() {
-            World::broadcast_bedrock_grouped(
-                be_packet,
-                seen_by.values().filter_map(|p| match p.client.as_ref() {
-                    ClientPlatform::Bedrock(be_client) => Some(be_client),
-                    ClientPlatform::Java(_) => None,
-                }),
-            );
-        }
-    }
-
     pub fn send_to_tracking_players_and_self<P: ClientPacket + Sync>(
         &self,
         packet: &P,
@@ -955,21 +764,6 @@ impl TrackedEntity {
         self.send_to_tracking_players(packet, world);
         if let Some(player) = self.entity.get_player() {
             player.try_send_client_packet(packet);
-        }
-    }
-
-    pub fn send_to_tracking_players_and_self_editioned<
-        J: ClientPacket + Sync,
-        B: BClientPacket + Sync,
-    >(
-        &self,
-        je_packet: &J,
-        be_packet: &B,
-        world: &World,
-    ) {
-        self.send_to_tracking_players_editioned(je_packet, be_packet, world);
-        if let Some(player) = self.entity.get_player() {
-            player.try_enqueue_packet_editioned(je_packet, be_packet);
         }
     }
 
@@ -987,40 +781,6 @@ impl TrackedEntity {
             return;
         }
         World::broadcast_java_players(packet, seen_by.values().filter(|p| filter(p)));
-    }
-
-    pub fn send_to_tracking_players_filtered_editioned<
-        J: ClientPacket + Sync,
-        B: BClientPacket + Sync,
-        F: Fn(&Player) -> bool,
-    >(
-        &self,
-        je_packet: &J,
-        be_packet: &B,
-        _world: &World,
-        filter: F,
-    ) {
-        let seen_by = self
-            .seen_by
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if seen_by.is_empty() {
-            return;
-        }
-        if !self.has_bedrock_watchers() {
-            World::broadcast_java_players(je_packet, seen_by.values().filter(|p| filter(p)));
-            return;
-        }
-        let mut java_recipients = Vec::new();
-        let mut bedrock_recipients = Vec::new();
-        for p in seen_by.values().filter(|p| filter(p)) {
-            match p.client.as_ref() {
-                ClientPlatform::Java(java_client) => java_recipients.push(java_client),
-                ClientPlatform::Bedrock(be_client) => bedrock_recipients.push(be_client),
-            }
-        }
-        World::broadcast_java_clients(je_packet, java_recipients.into_iter());
-        World::broadcast_bedrock_grouped(be_packet, bedrock_recipients.into_iter());
     }
 }
 

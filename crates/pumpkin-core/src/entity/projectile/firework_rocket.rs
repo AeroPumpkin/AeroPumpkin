@@ -7,7 +7,6 @@ use crate::{
 use pumpkin_data::data_component_impl::FireworksImpl;
 use pumpkin_data::entity::EntityStatus;
 use pumpkin_data::item_stack::ItemStack;
-use pumpkin_protocol::bedrock::server::actor_event::ActorEventID;
 use pumpkin_util::{
     math::vector3::Vector3,
     random::{RandomGenerator, RandomImpl, get_seed, xoroshiro128::Xoroshiro},
@@ -97,11 +96,7 @@ impl FireworkRocketEntity {
                 return;
             }
         }
-        world.send_entity_status(
-            entity,
-            EntityStatus::FireworksExplode,
-            Some(ActorEventID::FireworksExplode),
-        );
+        world.send_entity_status(entity, EntityStatus::FireworksExplode);
 
         entity.remove();
     }

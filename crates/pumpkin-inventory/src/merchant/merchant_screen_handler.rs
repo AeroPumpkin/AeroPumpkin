@@ -218,21 +218,6 @@ impl MerchantScreenHandler {
         true
     }
 
-    /// Completes a trade selected through Bedrock's item-stack request protocol.
-    ///
-    /// Bedrock moves the result directly between named containers instead of
-    /// sending Java's slot-click action, so the caller has already validated
-    /// that the result can be inserted into its destination.
-    pub fn complete_bedrock_trade(&mut self, player: &dyn InventoryPlayer) -> bool {
-        if !self.complete_trade(player) {
-            return false;
-        }
-        self.update_result_slot();
-        self.notify_trade_updated();
-        self.send_content_updates();
-        true
-    }
-
     fn can_fully_insert(&self, stack: &ItemStack, start: usize, end: usize) -> bool {
         let mut remaining = stack.item_count;
         for slot in &self.get_behaviour().slots[start..end] {
@@ -710,35 +695,6 @@ mod tests {
         assert_eq!(player.traded.load(Ordering::Relaxed), 1);
         assert_eq!(trade_count.load(Ordering::Relaxed), 1);
         assert_eq!(player.experience.load(Ordering::Relaxed), 0);
-    }
-
-    #[test]
-    fn bedrock_result_request_commits_the_trade() {
-        let (player_inventory, merchant_inventory) = inventories();
-        merchant_inventory.set_stack(0, ItemStack::new(12, &Item::EMERALD));
-        let player = TestPlayer::new(player_inventory.clone());
-        let mut handler = MerchantScreenHandler::new(
-            1,
-            &player_inventory,
-            merchant_inventory.clone(),
-            vec![bookshelf_offer()],
-        );
-        let trade_count = Arc::new(AtomicUsize::new(0));
-        handler.on_trade = Some(Box::new({
-            let trade_count = trade_count.clone();
-            move |_| {
-                trade_count.fetch_add(1, Ordering::Relaxed);
-            }
-        }));
-        handler.update_result_slot();
-
-        assert!(handler.complete_bedrock_trade(&player));
-
-        assert_eq!(handler.offers[0].uses, 1);
-        assert_eq!(merchant_inventory.get_stack(0).item_count, 3);
-        assert_eq!(player.traded.load(Ordering::Relaxed), 1);
-        assert_eq!(trade_count.load(Ordering::Relaxed), 1);
-        assert!(merchant_inventory.get_stack(2).is_empty());
     }
 
     #[test]

@@ -1538,19 +1538,9 @@ pub trait Mob: EntityBase + Send + Sync {
     fn can_randomly_teleport_to(&self, _x: f64, _y: f64, _z: f64) -> bool {
         true
     }
-    fn mob_bedrock_identifier(&self) -> Option<&'static str> {
-        None
-    }
 
     /// Metadata which must accompany this mob whenever it is spawned for a Java client.
     fn mob_java_spawn_metadata(&self, _version: JavaMinecraftVersion) -> Option<Box<[u8]>> {
-        None
-    }
-
-    /// Metadata which must accompany this mob whenever it is spawned for a Bedrock client.
-    fn mob_bedrock_spawn_metadata(
-        &self,
-    ) -> Option<pumpkin_protocol::bedrock::client::set_actor_data::SyncedActorDataList> {
         None
     }
 

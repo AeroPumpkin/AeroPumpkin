@@ -11,9 +11,6 @@ use pumpkin_data::sound::Sound;
 use pumpkin_data::tag::{self, Taggable};
 use pumpkin_inventory::mount_screen_handler::{MountEquipFilter, MountEquipFilters};
 use pumpkin_nbt::compound::NbtCompound;
-use pumpkin_protocol::bedrock::client::set_actor_data::{
-    MetadataValue, SyncedActorDataList, entity_data_key,
-};
 use pumpkin_protocol::codec::var_int::VarInt;
 use rand::RngExt;
 
@@ -80,7 +77,6 @@ impl HorseEntity {
         self.variant.store(variant, Ordering::Relaxed);
         let entity = self.get_entity();
         entity.set_synced_data(pumpkin_data::tracked_data::horse::VARIANT, VarInt(variant));
-        entity.send_bedrock_actor_data(&self.bedrock_variant_data());
     }
 }
 
@@ -198,20 +194,6 @@ crate::impl_abstract_horse!(HorseEntity, {
             _ => group_size + 1,
         };
         Some(SpawnGroupData::Horse { color, group_size })
-    }
-
-    fn bedrock_variant_data(&self) -> SyncedActorDataList {
-        let variant = self.get_variant();
-        let mut data = SyncedActorDataList::new();
-        data.set(
-            entity_data_key::VARIANT,
-            MetadataValue::Int(color_id(variant)),
-        );
-        data.set(
-            entity_data_key::MARK_VARIANT,
-            MetadataValue::Int(markings_id(variant)),
-        );
-        data
     }
 
     fn ambient_sound(&self) -> Option<Sound> {

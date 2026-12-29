@@ -2,15 +2,8 @@ use crate::block::entities::{BlockEntity, block_entity_from_nbt};
 use crossbeam::channel::Receiver;
 use dashmap::DashMap;
 use pumpkin_data::chunk::Biome;
-use pumpkin_data::item::{BedrockItem, BedrockItemVersion};
 use pumpkin_data::packet::CURRENT_MC_VERSION;
 use pumpkin_data::poi_type::PoiType;
-use pumpkin_protocol::bedrock::client::item_registry::{CItemRegistry, ItemData};
-use pumpkin_protocol::bedrock::client::level_event::{CLevelEvent, LevelEvent};
-use pumpkin_protocol::bedrock::client::{
-    CBiomeDefinitionList, CJigsawStructureData, CVoxelShapes, block_actor_data::CBlockActorData,
-};
-use pumpkin_protocol::bedrock::network_item::NetworkItemDescriptor;
 use pumpkin_protocol::codec::data_component::data_to_proto_sound;
 use pumpkin_world::generation::proto_chunk::GenerationCache;
 use pumpkin_world::poi::{PoiStorage, SectionPos};
@@ -53,7 +46,7 @@ use crate::{
     command::client_suggestions,
     entity::{Entity, EntityBase, RemovalReason, player::Player, r#type::from_type},
     error::PumpkinError,
-    net::{ClientPlatform, bedrock::BedrockClient, java::JavaClient},
+    net::{ClientPlatform, java::JavaClient},
     plugin::{
         block::block_break::BlockBreakEvent,
         player::{
@@ -89,17 +82,10 @@ use pumpkin_data::{
     sound::{Sound, SoundCategory},
     world::{RAW, WorldEvent},
 };
-use pumpkin_data::{
-    BlockDirection, BlockState, HorizontalFacingExt,
-    block_properties::{ChestLikeProperties, ChestType},
-    tag::Taggable,
-    translation,
-};
+use pumpkin_data::{BlockDirection, BlockState, HorizontalFacingExt, translation};
 use pumpkin_inventory::screen_handler::InventoryPlayer;
 use pumpkin_inventory::{Clearable, Inventory};
 use pumpkin_nbt::compound::NbtCompound;
-use pumpkin_protocol::bedrock::client::set_actor_data::{CSetActorData, PropertySyncData};
-use pumpkin_protocol::bedrock::client::start_game::{CStartGame, ServerTelemetryData};
 use pumpkin_protocol::java::client::play::{
     CBlockUpdate, CDisguisedChatMessage, CExplosion, CRespawn, CSetBlockDestroyStage, CWorldEvent,
     PlayerSpawnData,
@@ -107,27 +93,8 @@ use pumpkin_protocol::java::client::play::{
 use pumpkin_protocol::java::client::play::{CPlayerSpawnPosition, CSystemChatMessage};
 use pumpkin_protocol::java::client::play::{CSetEntityMetadata, Metadata};
 use pumpkin_protocol::{
-    BClientPacket, ClientPacket, IdOr, SoundEvent,
-    bedrock::{
-        client::{
-            block_event::CBlockEvent as CBedrockBlockEvent,
-            common::BuildPlatform,
-            creative_content::{
-                CCreativeContent, CreativeCategory, CreativeGroupInfoPayload,
-                CreativeItemEntryPayload,
-            },
-            level_sound_event::CLevelSoundEvent,
-            player_list::{CPlayerList, PlayerListEntry, Skin},
-            remove_actor::CRemoveActor,
-            start_game::{Experiments, GamePublishSetting, LevelSettings},
-            update_attributes::{AttributeData, CUpdateAttributes},
-        },
-        server::{
-            actor_event::{ActorEventID, SActorEvent},
-            text::SText,
-        },
-    },
-    codec::{var_int::VarInt, var_long::VarLong, var_uint::VarUInt, var_ulong::VarULong},
+    ClientPacket, IdOr, SoundEvent,
+    codec::var_int::VarInt,
     java::{
         self,
         client::play::{
@@ -156,10 +123,7 @@ use pumpkin_util::{
     random::{RandomImpl, get_seed, xoroshiro128::Xoroshiro},
 };
 use pumpkin_world::world::{GetBlockError, WorldPortalExt};
-use pumpkin_world::{
-    CURRENT_BEDROCK_MC_VERSION, biome,
-    chunk::{io::Dirtiable, palette::bedrock_water_state},
-};
+use pumpkin_world::{biome, chunk::io::Dirtiable};
 use pumpkin_world::{chunk::ChunkData, chunk_system::ChunkPos, world::BlockAccessor};
 use pumpkin_world::{
     level::Level,
@@ -199,39 +163,6 @@ const WORLD_EVENT_RANGE: f64 = 64.0;
 /// How far from a player a global world event is placed at most, in blocks.
 const GLOBAL_EVENT_DISTANCE: f64 = 32.0;
 pub const MOON_BRIGHTNESS_PER_PHASE: [f32; 8] = [1.0, 0.75, 0.5, 0.25, 0.0, 0.25, 0.5, 0.75];
-
-fn bedrock_chest_block_actor(state_id: BlockStateId, position: BlockPos) -> Option<NbtCompound> {
-    let (block, _) = BlockState::from_id_with_block(state_id);
-    if !block.has_tag(&pumpkin_data::tag::Block::C_CHESTS_WOODEN) {
-        return None;
-    }
-
-    // Block actor tags describe the chest itself. Container contents are synchronized
-    // through inventory packets and must not be exposed in chunk data.
-    let mut nbt = NbtCompound::new();
-    nbt.put_string("id", "Chest".to_string());
-    nbt.put_int("x", position.0.x);
-    nbt.put_int("y", position.0.y);
-    nbt.put_int("z", position.0.z);
-    nbt.put_bool("isMovable", true);
-
-    let properties = ChestLikeProperties::from_state_id(state_id);
-    if properties.r#type != ChestType::Single {
-        let direction = if properties.r#type == ChestType::Left {
-            properties.facing.rotate_clockwise()
-        } else {
-            properties.facing.rotate_counter_clockwise()
-        };
-        let pair = position.offset(direction.to_offset());
-        nbt.put_int("pairx", pair.0.x);
-        nbt.put_int("pairz", pair.0.z);
-        if properties.r#type == ChestType::Right {
-            nbt.put_bool("pairlead", true);
-        }
-    }
-
-    Some(nbt)
-}
 
 use rustc_hash::{FxHashMap, FxHashSet};
 
@@ -349,8 +280,8 @@ pub struct World {
 
 #[derive(Clone, Copy)]
 pub(crate) enum BlockBreakingProgress {
-    Start { stage: i32, speed: f32 },
-    Update { stage: i32, speed: Option<f32> },
+    Start { stage: i32 },
+    Update { stage: i32 },
     Stop,
 }
 
@@ -970,24 +901,9 @@ impl World {
     /// Broadcasts an entity status update / event to all players tracking the specified entity,
     /// and to the entity itself if it is a player.
     /// Matching Vanilla's `ServerLevel.broadcastEntityEvent(entity, event)`.
-    pub fn broadcast_entity_event(
-        &self,
-        entity: &Entity,
-        java_status: EntityStatus,
-        bedrock_status: Option<ActorEventID>,
-    ) {
-        let je_packet = CEntityStatus::new(entity.entity_id, java_status as i8);
-        if let Some(be_event) = bedrock_status {
-            let be_packet = SActorEvent {
-                target_runtime_id: VarULong(entity.entity_id as u64),
-                event_id: be_event,
-                data: VarInt(0),
-                fire_at_position: None,
-            };
-            self.send_to_tracking_players_and_self_editioned(entity, &je_packet, &be_packet);
-        } else {
-            self.send_to_tracking_players_and_self(entity, &je_packet);
-        }
+    pub fn broadcast_entity_event(&self, entity: &Entity, status: EntityStatus) {
+        let je_packet = CEntityStatus::new(entity.entity_id, status as i8);
+        self.send_to_tracking_players_and_self(entity, &je_packet);
     }
 
     /// Broadcasts a damage event to all players tracking the specified entity,
@@ -1012,30 +928,14 @@ impl World {
     }
 
     /// Sends an entity status update to all players tracking the specified entity.
-    pub fn send_entity_status(
-        &self,
-        entity: &Entity,
-        java_status: EntityStatus,
-        bedrock_status: Option<ActorEventID>,
-    ) {
-        self.broadcast_entity_event(entity, java_status, bedrock_status);
+    pub fn send_entity_status(&self, entity: &Entity, status: EntityStatus) {
+        self.broadcast_entity_event(entity, status);
     }
 
     pub fn send_remove_mob_effect(&self, entity: &Entity, effect_type: &'static StatusEffect) {
         let je_packet =
             CRemoveMobEffect::new(entity.entity_id.into(), VarInt(i32::from(effect_type.id)));
-
-        let be_packet = pumpkin_protocol::bedrock::client::CMobEffect {
-            target_runtime_id: VarULong(entity.entity_id as u64),
-            event_id: pumpkin_protocol::bedrock::client::CMobEffect::EVENT_REMOVE,
-            effect_id: VarInt(effect_type.to_bedrock_id()),
-            effect_amplifier: VarInt(0),
-            show_particles: false,
-            effect_duration_ticks: VarInt(0),
-            tick: VarULong(0),
-            ambient: false,
-        };
-        self.send_to_tracking_players_and_self_editioned(entity, &je_packet, &be_packet);
+        self.send_to_tracking_players_and_self(entity, &je_packet);
     }
 
     pub fn send_add_mob_effect(&self, entity: &Entity, effect: &pumpkin_data::potion::Effect) {
@@ -1058,44 +958,12 @@ impl World {
             flags,
         );
 
-        let be_packet = pumpkin_protocol::bedrock::client::CMobEffect {
-            target_runtime_id: VarULong(entity.entity_id as u64),
-            event_id: pumpkin_protocol::bedrock::client::CMobEffect::EVENT_ADD,
-            effect_id: VarInt(effect.effect_type.to_bedrock_id()),
-            effect_amplifier: VarInt(i32::from(effect.amplifier)),
-            show_particles: effect.show_particles,
-            effect_duration_ticks: VarInt(effect.duration),
-            tick: VarULong(0),
-            ambient: effect.ambient,
-        };
-
-        self.send_to_tracking_players_and_self_editioned(entity, &je_packet, &be_packet);
+        self.send_to_tracking_players_and_self(entity, &je_packet);
     }
 
     pub fn send_to_tracking_players<P: ClientPacket + Sync>(&self, entity: &Entity, packet: &P) {
         if let Some(tracked) = self.entity_tracker.get_tracked_entity(entity.entity_id) {
             tracked.send_to_tracking_players(packet, self);
-        }
-    }
-
-    pub fn send_to_tracking_players_bedrock<P: BClientPacket + Sync>(
-        &self,
-        entity: &Entity,
-        packet: &P,
-    ) {
-        if let Some(tracked) = self.entity_tracker.get_tracked_entity(entity.entity_id) {
-            tracked.send_to_tracking_players_bedrock(packet, self);
-        }
-    }
-
-    pub fn send_to_tracking_players_editioned<J: ClientPacket + Sync, B: BClientPacket + Sync>(
-        &self,
-        entity: &Entity,
-        je_packet: &J,
-        be_packet: &B,
-    ) {
-        if let Some(tracked) = self.entity_tracker.get_tracked_entity(entity.entity_id) {
-            tracked.send_to_tracking_players_editioned(je_packet, be_packet, self);
         }
     }
 
@@ -1109,20 +977,6 @@ impl World {
         }
     }
 
-    pub fn send_to_tracking_players_and_self_editioned<
-        J: ClientPacket + Sync,
-        B: BClientPacket + Sync,
-    >(
-        &self,
-        entity: &Entity,
-        je_packet: &J,
-        be_packet: &B,
-    ) {
-        if let Some(tracked) = self.entity_tracker.get_tracked_entity(entity.entity_id) {
-            tracked.send_to_tracking_players_and_self_editioned(je_packet, be_packet, self);
-        }
-    }
-
     pub fn send_to_tracking_players_filtered<P: ClientPacket + Sync, F: Fn(&Player) -> bool>(
         &self,
         entity: &Entity,
@@ -1131,22 +985,6 @@ impl World {
     ) {
         if let Some(tracked) = self.entity_tracker.get_tracked_entity(entity.entity_id) {
             tracked.send_to_tracking_players_filtered(packet, self, filter);
-        }
-    }
-
-    pub fn send_to_tracking_players_filtered_editioned<
-        J: ClientPacket + Sync,
-        B: BClientPacket + Sync,
-        F: Fn(&Player) -> bool,
-    >(
-        &self,
-        entity: &Entity,
-        je_packet: &J,
-        be_packet: &B,
-        filter: F,
-    ) {
-        if let Some(tracked) = self.entity_tracker.get_tracked_entity(entity.entity_id) {
-            tracked.send_to_tracking_players_filtered_editioned(je_packet, be_packet, self, filter);
         }
     }
 
@@ -1225,7 +1063,7 @@ impl World {
                 continue;
             }
             let chunk_pos = event.pos.chunk_position();
-            self.broadcast_to_chunk_editioned(
+            self.broadcast_to_chunk(
                 chunk_pos,
                 &CBlockEvent::new(
                     event.pos,
@@ -1233,11 +1071,6 @@ impl World {
                     event.data,
                     VarInt(block.id.as_u16() as i32),
                 ),
-                &CBedrockBlockEvent {
-                    block_position: event.pos,
-                    event_type: event.r#type.into(),
-                    event_value: event.data.into(),
-                },
             );
         }
     }
@@ -1276,33 +1109,14 @@ impl World {
     ) {
         Self::broadcast_java_clients(
             packet,
-            players.filter_map(|player| match player.client.as_ref() {
-                ClientPlatform::Java(java_client) => Some(java_client),
-                ClientPlatform::Bedrock(_) => None,
+            players.map(|player| {
+                let ClientPlatform::Java(java_client) = player.client.as_ref();
+                java_client
             }),
         );
     }
 
-    fn broadcast_bedrock_grouped<'a, P: BClientPacket>(
-        packet: &P,
-        recipients: impl Iterator<Item = &'a Arc<BedrockClient>>,
-    ) {
-        for recipient in recipients {
-            match recipient.serialize_packet(packet) {
-                Ok(packet_data) => recipient.try_enqueue_packet(packet_data),
-                Err(err) => {
-                    error!(
-                        "Failed to serialize bedrock packet {}: {}",
-                        std::any::type_name::<P>(),
-                        err
-                    );
-                }
-            }
-        }
-    }
-
     /// Broadcasts a packet to all connected players within the world.
-    /// Please avoid this as we want to replace it with `broadcast_editioned`
     ///
     /// Sends the specified packet to every player currently logged in to the world.
     ///
@@ -1314,30 +1128,7 @@ impl World {
 
     pub fn broadcast_system_message(&self, message: &TextComponent, overlay: bool) {
         let je_packet = CSystemChatMessage::new(message, overlay);
-        let be_packet = Self::component_to_bedrock_text(message);
-        self.broadcast_editioned(&je_packet, &be_packet);
-    }
-
-    fn component_to_bedrock_text(message: &TextComponent) -> SText<'static> {
-        match &*message.0.content {
-            pumpkin_util::text::TextContent::Translate {
-                translate,
-                bedrock_translate,
-                with,
-            } => {
-                let key = bedrock_translate.as_deref().unwrap_or(translate.as_ref());
-                let parameters = with
-                    .iter()
-                    .map(pumpkin_util::text::TextComponentBase::to_bedrock_string)
-                    .collect();
-                SText::translation(key.to_string(), parameters)
-            }
-            _ => SText::system_message(
-                message
-                    .0
-                    .to_bedrock_legacy(pumpkin_util::translation::Locale::EnUs),
-            ),
-        }
+        self.broadcast_packet_all(&je_packet);
     }
 
     pub fn broadcast_message(
@@ -1347,28 +1138,10 @@ impl World {
         chat_type: u8,
         target_name: Option<&TextComponent>,
     ) {
-        let be_packet = SText::new(message.clone().get_text(), sender_name.clone().get_text());
         let je_packet =
             CDisguisedChatMessage::new(message, (chat_type + 1).into(), sender_name, target_name);
 
-        self.broadcast_editioned(&je_packet, &be_packet);
-    }
-
-    // This should replace broadcast_packet_all at some point
-    pub fn broadcast_editioned<J: ClientPacket, B: BClientPacket>(
-        &self,
-        je_packet: &J,
-        be_packet: &B,
-    ) {
-        let players = self.players.load();
-        Self::broadcast_java_players(je_packet, players.iter());
-        Self::broadcast_bedrock_grouped(
-            be_packet,
-            players.iter().filter_map(|p| match p.client.as_ref() {
-                ClientPlatform::Bedrock(be) => Some(be),
-                ClientPlatform::Java(_) => None,
-            }),
-        );
+        self.broadcast_packet_all(&je_packet);
     }
 
     pub fn broadcast_chat_message(
@@ -1453,54 +1226,18 @@ impl World {
             .messages_sent += 1;
     }
 
-    pub fn broadcast_packet_except_editioned<J: ClientPacket, B: BClientPacket>(
-        &self,
-        except: &[uuid::Uuid],
-        je_packet: &J,
-        be_packet: &B,
-    ) {
-        let players = self.players.load();
-        Self::broadcast_java_players(
-            je_packet,
-            players
-                .iter()
-                .filter(|p| !except.contains(&p.gameprofile.id)),
-        );
-        Self::broadcast_bedrock_grouped(
-            be_packet,
-            players.iter().filter_map(|p| {
-                if except.contains(&p.gameprofile.id) {
-                    return None;
-                }
-                match p.client.as_ref() {
-                    ClientPlatform::Bedrock(be_client) => Some(be_client),
-                    ClientPlatform::Java(_) => None,
-                }
-            }),
-        );
-    }
-
     /// Broadcasts the skin layers of a player, encoding the metadata for each Java client's own
     /// protocol version since the tracked data index differs between versions.
-    fn broadcast_skin_parts<B: BClientPacket>(
-        &self,
-        except: &[uuid::Uuid],
-        entity_id: i32,
-        skin_parts: u8,
-        be_packet: &B,
-    ) {
+    fn broadcast_skin_parts(&self, except: &[uuid::Uuid], entity_id: i32, skin_parts: u8) {
         let players = self.players.load();
         let mut java_recipients = Vec::new();
-        let mut bedrock_recipients = Vec::new();
 
         for p in players.iter() {
             if except.contains(&p.gameprofile.id) {
                 continue;
             }
-            match p.client.as_ref() {
-                ClientPlatform::Java(java_client) => java_recipients.push(java_client),
-                ClientPlatform::Bedrock(be_client) => bedrock_recipients.push(be_client),
-            }
+            let ClientPlatform::Java(java_client) = p.client.as_ref();
+            java_recipients.push(java_client);
         }
 
         if !java_recipients.is_empty() {
@@ -1522,8 +1259,6 @@ impl World {
             let packet = CSetEntityMetadata::new(entity_id.into(), buf.into());
             Self::broadcast_java_clients(&packet, java_recipients.into_iter());
         }
-
-        Self::broadcast_bedrock_grouped(be_packet, bedrock_recipients.into_iter());
     }
 
     /// Broadcasts a packet to all connected players within the world, excluding the specified players.
@@ -1722,35 +1457,6 @@ impl World {
             &[],
         );
         self.broadcast_packet_all(&packet);
-    }
-
-    /// Plays a Bedrock level sound for players close enough to hear it.
-    pub fn play_bedrock_level_sound(
-        &self,
-        sound_id: &str,
-        position: &Vector3<f64>,
-        extra_data: i32,
-    ) {
-        let packet = CLevelSoundEvent {
-            sound_event: sound_id.to_string(),
-            position: Vector3::new(position.x as f32, position.y as f32, position.z as f32),
-            data: VarInt(extra_data),
-            actor_identifier: String::new(),
-            is_baby: false,
-            is_global: false,
-            actor_unique_id: 0,
-            fire_at_position: None,
-        };
-        let chunk_pos = BlockPos::floored_v(*position).chunk_position();
-
-        for player in self.players.load().iter() {
-            if is_within_chebyshev_distance(chunk_pos, player.get_entity().chunk_pos.load(), 1)
-                && let ClientPlatform::Bedrock(client) = player.client.as_ref()
-                && let Ok(data) = client.serialize_packet(&packet)
-            {
-                client.try_enqueue_packet(data);
-            }
-        }
     }
 
     pub fn play_sound_expect(
@@ -2220,11 +1926,9 @@ impl World {
             let chunk_pos = Vector2::new(chunk_section.x, chunk_section.z);
             if updates.len() == 1 {
                 let (block_pos, block_state_id) = updates[0];
-                let be_block_id = BlockState::to_be_network_id(block_state_id);
-                self.broadcast_to_chunk_editioned(
+                self.broadcast_to_chunk(
                     chunk_pos,
                     &CBlockUpdate::new(block_pos, (block_state_id.as_u32() as i32).into()),
-                    &pumpkin_protocol::bedrock::client::CUpdateBlock::new(block_pos, be_block_id),
                 );
                 if let Some(block_entity) = self.get_block_entity(&block_pos)
                     && let Some(nbt) = block_entity.chunk_data_nbt()
@@ -2239,62 +1943,8 @@ impl World {
                         ),
                     );
                 }
-                if let Some(data) = self.bedrock_block_entity_data(block_state_id, block_pos) {
-                    self.broadcast_to_chunk_bedrock(
-                        chunk_pos,
-                        &CBlockActorData::new(block_pos, data),
-                    );
-                }
             } else {
-                let players = self.players.load();
-                let mut java_recipients = Vec::new();
-
-                let recipients = players.iter().filter(|p| {
-                    p.watched_section
-                        .load()
-                        .is_within_distance(chunk_pos.x, chunk_pos.y)
-                });
-
-                let mut bedrock_packets = Vec::new();
-                for (block_pos, block_state_id) in &updates {
-                    let be_block_id = BlockState::to_be_network_id(*block_state_id);
-                    let update_packet = pumpkin_protocol::bedrock::client::CUpdateBlock::new(
-                        *block_pos,
-                        be_block_id,
-                    );
-                    let actor_packet = self
-                        .bedrock_block_entity_data(*block_state_id, *block_pos)
-                        .map(|data| CBlockActorData::new(*block_pos, data));
-                    bedrock_packets.push((update_packet, actor_packet));
-                }
-
-                let mut bedrock_recipients = Vec::new();
-                for p in recipients {
-                    match p.client.as_ref() {
-                        ClientPlatform::Java(java_client) => java_recipients.push(java_client),
-                        ClientPlatform::Bedrock(be_client) => {
-                            bedrock_recipients.push(be_client);
-                        }
-                    }
-                }
-
-                for be_client in bedrock_recipients {
-                    for (update_packet, actor_packet) in &bedrock_packets {
-                        if let Ok(data) = be_client.serialize_packet(update_packet) {
-                            be_client.try_enqueue_packet(data);
-                        }
-                        if let Some(actor_packet) = actor_packet
-                            && let Ok(data) = be_client.serialize_packet(actor_packet)
-                        {
-                            be_client.try_enqueue_packet(data);
-                        }
-                    }
-                }
-
-                Self::broadcast_java_clients(
-                    &CMultiBlockUpdate::new(&updates),
-                    java_recipients.into_iter(),
-                );
+                self.broadcast_to_chunk(chunk_pos, &CMultiBlockUpdate::new(&updates));
 
                 for (block_pos, _) in &updates {
                     if let Some(block_entity) = self.get_block_entity(block_pos)
@@ -2309,36 +1959,6 @@ impl World {
                                 bytes.as_ref().into(),
                             ),
                         );
-                    }
-                }
-            }
-
-            let mut bedrock_water_packets = Vec::new();
-            for (block_pos, block_state_id) in &updates {
-                let water_state = bedrock_water_state(*block_state_id);
-                let packet = pumpkin_protocol::bedrock::client::CUpdateBlock::with_layer(
-                    *block_pos,
-                    BlockState::to_be_network_id(water_state),
-                    1,
-                );
-                bedrock_water_packets.push(packet);
-            }
-
-            if !bedrock_water_packets.is_empty() {
-                let players = self.players.load();
-                let recipients = players.iter().filter(|player| {
-                    player
-                        .watched_section
-                        .load()
-                        .is_within_distance(chunk_pos.x, chunk_pos.y)
-                });
-                for player in recipients {
-                    if let ClientPlatform::Bedrock(client) = player.client.as_ref() {
-                        for packet in &bedrock_water_packets {
-                            if let Ok(data) = client.serialize_packet(packet) {
-                                client.try_enqueue_packet(data);
-                            }
-                        }
                     }
                 }
             }
@@ -3362,497 +2982,6 @@ impl World {
             .unwrap_or(self.min_y)
     }
 
-    #[allow(clippy::too_many_lines)]
-    pub async fn spawn_bedrock_player(
-        &self,
-        base_config: &BasicConfiguration,
-        player: Arc<Player>,
-        server: &Arc<Server>,
-    ) {
-        static CREATIVE_CONTENT: std::sync::OnceLock<(
-            Vec<CreativeGroupInfoPayload>,
-            Vec<CreativeItemEntryPayload>,
-        )> = std::sync::OnceLock::new();
-
-        let level_info = server.level_info.load();
-        let (rain_level, lightning_level) = {
-            let weather = self
-                .weather
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            (weather.rain_level, weather.thunder_level)
-        };
-        let runtime_id = player.entity_id() as u64;
-        let (position, yaw, pitch) = if player.has_played_before.load(Ordering::Relaxed) {
-            let position = player.position();
-            let yaw = player.get_entity().yaw.load(); //info.spawn_angle;
-            let pitch = player.get_entity().pitch.load();
-
-            (position, yaw, pitch)
-        } else {
-            let spawn_position = Vector2::new(level_info.spawn_x, level_info.spawn_z);
-            let chunk_pos = Vector2::new(level_info.spawn_x >> 4, level_info.spawn_z >> 4);
-            self.level.get_or_fetch_chunk(chunk_pos, |_| ()).await;
-            let top = self.get_top_block(spawn_position);
-            let pos_y = if top > self.dimension.min_y {
-                top + 1
-            } else {
-                level_info.spawn_y
-            };
-
-            let position = Vector3::new(
-                f64::from(level_info.spawn_x) + 0.5,
-                f64::from(pos_y),
-                f64::from(level_info.spawn_z) + 0.5,
-            );
-            (position, level_info.spawn_yaw, level_info.spawn_pitch)
-        };
-
-        // Keep the server-side transform aligned with the StartGame position. In
-        // particular, this ensures an early disconnect persists the real spawn.
-        player.living_entity.entity.set_pos(position);
-        player.living_entity.entity.set_rotation(yaw, pitch);
-        player.living_entity.entity.last_pos.store(position);
-
-        // Todo make the data less spread
-        let level_settings = LevelSettings {
-            seed: self.level.seed.0,
-            spawn_biome_type: 0,
-            custom_biome_name: String::new(),
-            dimension: VarInt(0),
-            generator_type: VarInt(1),
-            world_gamemode: server
-                .defaultgamemode
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .gamemode
-                .into(),
-            hardcore: base_config.hardcore,
-            difficulty: VarInt(level_info.difficulty as i32),
-            spawn_position: BlockPos::new(
-                level_info.spawn_x,
-                level_info.spawn_y,
-                level_info.spawn_z,
-            ),
-            has_achievements_disabled: false,
-            editor_world_type: VarInt(0),
-            is_created_in_editor: false,
-            is_exported_from_editor: false,
-            day_cycle_stop_time: VarInt(-1),
-            education_edition_offer: VarUInt(0),
-            has_education_features_enabled: false,
-            education_product_id: String::new(),
-            rain_level,
-            lightning_level,
-            has_confirmed_platform_locked_content: false,
-            was_multiplayer_intended: true,
-            was_lan_broadcasting_intended: true,
-            xbox_live_broadcast_setting: GamePublishSetting::Public,
-            platform_broadcast_setting: GamePublishSetting::Public,
-            commands_enabled: level_info.allow_commands,
-            is_texture_packs_required: false,
-            rule_data: Vec::new(),
-            experiments: Experiments {
-                toggles: Vec::new(),
-                experiments_ever_toggled: false,
-            },
-            bonus_chest: false,
-            has_start_with_map_enabled: false,
-            // TODO Bedrock permission level are different
-            permission_level: 2,
-            server_simulation_distance: server
-                .advanced_config
-                .networking
-                .bedrock
-                .simulation_distance
-                .get()
-                .into(),
-            has_locked_behavior_pack: false,
-            has_locked_resource_pack: false,
-            is_from_locked_world_template: false,
-            is_using_msa_gamertags_only: false,
-            is_from_world_template: false,
-            is_world_template_option_locked: false,
-            is_only_spawning_v1_villagers: false,
-            is_disabling_personas: false,
-            is_disabling_custom_skins: false,
-            emote_chat_muted: false,
-            game_version: CURRENT_BEDROCK_MC_VERSION.into(),
-            limited_world_width: 0,
-            limited_world_height: 0,
-            new_nether: true,
-            edu_shared_uri_button_name: String::new(),
-            edu_shared_uri_link_uri: String::new(),
-            override_force_experimental_gameplay_has_value: false,
-            chat_restriction_level: 0,
-            disable_player_interactions: false,
-            server_editor_connection_policy: VarInt(0),
-            allow_anonymous_block_drops_in_editor_worlds: false,
-        };
-        drop(level_info);
-
-        let Some(client) = player.client.bedrock() else {
-            return;
-        };
-
-        let start_game = CStartGame {
-            entity_id: VarLong(runtime_id as _),
-            runtime_entity_id: VarULong(runtime_id),
-            player_gamemode: player.gamemode.load().into(),
-            // Bedrock represents the local player at eye height; Pumpkin stores feet position.
-            position: Vector3::new(
-                position.x as f32,
-                position.y as f32 + player.get_entity().entity_type.eye_height,
-                position.z as f32,
-            ),
-            pitch,
-            yaw,
-            level_settings,
-            level_id: String::new(),
-            level_name: "Pumpkin world".to_string(),
-            premium_world_template_id: String::new(),
-            is_trial: false,
-            rewind_history_size: VarInt(0),
-            server_authoritative_block_breaking: true,
-            current_level_time: self.get_world_age() as _,
-            enchantment_seed: VarInt(0),
-            block_properties_size: VarUInt(0),
-            // TODO Make this unique
-            multiplayer_correlation_id: Uuid::default().to_string(),
-            enable_itemstack_net_manager: true,
-            server_version: "Pumpkin Rust Server".to_string(),
-            compound_id: 10,
-            compound_len: VarUInt(0),
-            compound_end: 0,
-            block_registry_checksum: 0,
-            world_template_id: Uuid::nil(),
-            enable_clientside_generation: false,
-            blocknetwork_ids_are_hashed: true,
-            server_auth_sounds: true,
-            server_join_information: None,
-            telemetry: ServerTelemetryData {
-                server_id: String::new(),
-                scenario_id: String::new(),
-                world_id: String::new(),
-                owner_id: String::new(),
-            },
-        };
-        client.send_packet(&CJigsawStructureData).await;
-        client.send_packet(&CVoxelShapes).await;
-        if let Ok(data) = client.serialize_packet(&start_game) {
-            client.send_game_packet(data).await;
-        }
-
-        if let Ok(data) = client.serialize_packet(&CBiomeDefinitionList) {
-            client.send_game_packet(data).await;
-        }
-
-        let item_registry = CItemRegistry {
-            items: BedrockItem::ALL_BEDROCK_ITEMS
-                .iter()
-                .map(|b| ItemData {
-                    item_name: b.registry_key.into(),
-                    item_id: b.id,
-                    is_component_based: b.component_based,
-                    item_version: VarInt::from(match b.version {
-                        BedrockItemVersion::Legacy => 0,
-                        BedrockItemVersion::DataDriven => 1,
-                        BedrockItemVersion::None => 2,
-                    }),
-                    component_data: b.definition_components.into(),
-                })
-                .collect::<Vec<_>>(),
-        };
-        if let Ok(data) = client.serialize_packet(&item_registry) {
-            client.send_game_packet(data).await;
-        }
-
-        let (groups, entries) = CREATIVE_CONTENT.get_or_init(|| {
-            let groups = pumpkin_data::bedrock_creative::CREATIVE_GROUPS
-                .iter()
-                .map(|g| {
-                    let creative_category = match g.category {
-                        1 => CreativeCategory::Construction,
-                        2 => CreativeCategory::Nature,
-                        3 => CreativeCategory::Equipment,
-                        4 => CreativeCategory::Items,
-                        5 => CreativeCategory::ItemCommandOnly,
-                        _ => CreativeCategory::Undefined,
-                    };
-                    let icon_item = if g.icon_item_id != 0 {
-                        NetworkItemDescriptor {
-                            id: VarInt::from(g.icon_item_id),
-                            stack_size: 1,
-                            aux_value: VarUInt(g.icon_item_aux_value),
-                            block_runtime_id: VarInt(0),
-                            nbt_data: pumpkin_nbt::Nbt::default(),
-                            place_on_blocks: Vec::new(),
-                            destroy_blocks: Vec::new(),
-                            shield_blocking_tick: 0,
-                        }
-                    } else {
-                        NetworkItemDescriptor::default()
-                    };
-
-                    CreativeGroupInfoPayload {
-                        creative_category,
-                        name: g.name.to_string(),
-                        group_icon_item: icon_item,
-                    }
-                })
-                .collect::<Vec<_>>();
-
-            let entries = pumpkin_data::bedrock_creative::CREATIVE_ENTRIES
-                .iter()
-                .enumerate()
-                .map(|(i, e)| CreativeItemEntryPayload {
-                    id: VarUInt((i + 1) as u32),
-                    item: NetworkItemDescriptor {
-                        id: VarInt::from(e.item_id),
-                        stack_size: 1,
-                        aux_value: VarUInt(e.item_aux_value),
-                        block_runtime_id: VarInt(0),
-                        nbt_data: pumpkin_nbt::Nbt::default(),
-                        place_on_blocks: Vec::new(),
-                        destroy_blocks: Vec::new(),
-                        shield_blocking_tick: 0,
-                    },
-                    group_index: VarUInt(e.group_index),
-                })
-                .collect::<Vec<_>>();
-
-            (groups, entries)
-        });
-        let creative_content = CCreativeContent { groups, entries };
-        if let Ok(data) = client.serialize_packet(&creative_content) {
-            client.send_game_packet(data).await;
-        }
-
-        let crafting_data = pumpkin_protocol::bedrock::client::CCraftingData {
-            recipes: crate::net::bedrock::recipe::crafting_data().to_vec(),
-            clean_recipes: false,
-        };
-        if let Ok(data) = client.serialize_packet(&crafting_data) {
-            client.send_game_packet(data).await;
-        }
-
-        player.on_screen_handler_opened(&player.player_screen_handler);
-
-        {
-            let mut abilities = player
-                .abilities
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            abilities.set_for_gamemode(player.gamemode.load());
-        };
-
-        let entity = &player.get_entity();
-        let metadata = entity.bedrock_metadata();
-
-        let actor_data = CSetActorData {
-            target_runtime_id: VarULong(runtime_id),
-            actor_data: metadata,
-            synced_properties: PropertySyncData {
-                int_entries_list: HashMap::new(),
-                float_entries_list: HashMap::new(),
-            },
-            tick: VarULong(0),
-        };
-        if let Ok(data) = client.serialize_packet(&actor_data) {
-            client.send_game_packet(data).await;
-        }
-        player.send_abilities_update();
-
-        {
-            let command_dispatcher = server.command_dispatcher.load();
-            client_suggestions::send_bedrock_commands_packet(&player, server, &command_dispatcher);
-        };
-
-        client
-            .enqueue_client_packet(&CUpdateAttributes {
-                target_runtime_id: VarULong(runtime_id),
-                attribute_list: vec![
-                    AttributeData {
-                        min_value: 0.0,
-                        max_value: 3.402_823_5E38,
-                        current_value: 0.1,
-                        default_min_value: 0.0,
-                        default_max_value: 3.402_823_5E38,
-                        default_value: 0.1,
-                        name: "minecraft:movement".to_string(),
-                        modifiers: Vec::new(),
-                    },
-                    AttributeData {
-                        min_value: 0.0,
-                        max_value: 3.402_823_5E38,
-                        current_value: 0.02,
-                        default_min_value: 0.0,
-                        default_max_value: 3.402_823_5E38,
-                        default_value: 0.02,
-                        name: "minecraft:underwater_movement".to_string(),
-                        modifiers: Vec::new(),
-                    },
-                    AttributeData {
-                        min_value: 0.0,
-                        max_value: 1.0,
-                        current_value: 0.08,
-                        default_min_value: 0.0,
-                        default_max_value: 1.0,
-                        default_value: 0.08,
-                        name: "minecraft:gravity".to_string(),
-                        modifiers: Vec::new(),
-                    },
-                    AttributeData {
-                        min_value: 0.0,
-                        max_value: 400.0,
-                        current_value: 400.0,
-                        default_min_value: 0.0,
-                        default_max_value: 400.0,
-                        default_value: 400.0,
-                        name: "minecraft:air".to_string(),
-                        modifiers: Vec::new(),
-                    },
-                    AttributeData {
-                        min_value: 0.0,
-                        max_value: 20.0,
-                        current_value: player.living_entity.health.load(),
-                        default_min_value: 0.0,
-                        default_max_value: 20.0,
-                        default_value: 20.0,
-                        name: "minecraft:health".to_string(),
-                        modifiers: Vec::new(),
-                    },
-                    AttributeData {
-                        min_value: 0.0,
-                        max_value: 20.0,
-                        current_value: player.hunger_manager.level.load().into(),
-                        default_min_value: 0.0,
-                        default_max_value: 20.0,
-                        default_value: 20.0,
-                        name: "minecraft:player.hunger".to_string(),
-                        modifiers: Vec::new(),
-                    },
-                ],
-                tick: VarULong(0),
-            })
-            .await;
-
-        // --- MULTIPLAYER BROADCASTING ---
-
-        let gameprofile = &player.gameprofile;
-        let velocity = player.get_entity().velocity.load();
-
-        // 1. Broadcast the new Bedrock player to everyone else (Java + Bedrock)
-        let bedrock_player_list = CPlayerList {
-            action: CPlayerList::ACTION_ADD,
-            entries: vec![PlayerListEntry {
-                uuid: gameprofile.id,
-                entity_unique_id: VarLong(runtime_id as i64),
-                username: gameprofile.name.clone(),
-                xuid: String::new(),
-                platform_chat_id: String::new(),
-                build_platform: BuildPlatform::Unknown,
-                skin: (**player.bedrock_skin.load()).clone(),
-                is_teacher: false,
-                is_host: false,
-                is_sub_client: false,
-                player_color: [0, 0, 0, 0],
-            }],
-        };
-
-        let gamemode = player.gamemode.load();
-        self.broadcast_packet_except_editioned(
-            &[gameprofile.id],
-            &CPlayerInfoUpdate::new(
-                (PlayerInfoFlags::ADD_PLAYER
-                    | PlayerInfoFlags::UPDATE_GAME_MODE
-                    | PlayerInfoFlags::UPDATE_LISTED
-                    | PlayerInfoFlags::UPDATE_LATENCY
-                    | PlayerInfoFlags::UPDATE_LIST_PRIORITY
-                    | PlayerInfoFlags::UPDATE_HAT)
-                    .bits(),
-                &[pumpkin_protocol::java::client::play::Player {
-                    uuid: gameprofile.id,
-                    actions: &[
-                        PlayerAction::AddPlayer {
-                            name: &gameprofile.name,
-                            properties: &gameprofile.properties.load(),
-                        },
-                        PlayerAction::UpdateGameMode(VarInt(gamemode as i32)),
-                        PlayerAction::UpdateListed(true),
-                        PlayerAction::UpdateLatency(VarInt(0)),
-                        PlayerAction::UpdateListOrder(VarInt(0)),
-                        PlayerAction::UpdateHat(true),
-                    ],
-                }],
-            ),
-            &bedrock_player_list,
-        );
-
-        // Bedrock gets `AddPlayer` from the tracker.
-        self.broadcast_packet_except(
-            &[gameprofile.id],
-            &CSpawnEntity::new(
-                (runtime_id as i32).into(),
-                gameprofile.id,
-                i32::from(EntityType::PLAYER.id).into(),
-                position,
-                pitch,
-                yaw,
-                yaw,
-                0.into(),
-                velocity,
-            ),
-        );
-
-        self.send_player_equipment(&player);
-        player
-            .living_entity
-            .send_current_equipment_attribute_modifiers();
-
-        // Broadcast metadata to Java players so they can correctly interact with the new player
-        let skin_parts = player.config.load().skin_parts;
-
-        self.broadcast_skin_parts(
-            &[gameprofile.id],
-            runtime_id as i32,
-            skin_parts,
-            &actor_data,
-        );
-
-        // 2. Spawn existing players for our new Bedrock client
-        let players = self.players.load();
-
-        for existing_player in players
-            .iter()
-            .filter(|p| p.gameprofile.id != gameprofile.id)
-        {
-            client
-                .send_packet(&existing_player.bedrock_player_list())
-                .await;
-        }
-        // Actors come from the tracker, in range only.
-        self.pair_new_player_with_tracked_entities(&player);
-
-        player.has_played_before.store(true, Ordering::Relaxed);
-
-        // 3. Trigger Join Event and Broadcast Join Message
-        let msg_comp = TextComponent::translate_cross(
-            translation::java::MULTIPLAYER_PLAYER_JOINED,
-            translation::bedrock::MULTIPLAYER_PLAYER_JOINED,
-            [TextComponent::text(player.gameprofile.name.clone())],
-        )
-        .color_named(NamedColor::Yellow);
-
-        let mut event = PlayerJoinEvent::new(player.clone(), msg_comp);
-        server.plugin_manager.fire(server, &mut event).await;
-
-        if !event.cancelled {
-            self.broadcast_system_message(&event.join_message, false);
-            info!("{}", event.join_message.to_pretty_console());
-        }
-    }
-
     #[expect(clippy::too_many_lines)]
     pub async fn spawn_java_player(
         &self,
@@ -4044,22 +3173,6 @@ impl World {
         player.request_teleport(position, yaw, pitch);
 
         let gameprofile = &player.gameprofile;
-        let bedrock_player_list = CPlayerList {
-            action: CPlayerList::ACTION_ADD,
-            entries: vec![PlayerListEntry {
-                uuid: gameprofile.id,
-                entity_unique_id: VarLong(entity_id as i64),
-                username: gameprofile.name.clone(),
-                xuid: String::new(),
-                platform_chat_id: String::new(),
-                build_platform: BuildPlatform::Unknown,
-                skin: (**player.bedrock_skin.load()).clone(),
-                is_teacher: false,
-                is_host: false,
-                is_sub_client: false,
-                player_color: [0, 0, 0, 0],
-            }],
-        };
 
         let player_actions = [
             PlayerAction::AddPlayer {
@@ -4078,7 +3191,7 @@ impl World {
         }];
         let player_info_update = CPlayerInfoUpdate::new(Self::TAB_LIST_ADD_FLAGS, &java_player);
 
-        self.broadcast_editioned(&player_info_update, &bedrock_player_list);
+        self.broadcast_packet_all(&player_info_update);
 
         // If the player has a custom tab_list_name, send an update for it
         if let Some(tab_list_name) = player.get_tab_list_name() {
@@ -4198,7 +3311,6 @@ impl World {
         let gameprofile = &player.gameprofile;
 
         // Spawn the player for every Java client
-        // Bedrock gets `AddPlayer` from the tracker.
         let spawn_entity = CSpawnEntity::new(
             entity_id.into(),
             gameprofile.id,
@@ -4216,20 +3328,7 @@ impl World {
         // Broadcast metadata to Java players so they can correctly interact with the new player
         let skin_parts = player.config.load().skin_parts;
 
-        self.broadcast_skin_parts(
-            &[gameprofile.id],
-            entity_id,
-            skin_parts,
-            &CSetActorData {
-                target_runtime_id: VarULong(entity_id as u64),
-                actor_data: player.get_entity().bedrock_metadata(),
-                synced_properties: PropertySyncData {
-                    int_entries_list: HashMap::new(),
-                    float_entries_list: HashMap::new(),
-                },
-                tick: VarULong(0),
-            },
-        );
+        self.broadcast_skin_parts(&[gameprofile.id], entity_id, skin_parts);
 
         // Spawn players for our client.
         let id = player.gameprofile.id;
@@ -4239,8 +3338,8 @@ impl World {
             .iter()
             .filter(|c| c.gameprofile.id != id)
         {
-            Self::with_player_list_entry(existing_player, |java, bedrock| {
-                player.client.try_enqueue_packet_editioned(java, bedrock);
+            Self::with_player_list_entry(existing_player, |java| {
+                player.try_send_client_packet(java);
             });
 
             let config = existing_player.config.load();
@@ -4293,18 +3392,7 @@ impl World {
 
                 let je_packet = CSetEquipment::new(existing_player.entity_id().into(), equipment);
 
-                let be_mob_equipment = pumpkin_protocol::bedrock::client::CMobEquipment {
-                    target_runtime_id: (existing_player.entity_id() as u64).into(),
-                    item: (&held_item).into(),
-                    slot: 0,
-                    selected_slot: 0,
-                    container_id: 0,
-                };
-
-                player
-                    .client
-                    .enqueue_packet_editioned(&je_packet, &be_mob_equipment)
-                    .await;
+                client.enqueue_client_packet(&je_packet).await;
             }
         }
         player.send_client_information();
@@ -4439,30 +3527,19 @@ impl World {
             .collect();
         let je_packet = CSetEquipment::new(from.entity_id().into(), equipment);
 
-        let be_mob_equipment = pumpkin_protocol::bedrock::client::CMobEquipment {
-            target_runtime_id: (from.entity_id() as u64).into(),
-            item: (&held_item).into(),
-            slot: 0,
-            selected_slot: 0,
-            container_id: 0,
-        };
-
-        self.send_to_tracking_players_editioned(from.get_entity(), &je_packet, &be_mob_equipment);
+        self.send_to_tracking_players(from.get_entity(), &je_packet);
     }
 
     pub fn send_world_info(&self, player: &Arc<Player>) {
-        if let ClientPlatform::Java(client) = player.client.as_ref() {
-            self.worldborder
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .init_client(client);
-        }
+        let ClientPlatform::Java(client) = player.client.as_ref();
+        self.worldborder
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .init_client(client);
 
         // TODO: World spawn (compass stuff)
 
-        if let ClientPlatform::Java(client) = player.client.as_ref()
-            && client.version.load() >= JavaMinecraftVersion::V_1_20_2
-        {
+        if client.version.load() >= JavaMinecraftVersion::V_1_20_2 {
             player.try_send_client_packet(&CGameEvent::new(GameEvent::StartWaitingChunks, 0.0));
         }
 
@@ -4569,40 +3646,6 @@ impl World {
                 VarInt(particle as i32),
                 sound.clone(),
             ));
-        }
-    }
-
-    pub(crate) fn despawn_dead_java_player_for_bedrock(&self, subject: &Entity) {
-        let Some(player) = self.get_player_by_id(subject.entity_id) else {
-            return;
-        };
-        if matches!(player.client.as_ref(), ClientPlatform::Java(_)) {
-            self.broadcast_to_chunk_bedrock(
-                subject.chunk_pos.load(),
-                &CRemoveActor::new(VarLong(subject.entity_id.into())),
-            );
-        }
-    }
-
-    async fn refresh_java_player_for_bedrock(&self, subject: &Player) {
-        if !matches!(subject.client.as_ref(), ClientPlatform::Java(_)) {
-            return;
-        }
-
-        let (player_list, add_player) = subject.bedrock_spawn_packets();
-        let remove = CRemoveActor::new(VarLong(subject.entity_id().into()));
-
-        let Some(tracked) = self.entity_tracker.get_tracked_entity(subject.entity_id()) else {
-            return;
-        };
-        for recipient in self.players.load().iter() {
-            if tracked.is_seen_by(&recipient.gameprofile.id)
-                && let ClientPlatform::Bedrock(client) = recipient.client.as_ref()
-            {
-                client.send_packet(&remove).await;
-                client.send_packet(&player_list).await;
-                client.send_packet(&add_player).await;
-            }
         }
     }
 
@@ -4840,22 +3883,9 @@ impl World {
             position.y.round() as i32,
             position.z.round() as i32,
         ));
-        let bedrock_dimension = match target_world.dimension.minecraft_name {
-            "minecraft:the_nether" => 1,
-            "minecraft:the_end" => 2,
-            _ => 0,
-        };
-        player
-            .send_packet_now_editioned(
-                &CPlayerSpawnPosition::new(spawn_block_pos, yaw),
-                &pumpkin_protocol::bedrock::client::CSetSpawnPosition {
-                    spawn_position_type:
-                        pumpkin_protocol::bedrock::client::SpawnPositionType::WorldRespawn,
-                    block_position: spawn_block_pos,
-                    dimension_type: bedrock_dimension.into(),
-                    spawn_block_pos,
-                },
-            )
+        let ClientPlatform::Java(java_client) = player.client.as_ref();
+        java_client
+            .send_packet(&CPlayerSpawnPosition::new(spawn_block_pos, yaw))
             .await;
 
         player.living_entity.reset_state();
@@ -4896,8 +3926,6 @@ impl World {
 
         // Send teleport packet after at least the center chunk was delivered
         player.request_teleport(position, yaw, pitch);
-
-        target_world.refresh_java_player_for_bedrock(player).await;
     }
 
     /// Returns true if enough players are sleeping and we should skip the night.
@@ -5440,10 +4468,10 @@ impl World {
         Ok(())
     }
 
-    /// Tab-list add entry for `player` from its stored state, as Java and Bedrock packets.
+    /// Tab-list add entry for `player` from its stored state.
     fn with_player_list_entry<R>(
         player: &Player,
-        f: impl FnOnce(&CPlayerInfoUpdate<'_>, &CPlayerList) -> R,
+        f: impl FnOnce(&CPlayerInfoUpdate<'_>) -> R,
     ) -> R {
         let profile = &player.gameprofile;
         let properties = profile.properties.load();
@@ -5462,17 +4490,14 @@ impl World {
             uuid: profile.id,
             actions: &actions,
         }];
-        f(
-            &CPlayerInfoUpdate::new(Self::TAB_LIST_ADD_FLAGS, &entry),
-            &player.bedrock_player_list(),
-        )
+        f(&CPlayerInfoUpdate::new(Self::TAB_LIST_ADD_FLAGS, &entry))
     }
 
     /// Publishes a player from another world -> tab list first, Java drops spawns without it.
     pub fn add_arriving_player(&self, player: &Arc<Player>) {
         let id = player.gameprofile.id;
-        Self::with_player_list_entry(player, |java, bedrock| {
-            self.broadcast_packet_except_editioned(&[id], java, bedrock);
+        Self::with_player_list_entry(player, |java| {
+            self.broadcast_packet_except(&[id], java);
         });
         for existing in self
             .players
@@ -5480,8 +4505,8 @@ impl World {
             .iter()
             .filter(|p| p.gameprofile.id != id)
         {
-            Self::with_player_list_entry(existing, |java, bedrock| {
-                player.client.try_enqueue_packet_editioned(java, bedrock);
+            Self::with_player_list_entry(existing, |java| {
+                player.try_send_client_packet(java);
             });
         }
 
@@ -5491,9 +4516,7 @@ impl World {
 
     /// Sends the centre chunk ahead of the teleport and records it as held.
     pub async fn send_center_chunk(&self, player: &Player) {
-        let ClientPlatform::Java(java_client) = player.client.as_ref() else {
-            return;
-        };
+        let ClientPlatform::Java(java_client) = player.client.as_ref();
         let center_chunk = player.get_entity().chunk_pos.load();
         let chunk = self
             .level
@@ -5556,29 +4579,9 @@ impl World {
             let uuid = player.gameprofile.id;
             let entity_id = player.entity_id();
 
-            let bedrock_remove_player = CPlayerList {
-                action: CPlayerList::ACTION_REMOVE,
-                entries: vec![PlayerListEntry {
-                    uuid,
-                    entity_unique_id: VarLong(entity_id as i64),
-                    username: player.gameprofile.name.clone(),
-                    xuid: String::new(),
-                    platform_chat_id: String::new(),
-                    build_platform: BuildPlatform::Unknown,
-                    skin: Skin::steve(),
-                    is_teacher: false,
-                    is_host: false,
-                    is_sub_client: false,
-                    player_color: [0, 0, 0, 0],
-                }],
-            };
+            self.broadcast_packet_all(&CRemovePlayerInfo::new(&[uuid]));
 
-            self.broadcast_editioned(&CRemovePlayerInfo::new(&[uuid]), &bedrock_remove_player);
-
-            self.broadcast_editioned(
-                &CRemoveEntities::new(&[entity_id.into()]),
-                &CRemoveActor::new(VarLong(entity_id as i64)),
-            );
+            self.broadcast_packet_all(&CRemoveEntities::new(&[entity_id.into()]));
 
             if fire_event {
                 let msg_comp = TextComponent::translate_cross(
@@ -5946,54 +4949,14 @@ impl World {
         progress: BlockBreakingProgress,
     ) {
         let chunk_pos = location.chunk_position(); // pumpkin's BlockPos already has this method
-        let (stage, bedrock_event) = match progress {
-            BlockBreakingProgress::Start { stage, speed } => (
-                stage,
-                Some((
-                    LevelEvent::BlockStartBreak,
-                    bedrock_block_breaking_rate(speed),
-                )),
-            ),
-            BlockBreakingProgress::Update { stage, speed } => (
-                stage,
-                speed.map(|speed| {
-                    (
-                        LevelEvent::BlockUpdateBreak,
-                        bedrock_block_breaking_rate(speed),
-                    )
-                }),
-            ),
-            BlockBreakingProgress::Stop => (-1, Some((LevelEvent::BlockStopBreak, 0))),
+        let stage = match progress {
+            BlockBreakingProgress::Start { stage } | BlockBreakingProgress::Update { stage } => {
+                stage
+            }
+            BlockBreakingProgress::Stop => -1,
         };
         let je_packet = CSetBlockDestroyStage::new(from.entity_id.into(), location, stage as i8);
-
-        if let Some((event_id, data)) = bedrock_event {
-            let be_packet = CLevelEvent {
-                event_id: VarInt(event_id as i32),
-                position: Vector3::new(
-                    location.0.x as f32,
-                    location.0.y as f32,
-                    location.0.z as f32,
-                ),
-                data: VarInt(data),
-            };
-
-            if let Some(player) = self.get_player_by_uuid(from.entity_uuid)
-                && let ClientPlatform::Bedrock(client) = player.client.as_ref()
-                && let Ok(packet_data) = client.serialize_packet(&be_packet)
-            {
-                client.try_enqueue_packet(packet_data);
-            }
-
-            self.broadcast_to_chunk_except_editioned(
-                chunk_pos,
-                &[from.entity_uuid],
-                &je_packet,
-                &be_packet,
-            );
-        } else {
-            self.broadcast_to_chunk_except(chunk_pos, &[from.entity_uuid], &je_packet);
-        }
+        self.broadcast_to_chunk_except(chunk_pos, &[from.entity_uuid], &je_packet);
     }
 
     pub fn set_block_state(
@@ -6319,19 +5282,12 @@ impl World {
             && broken_block != &Block::FIRE
             && broken_block != &Block::SOUL_FIRE
         {
-            // Java predicts its own break effect; Bedrock needs the server event.
             self.sync_world_event_from(
                 cause.map(AsRef::as_ref),
                 WorldEvent::ParticlesDestroyBlock,
                 *position,
                 broken_state_id.as_u32() as i32,
             );
-            let be_packet = CLevelEvent {
-                event_id: VarInt(LevelEvent::ParticlesDestroyBlock as i32),
-                position: position.to_centered_f64().to_f32_lossy(),
-                data: VarInt(BlockState::to_be_network_id(broken_state_id) as i32),
-            };
-            self.broadcast_to_chunk_bedrock(position.chunk_position(), &be_packet);
         }
     }
 
@@ -7257,64 +6213,6 @@ impl World {
         Some(entity)
     }
 
-    fn bedrock_block_entity_data(
-        &self,
-        state_id: BlockStateId,
-        position: BlockPos,
-    ) -> Option<NbtCompound> {
-        self.get_block_entity(&position)?
-            .bedrock_block_actor_data(state_id)
-    }
-
-    /// Builds Bedrock block actor tags that are not represented by Java block states alone.
-    pub fn bedrock_chunk_block_actors(&self, chunk: &ChunkData) -> Vec<NbtCompound> {
-        let chunk_pos = Vector2::new(chunk.x, chunk.z);
-        let live_entities: FxHashMap<_, _> = self
-            .block_entities
-            .get(&chunk_pos)
-            .map(|entities| {
-                entities
-                    .iter()
-                    .map(|(position, entity)| (*position, entity.clone()))
-                    .collect()
-            })
-            .unwrap_or_default();
-        let pending = chunk
-            .pending_block_entities
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-
-        live_entities
-            .iter()
-            .filter_map(|(position, entity)| {
-                let relative = position.chunk_relative_position();
-                chunk
-                    .section
-                    .get_block_absolute_y(relative.x as usize, relative.y, relative.z as usize)
-                    .and_then(|state_id| {
-                        bedrock_chest_block_actor(state_id, *position)
-                            .or_else(|| entity.bedrock_block_actor_data(state_id))
-                    })
-            })
-            .chain(
-                pending
-                    .iter()
-                    .filter(|(position, _)| !live_entities.contains_key(position))
-                    .filter_map(|(position, nbt)| {
-                        let relative = position.chunk_relative_position();
-                        let state_id = chunk.section.get_block_absolute_y(
-                            relative.x as usize,
-                            relative.y,
-                            relative.z as usize,
-                        )?;
-                        bedrock_chest_block_actor(state_id, *position).or_else(|| {
-                            block_entity_from_nbt(nbt)?.bedrock_block_actor_data(state_id)
-                        })
-                    }),
-            )
-            .collect()
-    }
-
     pub fn add_block_entity(&self, block_entity: Arc<dyn BlockEntity>) {
         let block_pos = block_entity.get_position();
         let chunk_pos = block_pos.chunk_position();
@@ -7888,53 +6786,6 @@ impl World {
         Self::broadcast_java_players(packet, recipients);
     }
 
-    pub fn broadcast_to_chunk_bedrock<P: BClientPacket>(
-        &self,
-        chunk_pos: Vector2<i32>,
-        packet: &P,
-    ) {
-        let players = self.players.load();
-        let recipients = players.iter().filter_map(|player| {
-            if player
-                .watched_section
-                .load()
-                .is_within_distance(chunk_pos.x, chunk_pos.y)
-                && let ClientPlatform::Bedrock(client) = player.client.as_ref()
-            {
-                return Some(client);
-            }
-            None
-        });
-        Self::broadcast_bedrock_grouped(packet, recipients);
-    }
-
-    pub fn broadcast_to_chunk_editioned<J: ClientPacket, B: BClientPacket>(
-        &self,
-        chunk_pos: Vector2<i32>,
-        je_packet: &J,
-        be_packet: &B,
-    ) {
-        let players = self.players.load();
-        let mut java_recipients = Vec::new();
-        let mut bedrock_recipients = Vec::new();
-
-        let recipients = players.iter().filter(|p| {
-            p.watched_section
-                .load()
-                .is_within_distance(chunk_pos.x, chunk_pos.y)
-        });
-
-        for p in recipients {
-            match p.client.as_ref() {
-                ClientPlatform::Java(java_client) => java_recipients.push(java_client),
-                ClientPlatform::Bedrock(be_client) => bedrock_recipients.push(be_client),
-            }
-        }
-
-        Self::broadcast_java_clients(je_packet, java_recipients.into_iter());
-        Self::broadcast_bedrock_grouped(be_packet, bedrock_recipients.into_iter());
-    }
-
     /// Broadcasts a packet to chunk watchers, excluding specific players.
     pub fn broadcast_to_chunk_except<P: ClientPacket>(
         &self,
@@ -7954,37 +6805,6 @@ impl World {
         });
 
         Self::broadcast_java_players(packet, recipients);
-    }
-
-    pub fn broadcast_to_chunk_except_editioned<J: ClientPacket, B: BClientPacket>(
-        &self,
-        chunk_pos: Vector2<i32>,
-        except: &[uuid::Uuid],
-        je_packet: &J,
-        be_packet: &B,
-    ) {
-        let players = self.players.load();
-        let recipients = players.iter().filter(|p| {
-            if except.contains(&p.get_entity().entity_uuid) {
-                return false;
-            }
-            p.watched_section
-                .load()
-                .is_within_distance(chunk_pos.x, chunk_pos.y)
-        });
-
-        let mut java_recipients = Vec::new();
-        let mut bedrock_recipients = Vec::new();
-
-        for p in recipients {
-            match p.client.as_ref() {
-                ClientPlatform::Java(java_client) => java_recipients.push(java_client),
-                ClientPlatform::Bedrock(be_client) => bedrock_recipients.push(be_client),
-            }
-        }
-
-        Self::broadcast_java_clients(je_packet, java_recipients.into_iter());
-        Self::broadcast_bedrock_grouped(be_packet, bedrock_recipients.into_iter());
     }
 
     pub fn emit_game_event(&self, event_key: impl Into<String>, position: Vector3<f64>) {
@@ -8520,10 +7340,6 @@ impl BlockAccessor for World {
     }
 }
 
-fn bedrock_block_breaking_rate(speed: f32) -> i32 {
-    (speed.clamp(0.0, 1.0) * f32::from(u16::MAX)) as i32
-}
-
 pub struct WorldPortal(pub Arc<World>);
 
 // Pure Beauty :cap:
@@ -8737,15 +7553,12 @@ fn root_chunk_pos(entity: &Arc<dyn EntityBase>) -> Vector2<i32> {
 
 #[cfg(test)]
 mod tests {
-    use pumpkin_data::{
-        Block,
-        block_properties::{ChestLikeProperties, ChestType, HorizontalFacing},
-    };
+    use pumpkin_data::Block;
     use pumpkin_nbt::compound::NbtCompound;
     use pumpkin_util::math::position::BlockPos;
     use uuid::Uuid;
 
-    use super::{bedrock_block_breaking_rate, bedrock_chest_block_actor, merge_entity_records};
+    use super::merge_entity_records;
 
     fn record(uuid: Option<Uuid>, id: &str) -> NbtCompound {
         let mut nbt = NbtCompound::new();
@@ -8866,29 +7679,6 @@ mod tests {
         assert!(
             super::World::clip_outline_shapes(Block::STONE.default_state, &pos, from, to).is_some()
         );
-    }
-
-    #[test]
-    fn bedrock_block_breaking_rate_uses_progress_per_tick() {
-        assert_eq!(bedrock_block_breaking_rate(0.0), 0);
-        assert_eq!(bedrock_block_breaking_rate(1.0 / 30.0), 2_184);
-        assert_eq!(bedrock_block_breaking_rate(1.0), 65_535);
-    }
-
-    #[test]
-    fn bedrock_double_chest_block_actor_identifies_pair_and_lead() {
-        let position = BlockPos::new(5, 64, 7);
-        let properties = ChestLikeProperties {
-            facing: HorizontalFacing::North,
-            r#type: ChestType::Right,
-            waterlogged: false,
-        };
-        let actor =
-            bedrock_chest_block_actor(properties.to_state_id(&Block::CHEST), position).unwrap();
-
-        assert_eq!(actor.get_int("pairx"), Some(4));
-        assert_eq!(actor.get_int("pairz"), Some(7));
-        assert_eq!(actor.get_bool("pairlead"), Some(true));
     }
 
     #[test]

@@ -893,7 +893,6 @@ impl EntityBase for PotatoProjectileEntity {
         Some(data)
     }
 
-    fn send_bedrock_spawn_packet(&self, _client: &crate::net::bedrock::BedrockClient) {}
 }
 
 /// Fires a volley (`ammo.split` projectiles) from `origin` along unit vector `direction`.

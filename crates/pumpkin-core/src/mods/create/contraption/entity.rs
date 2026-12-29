@@ -62,7 +62,6 @@ use crate::mods::create::logistics::inventory;
 use crate::mods::create::wrench;
 use crate::mods::glue::{GlueEntity, GlueKind, play_named_sound, with_glue_by_id};
 use crate::mods::packets::{read_block_pos, write_uuid};
-use crate::net::bedrock::BedrockClient;
 use crate::server::Server;
 use crate::world::World;
 use crate::world::sublevel::attachment;
@@ -3080,7 +3079,7 @@ impl ControlledContraptionEntity {
         }
         if stalled_now != stalled_before {
             self.entity
-                .send_meta_data(&[Metadata::new(DATA_STALLED, stalled_now)], None);
+                .send_meta_data(&[Metadata::new(DATA_STALLED, stalled_now)]);
         }
     }
 
@@ -4140,7 +4139,6 @@ impl EntityBase for ControlledContraptionEntity {
         Some(out)
     }
 
-    fn send_bedrock_spawn_packet(&self, _client: &BedrockClient) {}
 }
 
 /// `MountedStorageManager.handlePlayerStorageInteraction`: the inventory a

@@ -372,10 +372,6 @@ impl EntityBase for PackageEntity {
             self.entity.velocity.load(),
         )
     }
-
-    fn send_bedrock_spawn_packet(&self, _client: &crate::net::bedrock::BedrockClient) {
-        // Bedrock has no mods to carry the package.
-    }
 }
 
 /// Encodes NeoForge's `AdvancedAddEntityPayload` for `PackageEntity.writeSpawnData`.

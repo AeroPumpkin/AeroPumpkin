@@ -14,7 +14,6 @@ use pumpkin_data::potion::Potion;
 use pumpkin_data::sound::{Sound, SoundCategory};
 use pumpkin_data::tag::{self, Taggable};
 use pumpkin_data::tracked_data;
-use pumpkin_protocol::bedrock::server::ActorEventID;
 use rand::RngExt;
 
 use crate::entity::ai::target_match::TargetMatch;
@@ -484,11 +483,11 @@ impl Mob for WitchEntity {
         self.tick_drinking();
 
         if rand::random::<f32>() < 7.5E-4 {
-            living.entity.world.load().send_entity_status(
-                &living.entity,
-                EntityStatus::WitchHatMagic,
-                Some(ActorEventID::WitchHatMagic),
-            );
+            living
+                .entity
+                .world
+                .load()
+                .send_entity_status(&living.entity, EntityStatus::WitchHatMagic);
         }
     }
 }

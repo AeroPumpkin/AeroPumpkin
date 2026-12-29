@@ -789,12 +789,6 @@ impl BlockRegistry {
         let _replaced_id =
             world.set_block_state(&final_block_pos, new_state, BlockFlags::NOTIFY_ALL);
 
-        world.play_bedrock_level_sound(
-            "place",
-            &final_block_pos.to_centered_f64(),
-            BlockState::to_be_network_id(new_state) as i32,
-        );
-
         if let Ok(hand) = pumpkin_util::Hand::from_packet_id(use_item_on.hand.0)
             && (placed_block.default_state.block_entity_type != u16::MAX
                 || new_state.to_state().block_entity_type != u16::MAX)

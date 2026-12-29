@@ -139,28 +139,12 @@ impl PortalType {
                         if let Some(player) =
                             current_level.get_player_by_id(caller.get_entity().entity_id)
                         {
-                            match player.client.as_ref() {
-                                crate::net::ClientPlatform::Java(client) => {
-                                    if let Ok(data) = client.serialize_packet(&pumpkin_protocol::java::client::play::CGameEvent::new(
-                                        pumpkin_protocol::java::client::play::GameEvent::WinGame,
-                                        1.0,
-                                    )) {
-                                        client.try_enqueue_packet(data);
-                                    }
-                                }
-                                crate::net::ClientPlatform::Bedrock(client) => {
-                                    if let Ok(data) = client.serialize_packet(
-                                        &pumpkin_protocol::bedrock::client::CShowCredits {
-                                            player_runtime_id: (caller.get_entity().entity_id
-                                                as u64)
-                                                .into(),
-                                            credits_state: 0.into(),
-                                        },
-                                    ) {
-                                        client.try_enqueue_packet(data);
-                                    }
-                                }
-                            }
+                            player.try_send_client_packet(
+                                &pumpkin_protocol::java::client::play::CGameEvent::new(
+                                    pumpkin_protocol::java::client::play::GameEvent::WinGame,
+                                    1.0,
+                                ),
+                            );
                         }
 
                         let info = dest_world.level_info.load();

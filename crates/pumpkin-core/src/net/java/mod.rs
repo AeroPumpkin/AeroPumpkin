@@ -900,12 +900,11 @@ impl JavaClient {
                 let player_c = player.clone();
                 let server_c = server.clone();
                 server.spawn_task(async move {
-                    if let ClientPlatform::Java(client) = client_platform.as_ref() {
-                        let packet = SChatCommand { command: &cmd };
-                        client
-                            .handle_chat_command(&player_c, &server_c, &packet)
-                            .await;
-                    }
+                    let ClientPlatform::Java(client) = client_platform.as_ref();
+                    let packet = SChatCommand { command: &cmd };
+                    client
+                        .handle_chat_command(&player_c, &server_c, &packet)
+                        .await;
                 });
             }
             id if id == SChatCommandSigned::to_id(version) => {
@@ -922,12 +921,11 @@ impl JavaClient {
                 let player_c = player.clone();
                 let server_c = server.clone();
                 server.spawn_task(async move {
-                    if let ClientPlatform::Java(client) = client_platform.as_ref() {
-                        let packet = SChatCommand { command: &cmd };
-                        client
-                            .handle_chat_command(&player_c, &server_c, &packet)
-                            .await;
-                    }
+                    let ClientPlatform::Java(client) = client_platform.as_ref();
+                    let packet = SChatCommand { command: &cmd };
+                    client
+                        .handle_chat_command(&player_c, &server_c, &packet)
+                        .await;
                 });
             }
             id if id == SChatMessage::to_id(version) => {
@@ -943,20 +941,19 @@ impl JavaClient {
                 let player_c = player.clone();
                 let server_c = server.clone();
                 server.spawn_task(async move {
-                    if let ClientPlatform::Java(client) = client_platform.as_ref() {
-                        let packet = SChatMessage {
-                            message: &msg,
-                            timestamp: ts,
-                            salt,
-                            signature: signature.as_deref(),
-                            message_count: count,
-                            acknowledged: &ack,
-                            checksum,
-                        };
-                        client
-                            .handle_chat_message(&server_c, &player_c, packet)
-                            .await;
-                    }
+                    let ClientPlatform::Java(client) = client_platform.as_ref();
+                    let packet = SChatMessage {
+                        message: &msg,
+                        timestamp: ts,
+                        salt,
+                        signature: signature.as_deref(),
+                        message_count: count,
+                        acknowledged: &ack,
+                        checksum,
+                    };
+                    client
+                        .handle_chat_message(&server_c, &player_c, packet)
+                        .await;
                 });
             }
             id if id == SClientInformationPlay::to_id(version) => {
@@ -1136,11 +1133,10 @@ impl JavaClient {
                 let player_c = player.clone();
                 let server_c = server.clone();
                 server.spawn_task(async move {
-                    if let ClientPlatform::Java(client) = client_platform.as_ref() {
-                        client
-                            .handle_chat_session_update(&player_c, &server_c, session)
-                            .await;
-                    }
+                    let ClientPlatform::Java(client) = client_platform.as_ref();
+                    client
+                        .handle_chat_session_update(&player_c, &server_c, session)
+                        .await;
                 });
             }
             id if id == SCustomPayload::to_id(version) => {

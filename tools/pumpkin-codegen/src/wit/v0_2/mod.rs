@@ -1,5 +1,4 @@
 pub mod attribute;
-pub mod bedrock_packet;
 pub mod biome;
 pub mod damage_type;
 pub mod data_component;
@@ -35,7 +34,6 @@ pub fn main() {
         (sound::build, "sounds.wit"),
         (entity_type::build, "entity-types.wit"),
         (java_packet::build, "java-packets.wit"),
-        (bedrock_packet::build, "bedrock-packets.wit"),
         (data_component::build, "data-components.wit"),
         (enchantment::build, "enchantments.wit"),
         (biome::build, "biomes.wit"),
@@ -55,9 +53,8 @@ pub fn main() {
         write_generated_wit(&wit_code, file);
     }
 
-    println!("Generating Java and Bedrock packet mapping");
+    println!("Generating Java packet mapping");
     let mut mapping = packet_mapping::build_java_mapping();
-    mapping.push_str(&packet_mapping::build_bedrock_mapping());
 
     mapping = format_code(&mapping).unwrap_or(mapping);
 

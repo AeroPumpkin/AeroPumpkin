@@ -1413,9 +1413,9 @@ impl pumpkin::plugin::server::HostWhitelistManagerWithStore<PluginHostState>
                     for player in to_kick {
                         player.kick(
                             pumpkin_core::net::DisconnectReason::Kicked,
-                            &pumpkin_macros::translate_cross!(
+                            &pumpkin_util::text::TextComponent::translate(
                                 pumpkin_data::translation::java::MULTIPLAYER_DISCONNECT_NOT_WHITELISTED,
-                                pumpkin_data::translation::bedrock::DISCONNECT_KICKED
+                                vec![],
                             ),
                         );
                     }

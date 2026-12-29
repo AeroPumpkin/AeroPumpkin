@@ -12,7 +12,6 @@ use pumpkin_data::item_stack::ItemStack;
 use pumpkin_data::sound::{Sound, SoundCategory};
 use pumpkin_data::tag::{self, Taggable};
 use pumpkin_nbt::compound::NbtCompound;
-use pumpkin_protocol::bedrock::server::actor_event::ActorEventID;
 use pumpkin_protocol::codec::var_int::VarInt;
 use pumpkin_util::math::boundingbox::BoundingBox;
 use pumpkin_util::math::position::BlockPos;
@@ -193,17 +192,9 @@ impl CatEntity {
         if self.get_random().random_range(0..3) == 0 && self.approve_taming(player) {
             TamableAnimal::tame(self, player.gameprofile.id);
             self.set_ordered_to_sit(true);
-            world.send_entity_status(
-                entity,
-                EntityStatus::TamingSucceeded,
-                Some(ActorEventID::TamingSucceeded),
-            );
+            world.send_entity_status(entity, EntityStatus::TamingSucceeded);
         } else {
-            world.send_entity_status(
-                entity,
-                EntityStatus::TamingFailed,
-                Some(ActorEventID::TamingFailed),
-            );
+            world.send_entity_status(entity, EntityStatus::TamingFailed);
         }
     }
 

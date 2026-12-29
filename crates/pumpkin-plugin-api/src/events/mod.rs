@@ -11,8 +11,8 @@ use std::{
 };
 
 pub use crate::wit::pumpkin::plugin::event::{
-    BedrockClientboundPacket, BedrockServerboundPacket, ClientboundPacket, Event, EventPriority,
-    InteractAction, JavaClientboundPacket, JavaServerboundPacket, ServerboundPacket,
+    ClientboundPacket, Event, EventPriority, InteractAction, JavaClientboundPacket,
+    JavaServerboundPacket, ServerboundPacket,
 };
 use crate::{Context, Result, Server, wit::pumpkin::plugin::event::EventType};
 

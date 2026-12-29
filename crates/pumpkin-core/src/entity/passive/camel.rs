@@ -23,8 +23,7 @@ use crate::entity::{
     mob::spawn::SpawnGroupData,
     mob::{Mob, MobEntity, equipment::equip_on_target},
     passive::abstract_horse::{
-        AbstractHorse, AbstractHorseData, BEDROCK_SADDLE_INVENTORY_SIZE, spawn_age_up_particle,
-        stand_on_hurt,
+        AbstractHorse, AbstractHorseData, spawn_age_up_particle, stand_on_hurt,
     },
     passive::animal::Animal,
     player::Player,
@@ -362,10 +361,6 @@ crate::impl_abstract_horse!(
             self.get_entity()
                 .emit_own_game_event(self, GameEvent::EntityAction);
             self.set_dashing(true);
-        }
-
-        fn bedrock_inventory_size(&self) -> i32 {
-            BEDROCK_SADDLE_INVENTORY_SIZE
         }
 
         fn handle_eating(&self, player: &Arc<Player>, stack: &ItemStack) -> bool {

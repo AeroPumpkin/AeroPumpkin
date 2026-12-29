@@ -145,26 +145,20 @@ impl VehicleEntity {
     }
 
     pub fn send_wobble_metadata(&self) {
-        self.entity.send_meta_data(
-            &[
-                Metadata::new(
-                    pumpkin_data::tracked_data::boat::ID_HURT,
-                    VarInt(self.get_hurt_time()),
-                ),
-                Metadata::new(
-                    pumpkin_data::tracked_data::boat::ID_HURTDIR,
-                    VarInt(self.get_hurt_dir()),
-                ),
-            ],
-            None,
-        );
-        self.entity.send_meta_data(
-            &[Metadata::new(
-                pumpkin_data::tracked_data::boat::ID_DAMAGE,
-                self.get_damage(),
-            )],
-            None,
-        );
+        self.entity.send_meta_data(&[
+            Metadata::new(
+                pumpkin_data::tracked_data::boat::ID_HURT,
+                VarInt(self.get_hurt_time()),
+            ),
+            Metadata::new(
+                pumpkin_data::tracked_data::boat::ID_HURTDIR,
+                VarInt(self.get_hurt_dir()),
+            ),
+        ]);
+        self.entity.send_meta_data(&[Metadata::new(
+            pumpkin_data::tracked_data::boat::ID_DAMAGE,
+            self.get_damage(),
+        )]);
     }
 
     pub fn kill_and_drop_self(&self) {

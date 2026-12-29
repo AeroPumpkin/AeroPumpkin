@@ -1,15 +1,12 @@
 use std::{
-    io::{Error, ErrorKind, Read, Write},
+    io::{ErrorKind, Read, Write},
     num::NonZero,
     ops::Deref,
 };
 
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
-use crate::{
-    ser::{NetworkReadExt, NetworkWriteExt, ReadingError, WritingError},
-    serial::{PacketRead, PacketWrite},
-};
+use crate::ser::{NetworkReadExt, NetworkWriteExt, ReadingError, WritingError};
 
 pub type VarIntType = i32;
 
@@ -171,58 +168,6 @@ impl Deref for VarInt {
     }
 }
 
-impl PacketWrite for VarInt {
-    fn write<W: Write>(&self, writer: &mut W) -> Result<(), Error> {
-        let mut val = ((self.0 << 1) ^ (self.0 >> 31)) as u32;
-
-        while val > 0x7F {
-            ((val as u8 & 0x7F) | 0x80).write(writer)?;
-            val >>= 7;
-        }
-
-        (val as u8).write(writer)?;
-        Ok(())
-    }
-}
-
-impl PacketRead for VarInt {
-    fn read<W: Read>(read: &mut W) -> Result<Self, Error> {
-        let mut val = 0u32;
-        for i in 0..Self::MAX_SIZE.get() {
-            let byte = u8::read(read)?;
-            // Reject encodings that set payload bits beyond bit 31 in the final byte.
-            if i == Self::MAX_SIZE.get() - 1 && byte & 0x70 != 0 {
-                return Err(Error::new(
-                    ErrorKind::InvalidData,
-                    "VarInt is too big (overflow)",
-                ));
-            }
-            val |= u32::from(byte & 0x7F) << (i * 7);
-            if byte & 0x80 == 0 {
-                return Ok(Self(((val >> 1) as i32) ^ -((val & 1) as i32)));
-            }
-        }
-        Err(Error::new(ErrorKind::InvalidData, ""))
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn bedrock_zig_zag_round_trip() {
-        for value in [i32::MIN, -2, -1, 0, 1, 2, i32::MAX] {
-            let mut encoded = Vec::new();
-            VarInt(value).write(&mut encoded).unwrap();
-            assert_eq!(
-                VarInt::read(&mut encoded.as_slice()).unwrap(),
-                VarInt(value)
-            );
-        }
-    }
-}
-
 #[cfg(test)]
 mod overflow_tests {
     use super::*;
@@ -248,18 +193,6 @@ mod overflow_tests {
                 .unwrap()
                 .0,
             i32::MAX
-        );
-    }
-
-    #[test]
-    fn packet_read_rejects_overflowing_final_byte() {
-        assert!(VarInt::read(&mut &[0x80, 0x80, 0x80, 0x80, 0x10][..]).is_err());
-        assert_eq!(VarInt::read(&mut &[0x01][..]).unwrap().0, -1);
-        assert_eq!(
-            VarInt::read(&mut &[0xFF, 0xFF, 0xFF, 0xFF, 0x0F][..])
-                .unwrap()
-                .0,
-            i32::MIN
         );
     }
 }

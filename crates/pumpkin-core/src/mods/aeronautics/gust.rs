@@ -243,10 +243,6 @@ impl EntityBase for GustEntity {
         }
         Some(data)
     }
-
-    fn send_bedrock_spawn_packet(&self, _client: &crate::net::bedrock::BedrockClient) {
-        // Bedrock has no mods to carry the gust.
-    }
 }
 
 #[cfg(test)]

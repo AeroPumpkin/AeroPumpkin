@@ -138,7 +138,7 @@ impl Goal for DolphinSwimToTreasureGoal {
             find_nearest_map_structure(origin, &wanted, 50, &generator)
         {
             self.treasure_pos = Some(pos);
-            world.send_entity_status(entity, EntityStatus::DolphinLookingForTreasure, None);
+            world.send_entity_status(entity, EntityStatus::DolphinLookingForTreasure);
         } else {
             self.stuck = true;
         }
@@ -234,7 +234,7 @@ impl Goal for DolphinSwimToTreasureGoal {
             &mob.get_mob_entity().living_entity,
         );
         if mob.get_random().random_range(0..self.get_tick_count(80)) == 0 {
-            world.send_entity_status(entity, EntityStatus::DolphinLookingForTreasure, None);
+            world.send_entity_status(entity, EntityStatus::DolphinLookingForTreasure);
         }
     }
 

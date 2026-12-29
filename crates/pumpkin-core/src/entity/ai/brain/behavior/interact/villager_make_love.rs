@@ -3,7 +3,6 @@ use std::sync::Arc;
 use pumpkin_data::dimension::Dimension;
 use pumpkin_data::entity::{EntityStatus, EntityType};
 use pumpkin_data::poi_type::PoiType;
-use pumpkin_protocol::bedrock::server::actor_event::ActorEventID;
 use pumpkin_util::math::position::BlockPos;
 use pumpkin_world::poi::Occupancy;
 use rand::RngExt;
@@ -247,25 +246,16 @@ fn can_reach(mob: &dyn Mob, poi_pos: BlockPos, poi_type: PoiType) -> bool {
 }
 
 fn broadcast_love_hearts(tick: &BrainTick<'_>, entity: &crate::entity::Entity) {
-    tick.world.send_entity_status(
-        entity,
-        EntityStatus::InLoveHearts,
-        Some(ActorEventID::InLoveHearts),
-    );
+    tick.world
+        .send_entity_status(entity, EntityStatus::InLoveHearts);
 }
 
 fn broadcast_hearts(tick: &BrainTick<'_>, entity: &crate::entity::Entity) {
-    tick.world.send_entity_status(
-        entity,
-        EntityStatus::LoveHearts,
-        Some(ActorEventID::LoveHearts),
-    );
+    tick.world
+        .send_entity_status(entity, EntityStatus::LoveHearts);
 }
 
 fn broadcast_angry(tick: &BrainTick<'_>, entity: &crate::entity::Entity) {
-    tick.world.send_entity_status(
-        entity,
-        EntityStatus::VillagerAngry,
-        Some(ActorEventID::VillagerAngry),
-    );
+    tick.world
+        .send_entity_status(entity, EntityStatus::VillagerAngry);
 }

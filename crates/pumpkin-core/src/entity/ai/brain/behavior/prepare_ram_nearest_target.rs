@@ -149,7 +149,7 @@ fn get_edge_of_block(start_ram_pos: BlockPos, target_pos: BlockPos) -> Vector3<f
 fn defer_entity_status(tick: &mut BrainTick<'_>, status: EntityStatus) {
     let world = tick.world.clone();
     tick.defer(move |mob| {
-        world.send_entity_status(mob.get_entity(), status, None);
+        world.send_entity_status(mob.get_entity(), status);
     });
 }
 

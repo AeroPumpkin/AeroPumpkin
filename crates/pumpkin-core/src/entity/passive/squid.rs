@@ -103,7 +103,7 @@ pub trait Squid: WaterAnimal {
             entity
                 .world
                 .load()
-                .send_entity_status(entity, EntityStatus::SquidAnimSynch, None);
+                .send_entity_status(entity, EntityStatus::SquidAnimSynch);
         }
         data.tentacle_movement.store(tentacle_movement);
         if entity.is_in_water() {

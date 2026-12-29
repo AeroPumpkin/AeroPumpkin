@@ -6,7 +6,6 @@ bindgen!({
     with: {
         "pumpkin:plugin/advancement@0.2.0": crate::bindings::pumpkin::plugin::advancement,
         "pumpkin:plugin/attributes@0.2.0": crate::bindings::pumpkin::plugin::attributes,
-        "pumpkin:plugin/bedrock-packets@0.2.0": crate::bindings::pumpkin::plugin::bedrock_packets,
         "pumpkin:plugin/biomes@0.2.0": crate::bindings::pumpkin::plugin::biomes,
         "pumpkin:plugin/block-entity@0.2.0": crate::bindings::pumpkin::plugin::block_entity,
         "pumpkin:plugin/command@0.2.0": crate::bindings::pumpkin::plugin::command,
@@ -20,7 +19,6 @@ bindgen!({
         "pumpkin:plugin/entity-statuses@0.2.0": crate::bindings::pumpkin::plugin::entity_statuses,
         "pumpkin:plugin/entity-types@0.2.0": crate::bindings::pumpkin::plugin::entity_types,
         "pumpkin:plugin/event@0.2.0": crate::bindings::pumpkin::plugin::event,
-        "pumpkin:plugin/forms@0.2.0": crate::bindings::pumpkin::plugin::forms,
         "pumpkin:plugin/game-events@0.2.0": crate::bindings::pumpkin::plugin::game_events,
         "pumpkin:plugin/game-rules@0.2.0": crate::bindings::pumpkin::plugin::game_rules,
         "pumpkin:plugin/gui@0.2.0": crate::bindings::pumpkin::plugin::gui,

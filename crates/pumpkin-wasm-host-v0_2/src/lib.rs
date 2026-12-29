@@ -26,7 +26,6 @@ pub mod display;
 pub mod enchantment;
 pub mod entity;
 pub mod events;
-pub mod forms;
 #[allow(clippy::unused_async_trait_impl)]
 pub mod gametest;
 pub mod generated_packets;
@@ -86,9 +85,6 @@ mod resource_with {
     impl FromResource for plugin::player::JavaPlayer {
         type Internal = Arc<Player>;
     }
-    impl FromResource for plugin::player::BedrockPlayer {
-        type Internal = Arc<Player>;
-    }
     impl FromResource for plugin::world::Entity {
         type Internal = Arc<dyn EntityBase>;
     }
@@ -104,9 +100,6 @@ mod resource_with {
 
     impl FromResource for plugin::scoreboard::Scoreboard {
         type Internal = ScoreboardProvider;
-    }
-    impl FromResource for plugin::scoreboard::BedrockScoreboard {
-        type Internal = Arc<Player>;
     }
     impl FromResource for plugin::gui::Gui {
         type Internal = Arc<Mutex<PluginGui>>;
@@ -348,7 +341,6 @@ mod resource_with {
 }
 
 impl pumpkin::plugin::java_packets::Host for PluginHostState {}
-impl pumpkin::plugin::bedrock_packets::Host for PluginHostState {}
 impl pumpkin::plugin::data_components::Host for PluginHostState {}
 impl pumpkin::plugin::enchantments::Host for PluginHostState {}
 impl pumpkin::plugin::biomes::Host for PluginHostState {}

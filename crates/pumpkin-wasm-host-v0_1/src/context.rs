@@ -35,7 +35,6 @@ fn register_player_event(
     event_type: EventType,
 ) {
     use pumpkin_core::plugin::player::{
-        bedrock_form_response::BedrockFormResponseEvent,
         changed_main_hand::PlayerChangedMainHandEvent, egg_throw::PlayerEggThrowEvent,
         exp_change::PlayerExpChangeEvent, fish::PlayerFishEvent,
         inventory_close::InventoryCloseEvent, inventory_interact::InventoryClickEvent,
@@ -131,9 +130,6 @@ fn register_player_event(
         }
         EventType::InventoryCloseEvent => {
             register_typed_event::<InventoryCloseEvent>(ctx, handler, priority, blocking);
-        }
-        EventType::BedrockFormResponseEvent => {
-            register_typed_event::<BedrockFormResponseEvent>(ctx, handler, priority, blocking);
         }
         EventType::PlayerItemConsumeEvent => {
             register_typed_event::<
