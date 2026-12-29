@@ -198,6 +198,12 @@ impl PluginRuntime {
                     metadata,
                 )
             }
+            PluginApiVersion::ModV0_2 => {
+                return Err(PluginInitError::UnsupportedApiVersion(
+                    "mod-plugin components must live in mods/<mod_id>.wasm, not plugins/"
+                        .to_owned(),
+                ));
+            }
         };
 
         let store = concurrent_store::start_legacy_store(
@@ -232,6 +238,7 @@ impl PluginRuntime {
             wasm_plugin_api = match api_version {
                 PluginApiVersion::V0_1 => "0.1",
                 PluginApiVersion::V0_2 => "0.2",
+                PluginApiVersion::ModV0_2 => "mod-0.2",
             },
             wasm_plugin_policy = LegacySyncReentry::NAME,
             "Loaded Wasm plugin with synchronous compatibility policy"
@@ -467,6 +474,9 @@ pub async fn on_load(
                             .await
                             .map(|(result,)| result)
                     }
+                    PluginApiVersion::ModV0_2 => Err(wasmtime::Error::msg(
+                        "mod WASM components use WasmModRuntime",
+                    )),
                 }
             })
         })
@@ -549,6 +559,15 @@ pub async fn on_unload(
 
                         result
                     }
+                    PluginApiVersion::ModV0_2 => {
+                        let plugin =
+                            guest_exports::<pumpkin_wasm_host_v0_2::ModPlugin>(&plugin_instance)?;
+                        plugin
+                            .func_on_unload()
+                            .call_concurrent(accessor, ())
+                            .await
+                            .map(|()| Ok(()))
+                    }
                 }
             })
         })
@@ -570,6 +589,9 @@ pub async fn handle_ipc_message(
         PluginApiVersion::V0_2 => {
             guest_exports::<pumpkin_wasm_host_v0_2::Plugin>(&wasm_plugin.plugin_instance)?
                 .func_handle_ipc_message()
+        }
+        PluginApiVersion::ModV0_2 => {
+            return Ok(Err("IPC is not exported by mod WASM components".to_owned()));
         }
     };
 

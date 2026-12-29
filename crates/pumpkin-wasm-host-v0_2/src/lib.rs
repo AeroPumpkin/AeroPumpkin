@@ -4,6 +4,7 @@
 #![allow(unused_labels, deprecated)]
 
 use crate::bindings::PluginPre;
+use crate::mod_bindings::ModPluginPre;
 use pumpkin_core::plugin::PluginMetadata;
 use pumpkin_wasm_host_common::{
     concurrent_store::LegacySyncReentry, plugin::PluginInitError, state::PluginHostState,
@@ -12,6 +13,7 @@ use wasmtime::component::{HasSelf, InstancePre, Linker};
 use wasmtime::{Engine, Store};
 
 mod bindings;
+mod mod_bindings;
 
 pub mod advancement;
 pub mod block_entity;
@@ -36,6 +38,7 @@ pub mod item_stack;
 pub mod living_entity;
 pub mod logging;
 pub mod mob;
+pub mod mod_block;
 pub mod permission;
 pub mod player;
 pub mod recipe;
@@ -48,6 +51,7 @@ pub mod uuid;
 pub mod world;
 
 pub use crate::bindings::{Plugin, pumpkin};
+pub use crate::mod_bindings::ModPlugin;
 
 mod resource_with {
     use super::pumpkin::plugin;
@@ -363,10 +367,49 @@ pub fn add_to_linker(linker: &mut Linker<PluginHostState>) -> wasmtime::Result<(
     Ok(())
 }
 
+pub fn add_mod_to_linker(linker: &mut Linker<PluginHostState>) -> wasmtime::Result<()> {
+    ModPlugin::add_to_linker::<_, HasSelf<_>>(linker, |state: &mut PluginHostState| state)?;
+    Ok(())
+}
+
 pub fn prepare_plugin(
     instance_pre: &InstancePre<PluginHostState>,
 ) -> wasmtime::Result<PluginPre<PluginHostState>> {
     PluginPre::new(instance_pre.clone())
+}
+
+pub fn prepare_mod_plugin(
+    instance_pre: &InstancePre<PluginHostState>,
+) -> wasmtime::Result<ModPluginPre<PluginHostState>> {
+    ModPluginPre::new(instance_pre.clone())
+}
+
+pub async fn init_mod_plugin(
+    engine: &Engine,
+    mod_pre: ModPluginPre<PluginHostState>,
+    mod_id: &str,
+    legacy_sync_reentry: &LegacySyncReentry,
+) -> Result<(ModPlugin, Store<PluginHostState>), PluginInitError> {
+    let mut store = Store::new(engine, PluginHostState::new());
+    store.data_mut().mod_id = Some(mod_id.to_owned());
+    store.data_mut().name = Some(mod_id.to_owned());
+    store.limiter(|state| &mut state.limits);
+    let mod_plugin = legacy_sync_reentry
+        .scope_bootstrap(mod_pre.instantiate_async(&mut store))
+        .await
+        .map_err(PluginInitError::InstantiationFailed)?;
+
+    store
+        .run_concurrent(async |accessor| {
+            legacy_sync_reentry
+                .scope_bootstrap(mod_plugin.call_init_mod(accessor))
+                .await
+        })
+        .await
+        .map_err(PluginInitError::CallInitPluginFailed)?
+        .map_err(PluginInitError::CallInitPluginFailed)?;
+
+    Ok((mod_plugin, store))
 }
 
 pub async fn init_plugin(

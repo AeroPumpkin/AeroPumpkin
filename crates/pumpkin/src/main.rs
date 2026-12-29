@@ -35,7 +35,7 @@ use pumpkin_util::text::{
     TextComponent,
     color::{Color, NamedColor},
 };
-use pumpkin_wasm_host::WasmPluginLoader;
+use pumpkin_wasm_host::{WasmModRuntime, WasmPluginLoader};
 use std::sync::Arc;
 use std::time::Instant;
 use tracing::{debug, info, warn};
@@ -123,9 +123,11 @@ async fn main() {
         }
     });
 
-    let plugin_loaders: Vec<Arc<dyn PluginLoader>> = vec![Arc::new(WasmPluginLoader::new(
+    let wasm_plugin_loader = Arc::new(WasmPluginLoader::new(
         config.advanced.plugins.verify_signatures,
-    ))];
+    ));
+    let mod_task_scheduler = wasm_plugin_loader.task_scheduler();
+    let plugin_loaders: Vec<Arc<dyn PluginLoader>> = vec![wasm_plugin_loader];
 
     let pumpkin_server = PumpkinServer::new(
         config.basic,
@@ -139,6 +141,8 @@ async fn main() {
         tracing::error!("Failed to initialize world storage: {error}");
         exit(1);
     });
+    let mut mod_wasm_runtime = WasmModRuntime::new(mod_task_scheduler);
+    mod_wasm_runtime.load_all(&pumpkin_server.server).await;
     let plugin_wait_time = pumpkin_server.init_plugins().await;
 
     let time_elapsed = time.elapsed().saturating_sub(plugin_wait_time);

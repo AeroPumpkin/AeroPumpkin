@@ -445,7 +445,9 @@ impl World {
             NbtCompound::new()
         };
 
-        if dimension.minecraft_name == Dimension::OVERWORLD.minecraft_name {
+        if dimension.minecraft_name == Dimension::OVERWORLD.minecraft_name
+            && crate::mods::active("create")
+        {
             crate::mods::create::logistics::stock_link::load_saved_data(
                 &level.level_folder.root_folder,
             );
@@ -460,10 +462,15 @@ impl World {
         let mut level_time = LevelTime::new();
         level_time.load_from(level_info.load().day_time.saturating_abs(), 0);
         let mut sublevels = sublevel::SubLevelManager::with_air(sublevel_air);
-        sublevels.load_from_disk(
-            &level.level_folder.dim_folder,
-            i32::from(generation_settings.shape.min_y),
-        );
+        if crate::mods::active("simulated")
+            || crate::mods::active("aeronautics")
+            || crate::mods::active("sable")
+        {
+            sublevels.load_from_disk(
+                &level.level_folder.dim_folder,
+                i32::from(generation_settings.shape.min_y),
+            );
+        }
         let has_sublevels = !sublevels.is_empty();
 
         Self {
@@ -834,13 +841,20 @@ impl World {
             self.save_block_entities(chunk_pos);
         }
 
-        if self.dimension.minecraft_name == Dimension::OVERWORLD.minecraft_name {
+        if self.dimension.minecraft_name == Dimension::OVERWORLD.minecraft_name
+            && crate::mods::active("create")
+        {
             crate::mods::create::logistics::stock_link::save_saved_data(
                 &self.level.level_folder.root_folder,
             );
             crate::mods::create::trains::save_saved_data(&self.level.level_folder.root_folder);
         }
-        self.save_sublevels();
+        if crate::mods::active("simulated")
+            || crate::mods::active("aeronautics")
+            || crate::mods::active("sable")
+        {
+            self.save_sublevels();
+        }
 
         // Save portal POI to disk
         let save_result = self
@@ -1859,7 +1873,9 @@ impl World {
         let ticking_chunks = self.ticking_chunks();
         let t_chunks = std::time::Instant::now();
         self.tick_chunks(server, &ticking_chunks);
-        crate::mods::create::kinetics::tick(self);
+        if crate::mods::active("create") {
+            crate::mods::create::kinetics::tick(self);
+        }
         let chunk_elapsed = t_chunks.elapsed();
 
         let handle = server.runtime.clone();
@@ -2037,10 +2053,17 @@ impl World {
         // The handles' pulls come first, then sub-levels carry their riders,
         // before the tracker broadcasts, so clients receive the post-carry
         // positions in the same tick.
-        self.tick_handles();
-        self.tick_sublevels();
-        crate::mods::aeronautics::balloon::tick_world(self);
-        crate::mods::aeronautics::levitite::tick_world(self);
+        if crate::mods::active("simulated")
+            || crate::mods::active("aeronautics")
+            || crate::mods::active("sable")
+        {
+            self.tick_handles();
+            self.tick_sublevels();
+        }
+        if crate::mods::active("aeronautics") {
+            crate::mods::aeronautics::balloon::tick_world(self);
+            crate::mods::aeronautics::levitite::tick_world(self);
+        }
 
         let mut block_entities: Vec<Arc<dyn BlockEntity>> = Vec::new();
         if self.block_entities.len() < ticking_chunks.len() {
@@ -2073,11 +2096,15 @@ impl World {
         let block_entity_elapsed = t_be.elapsed();
         // Offroad's `LevelTickEvent`: what the borehead bearings told their
         // manager of this tick is mined.
-        crate::mods::offroad::borehead::tick_multi_mining(self);
+        if crate::mods::active("offroad") {
+            crate::mods::offroad::borehead::tick_multi_mining(self);
+        }
 
         // Where Create's contraptions collide what stands on them
         // (`LevelTickEvent.Post`): once the block entities have moved them.
-        crate::mods::create::contraption::collider::tick(self);
+        if crate::mods::active("create") {
+            crate::mods::create::contraption::collider::tick(self);
+        }
 
         // Last, after the block entities' belts and contraptions carried what
         // stands on them: clients get where the entities ended up.
@@ -3904,8 +3931,15 @@ impl World {
         // Sync track graphs and trains right after `CLogin` and BEFORE pairing
         // tracked entities so `CarriageContraptionEntity` spawns find their
         // `Train` and `TrackGraph` already present on the client.
-        crate::mods::create::trains::on_player_join(player);
-        self.send_staff_data(player);
+        if crate::mods::active("create") {
+            crate::mods::create::trains::on_player_join(player);
+        }
+        if crate::mods::active("simulated")
+            || crate::mods::active("aeronautics")
+            || crate::mods::active("sable")
+        {
+            self.send_staff_data(player);
+        }
 
         self.pair_new_player_with_tracked_entities(player);
 
@@ -6128,7 +6162,7 @@ impl World {
 
             // A kinetic block set to a state it does not turn the same way
             // by looks for what turns it again.
-            if !is_new_block {
+            if !is_new_block && crate::mods::active("create") {
                 crate::mods::create::kinetics::state_changed(
                     self,
                     position,
@@ -8141,13 +8175,20 @@ impl World {
             self.save_block_entities(chunk_pos);
         }
 
-        if self.dimension.minecraft_name == Dimension::OVERWORLD.minecraft_name {
+        if self.dimension.minecraft_name == Dimension::OVERWORLD.minecraft_name
+            && crate::mods::active("create")
+        {
             crate::mods::create::logistics::stock_link::save_saved_data(
                 &self.level.level_folder.root_folder,
             );
             crate::mods::create::trains::save_saved_data(&self.level.level_folder.root_folder);
         }
-        self.save_sublevels();
+        if crate::mods::active("simulated")
+            || crate::mods::active("aeronautics")
+            || crate::mods::active("sable")
+        {
+            self.save_sublevels();
+        }
 
         if let Ok(mut portal_poi) = self.portal_poi.try_lock() {
             let _ = portal_poi.save_all();

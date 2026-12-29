@@ -35,10 +35,11 @@ pub enum PluginInitError {
     CacheCreationFailed(wasmtime::Error),
 }
 
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, PartialEq, Eq)]
 pub enum PluginApiVersion {
     V0_1,
     V0_2,
+    ModV0_2,
 }
 
 pub struct WasmPlugin {

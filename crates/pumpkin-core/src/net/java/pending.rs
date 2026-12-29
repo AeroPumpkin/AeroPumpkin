@@ -75,6 +75,11 @@ pub struct PendingConnection {
     pub brand: Option<String>,
     /// The channels a `NeoForge` client announced during network negotiation.
     pub neoforge_channels: Option<Arc<NeoforgeChannels>>,
+    /// Waiting for `neoforge:frozen_registry_sync_completed` reply from client.
+    pub awaiting_registry_sync: bool,
+    /// `handle_known_packs` finished sending registries/tags while waiting for
+    /// `neoforge:frozen_registry_sync_completed` before `CFinishConfig`.
+    pub pending_finish_config: bool,
     pub packet_limiter: PacketRateLimiter,
     pub verify_token: Option<[u8; 4]>,
     pub vine_challenge: Option<[u8; 16]>,
@@ -105,6 +110,8 @@ impl PendingConnection {
             config: None,
             brand: None,
             neoforge_channels: None,
+            awaiting_registry_sync: false,
+            pending_finish_config: false,
             packet_limiter,
             verify_token: None,
             vine_challenge: None,
@@ -595,6 +602,15 @@ impl PendingConnection {
     }
 
     pub async fn handle_plugin_message(&mut self, plugin_message: SPluginMessage<'_>) {
+        if neoforge::is_frozen_registry_sync_completed(plugin_message.channel) {
+            self.awaiting_registry_sync = false;
+            if self.pending_finish_config {
+                self.pending_finish_config = false;
+                self.send_packet_now(&pumpkin_protocol::java::client::config::CFinishConfig)
+                    .await;
+            }
+            return;
+        }
         if neoforge::is_query_answer(plugin_message.channel) {
             match NeoforgeChannels::parse_query(plugin_message.data) {
                 Ok(channels) => {
@@ -610,6 +626,35 @@ impl PendingConnection {
                         Ok(setup) => {
                             let payload = neoforge::setup_payload(&setup);
                             self.send_packet_now(&payload).await;
+                            // Sync server-assigned numeric IDs to NeoForge clients when
+                            // loading per-mod JSONs so any mod combination/order matches.
+                            if let Some(registries) = crate::mods::synced_registries()
+                                && channels.has_config_channel(neoforge::FROZEN_REGISTRY)
+                                && channels.has_config_channel(neoforge::FROZEN_REGISTRY_SYNC_START)
+                                && channels
+                                    .has_config_channel(neoforge::FROZEN_REGISTRY_SYNC_COMPLETED)
+                            {
+                                let names: Vec<&str> =
+                                    registries.iter().map(|(n, _)| n.as_str()).collect();
+                                if let Ok(start_data) =
+                                    neoforge::encode_frozen_registry_sync_start(&names)
+                                {
+                                    let p =
+                                        neoforge::frozen_registry_sync_start_payload(&start_data);
+                                    self.send_packet_now(&p).await;
+                                    for (reg_name, entries) in registries {
+                                        if let Ok(reg_data) =
+                                            neoforge::encode_frozen_registry(reg_name, entries)
+                                        {
+                                            let p = neoforge::frozen_registry_payload(&reg_data);
+                                            self.send_packet_now(&p).await;
+                                        }
+                                    }
+                                    let done = neoforge::frozen_registry_sync_completed_payload();
+                                    self.send_packet_now(&done).await;
+                                    self.awaiting_registry_sync = true;
+                                }
+                            }
                             // A modded client keeps its server configs unloaded
                             // until the server sends them; defaults are fine.
                             for file in crate::mods::server_config_files() {

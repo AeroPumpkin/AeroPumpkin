@@ -2,8 +2,9 @@
 //! the tables `pumpkin_data::mods` resolves modded ids by.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
+use pumpkin_config::ModsConfig;
 use pumpkin_data::block_properties::{BLOCK_ENTITY_TYPES, COLLISION_SHAPES, NoteblockInstrument};
 use pumpkin_data::block_state::{
     BURNABLE, CAN_OCCLUDE, DOWN_CENTER_SOLID, DOWN_SIDE_SOLID, EAST_SIDE_SOLID,
@@ -28,10 +29,14 @@ use pumpkin_util::math::boundingbox::BoundingBox;
 use pumpkin_util::math::vector3::Vector3;
 use serde::Deserialize;
 
-/// The dump formats `tools/pumpkin-registry-dump` writes: 3 adds the
-/// processing recipes, which a server runs without; 4 every other recipe
-/// the mods add or override.
+use super::static_block::StaticBlockBehaviourSpec;
+
+/// The legacy monolithic dump formats `tools/pumpkin-registry-dump` writes:
+/// 3 adds processing recipes; 4 adds every other recipe the mods add or override.
 const FORMATS: [u32; 3] = [2, 3, 4];
+/// Format 5: minified per-mod files (`mods/<mod_id>.json`) with name-based
+/// entries, block-level state defaults, and declarative static block behaviours.
+const FORMAT_PER_MOD: u32 = 5;
 
 #[derive(Deserialize)]
 struct Dump {
@@ -99,6 +104,8 @@ struct Game {
 
 #[derive(Deserialize)]
 struct Registry {
+    #[serde(default)]
+    sync: bool,
     /// Every entry as `[id, "namespace:path"]`. Ids are as wide as the
     /// game's: registries the server does not read may count past 65535.
     entries: Vec<(u32, String)>,
@@ -117,10 +124,12 @@ struct DumpBlock {
     block_entity: Option<String>,
     #[serde(default)]
     resistance: f32,
+    #[serde(default)]
+    behaviour: Option<StaticBlockBehaviourSpec>,
     states: Vec<DumpState>,
 }
 
-#[derive(Deserialize, Default)]
+#[derive(Deserialize, Default, Clone)]
 #[serde(rename_all = "camelCase")]
 struct DumpState {
     #[serde(default)]
@@ -211,13 +220,23 @@ struct DumpEntity {
 }
 
 /// A dump, as the server keeps it: the modded registries, the mods they
-/// show content of, the server config files their clients expect, and the
-/// mods' recipes.
+/// show content of, the server config files their clients expect, the mods'
+/// recipes, declarative static block behaviours, optional per-mod WASM paths,
+/// and synced registry snapshots for `NeoForge` clients.
 pub(crate) struct Profile {
     pub modded: Modded,
     pub namespaces: Box<[String]>,
     pub server_configs: Box<[String]>,
     pub recipes: Box<[ModdedRecipe]>,
+    /// Declarative static block behaviours parsed from `"behaviour"` metadata.
+    pub static_behaviours: Vec<(String, StaticBlockBehaviourSpec)>,
+    /// Optional per-mod `.wasm` files discovered alongside `<mod_id>.json`.
+    pub wasm_mods: Vec<(String, PathBuf)>,
+    /// Synced built-in registries (`name -> [(id, entry_name)]`) to transmit via
+    /// `neoforge:frozen_registry` when loading per-mod JSONs.
+    pub synced_registries: Vec<(String, Vec<(u32, String)>)>,
+    /// Whether clients should receive `neoforge:frozen_registry` remapping.
+    pub sync_registries: bool,
     /// How many of the dump's blocks have more states than a world can
     /// hold; those stay unknown to the server.
     pub unfitted: usize,
@@ -253,11 +272,113 @@ pub(crate) fn load(path: &Path) -> Result<Profile, String> {
                 .join(", ")
         ));
     }
+    build_profile(dump, Vec::new(), false)
+}
+
+/// Loads all enabled format-5 per-mod JSONs (`<mod_id>.json`) and optional
+/// `_vanilla.json` from `dir`, discovering matching `<mod_id>.wasm` binaries.
+/// Returns `Ok(None)` when `dir` does not exist or contains no mod JSONs.
+pub(crate) fn load_dir(dir: &Path, config: &ModsConfig) -> Result<Option<Profile>, String> {
+    if !dir.is_dir() {
+        return Ok(None);
+    }
+    let mut json_files: Vec<PathBuf> = Vec::new();
+    let entries = std::fs::read_dir(dir)
+        .map_err(|error| format!("could not read {}: {error}", dir.display()))?;
+    for entry in entries {
+        let entry = entry.map_err(|error| format!("could not scan {}: {error}", dir.display()))?;
+        let path = entry.path();
+        if path.is_file()
+            && path
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("json"))
+        {
+            json_files.push(path);
+        }
+    }
+    json_files.sort();
+    if json_files.is_empty() {
+        return Ok(None);
+    }
+
+    let mut vanilla_dump: Option<ModDump> = None;
+    let mut mod_dumps: Vec<(String, PathBuf, ModDump)> = Vec::new();
+    let mut legacy_candidates: Vec<PathBuf> = Vec::new();
+
+    for path in json_files {
+        let bytes = std::fs::read(&path)
+            .map_err(|error| format!("could not read {}: {error}", path.display()))?;
+        let header: FormatPeek = serde_json::from_slice(&bytes)
+            .map_err(|error| format!("{} is not valid JSON: {error}", path.display()))?;
+        if header.format == FORMAT_PER_MOD {
+            let parsed: ModDump = serde_json::from_slice(&bytes).map_err(|error| {
+                format!("{} is not a format-5 mod dump: {error}", path.display())
+            })?;
+            let mod_id = parsed
+                .mod_id
+                .clone()
+                .or_else(|| {
+                    path.file_stem()
+                        .and_then(|s| s.to_str())
+                        .map(ToOwned::to_owned)
+                })
+                .ok_or_else(|| format!("{} has no mod id", path.display()))?;
+            if mod_id == "minecraft" || path.file_name().is_some_and(|n| n == "_vanilla.json") {
+                vanilla_dump = Some(parsed);
+            } else if config.enabled(&mod_id) {
+                mod_dumps.push((mod_id, path, parsed));
+            }
+        } else if FORMATS.contains(&header.format) {
+            legacy_candidates.push(path);
+        }
+    }
+
+    if mod_dumps.is_empty() {
+        // Fallback: if the directory contains a single legacy monolithic dump (e.g.
+        // `pumpkin-registry.json`) and no format-5 files, load it transparently.
+        if vanilla_dump.is_none() && legacy_candidates.len() == 1 {
+            return load(&legacy_candidates[0]).map(Some);
+        }
+        return Ok(None);
+    }
+
+    let mut wasm_mods = Vec::new();
+    for (mod_id, json_path, _) in &mod_dumps {
+        let wasm_path = json_path.with_extension("wasm");
+        if wasm_path.is_file() {
+            wasm_mods.push((mod_id.clone(), wasm_path));
+        }
+    }
+
+    let dump = assemble_per_mod_dump(vanilla_dump, mod_dumps)?;
+    build_profile(dump, wasm_mods, true).map(Some)
+}
+
+fn build_profile(
+    dump: Dump,
+    wasm_mods: Vec<(String, PathBuf)>,
+    sync_registries: bool,
+) -> Result<Profile, String> {
     check_vanilla(&dump)?;
     let block_ids = ids_of(&dump, "minecraft:block")?;
     let types = ids_of(&dump, "minecraft:block_entity_type")?;
     let namespaces = namespaces(&dump);
     let (fitted_blocks, unfitted) = modded_blocks(&dump, &block_ids)?;
+    let static_behaviours: Vec<(String, StaticBlockBehaviourSpec)> = fitted_blocks
+        .iter()
+        .filter_map(|(name, block)| {
+            block
+                .behaviour
+                .as_ref()
+                .filter(|spec| !spec.is_empty())
+                .map(|spec| ((*name).to_owned(), spec.clone()))
+        })
+        .collect();
+    let synced_registries = if sync_registries {
+        collect_synced_registries(&dump)
+    } else {
+        Vec::new()
+    };
     let items = items(&dump)?;
     let modded = Modded {
         blocks: blocks(&dump, &block_ids, &types, &fitted_blocks)?,
@@ -281,7 +402,678 @@ pub(crate) fn load(path: &Path) -> Result<Profile, String> {
         namespaces,
         recipes: other_recipes(&dump),
         server_configs: dump.server_configs.into_boxed_slice(),
+        static_behaviours,
+        wasm_mods,
+        synced_registries,
+        sync_registries,
         unfitted,
+    })
+}
+
+fn collect_synced_registries(dump: &Dump) -> Vec<(String, Vec<(u32, String)>)> {
+    let mut out = Vec::new();
+    let mut names: Vec<&String> = dump.registries.keys().collect();
+    names.sort();
+    for reg_name in names {
+        let reg = &dump.registries[reg_name];
+        if !reg.sync {
+            continue;
+        }
+        // Only sync registries that contain at least one non-vanilla entry.
+        let has_modded = reg
+            .entries
+            .iter()
+            .any(|(_, entry_name)| !entry_name.starts_with("minecraft:"));
+        if has_modded {
+            out.push((reg_name.clone(), reg.entries.clone()));
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Format 5 (minified per-mod JSON) deserialization & assembly
+// ---------------------------------------------------------------------------
+
+#[derive(Deserialize)]
+struct FormatPeek {
+    format: u32,
+}
+
+#[derive(Deserialize)]
+struct ModDump {
+    #[allow(dead_code)]
+    format: u32,
+    #[serde(default)]
+    game: Option<Game>,
+    #[serde(default, rename = "mod")]
+    mod_id: Option<String>,
+    /// Optional registration order hint written by `pumpkin-registry-dump` so
+    /// full modpacks preserve identical numeric IDs across per-mod JSONs.
+    #[serde(default, rename = "loadOrder")]
+    load_order: Option<u32>,
+    #[serde(default)]
+    registries: HashMap<String, ModRegistry>,
+    #[serde(default)]
+    blocks: BTreeMap<String, ModBlock>,
+    #[serde(default)]
+    items: BTreeMap<String, DumpItem>,
+    #[serde(default)]
+    entities: BTreeMap<String, DumpEntity>,
+    /// Name-based tags: `kind -> [[tag_id, [member_name, ...]]]`.
+    #[serde(default)]
+    tags: HashMap<String, Vec<(String, Vec<String>)>>,
+    #[serde(default)]
+    processing: Vec<DumpRecipe>,
+    #[serde(default)]
+    recipes: Vec<DumpOtherRecipe>,
+    #[serde(default, rename = "serverConfigs")]
+    server_configs: Vec<String>,
+}
+
+#[derive(Deserialize)]
+struct ModRegistry {
+    #[serde(default = "default_sync")]
+    sync: bool,
+    entries: Vec<ModRegistryEntry>,
+}
+
+const fn default_sync() -> bool {
+    true
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum ModRegistryEntry {
+    Name(String),
+    Indexed(u32, String),
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ModBlock {
+    /// 0-based default state offset within `states` (default 0).
+    #[serde(default)]
+    default: Option<u32>,
+    #[serde(default)]
+    block_entity: Option<String>,
+    #[serde(default)]
+    resistance: f32,
+    #[serde(default)]
+    behaviour: Option<StaticBlockBehaviourSpec>,
+    /// Block-wide defaults inherited by every entry in `states`.
+    #[serde(default)]
+    defaults: Option<DumpState>,
+    /// Simplified hand-authored properties (used when `states` is empty).
+    #[serde(default)]
+    properties: BTreeMap<String, Vec<String>>,
+    /// Simplified hand-authored collision shape (used when `states` is empty).
+    #[serde(default)]
+    shape: Option<Vec<[f64; 6]>>,
+    /// Simplified hand-authored outline shape (defaults to `shape`).
+    #[serde(default)]
+    outline: Option<Vec<[f64; 6]>>,
+    /// Per-state patches (only fields that differ from `defaults`).
+    #[serde(default)]
+    states: Vec<ModStatePatch>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+struct ModStatePatch {
+    #[serde(default)]
+    props: BTreeMap<String, String>,
+    shape: Option<Vec<[f64; 6]>>,
+    outline: Option<Vec<[f64; 6]>>,
+    light: Option<u8>,
+    opacity: Option<u8>,
+    solid_render: Option<bool>,
+    solid: Option<bool>,
+    full_cube: Option<bool>,
+    can_occlude: Option<bool>,
+    tool_required: Option<bool>,
+    analog: Option<bool>,
+    center_sturdy: Option<Vec<bool>>,
+    sturdy: Option<Vec<bool>>,
+    skip: Option<Vec<bool>>,
+    liquid: Option<bool>,
+    air: Option<bool>,
+    replaceable: Option<bool>,
+    random_tick: Option<bool>,
+    push: Option<String>,
+    hardness: Option<f32>,
+    map_color: Option<u8>,
+    friction: Option<f32>,
+    ignite: Option<u16>,
+    burn: Option<u16>,
+}
+
+impl ModStatePatch {
+    fn apply(&self, base: &DumpState) -> DumpState {
+        let mut s = base.clone();
+        s.props = self.props.clone();
+        if let Some(v) = &self.shape {
+            s.shape = v.clone();
+        }
+        if let Some(v) = &self.outline {
+            s.outline = v.clone();
+        }
+        if let Some(v) = self.light {
+            s.light = v;
+        }
+        if let Some(v) = self.opacity {
+            s.opacity = v;
+        }
+        if let Some(v) = self.solid_render {
+            s.solid_render = v;
+        }
+        if let Some(v) = self.solid {
+            s.solid = v;
+        }
+        if let Some(v) = self.full_cube {
+            s.full_cube = v;
+        }
+        if let Some(v) = self.can_occlude {
+            s.can_occlude = v;
+        }
+        if let Some(v) = self.tool_required {
+            s.tool_required = v;
+        }
+        if let Some(v) = self.analog {
+            s.analog = v;
+        }
+        if let Some(v) = &self.center_sturdy {
+            s.center_sturdy = v.clone();
+        }
+        if let Some(v) = &self.sturdy {
+            s.sturdy = v.clone();
+        }
+        if let Some(v) = &self.skip {
+            s.skip = v.clone();
+        }
+        if let Some(v) = self.liquid {
+            s.liquid = v;
+        }
+        if let Some(v) = self.air {
+            s.air = v;
+        }
+        if let Some(v) = self.replaceable {
+            s.replaceable = v;
+        }
+        if let Some(v) = self.random_tick {
+            s.random_tick = v;
+        }
+        if let Some(v) = &self.push {
+            s.push = Some(v.clone());
+        }
+        if let Some(v) = self.hardness {
+            s.hardness = v;
+        }
+        if let Some(v) = self.map_color {
+            s.map_color = v;
+        }
+        if let Some(v) = self.friction {
+            s.friction = v;
+        }
+        if let Some(v) = self.ignite {
+            s.ignite = v;
+        }
+        if let Some(v) = self.burn {
+            s.burn = v;
+        }
+        s
+    }
+}
+
+fn vanilla_core_registry(reg_name: &str) -> Option<Vec<(u32, String)>> {
+    match reg_name {
+        "minecraft:block" => Some(
+            (0..BlockId::COUNT)
+                .map(|id| {
+                    let blk = Block::from_id(BlockId::new_or_air(id));
+                    (u32::from(id), format!("minecraft:{}", blk.name))
+                })
+                .collect(),
+        ),
+        "minecraft:item" => Some(
+            (0..Item::COUNT)
+                .filter_map(|id| {
+                    Item::from_id(id)
+                        .map(|item| (u32::from(id), format!("minecraft:{}", item.registry_key)))
+                })
+                .collect(),
+        ),
+        "minecraft:entity_type" => {
+            let mut list: Vec<(u32, String)> = EntityType::ALL
+                .iter()
+                .map(|ent| {
+                    (
+                        u32::from(ent.id),
+                        format!("minecraft:{}", ent.resource_name),
+                    )
+                })
+                .collect();
+            list.sort_by_key(|(id, _)| *id);
+            Some(list)
+        }
+        "minecraft:block_entity_type" => Some(
+            BLOCK_ENTITY_TYPES
+                .iter()
+                .enumerate()
+                .map(|(id, name)| (id as u32, format!("minecraft:{name}")))
+                .collect(),
+        ),
+        _ => None,
+    }
+}
+
+/// Rotates a `[minX, minY, minZ, maxX, maxY, maxZ]` AABB around the Y axis
+/// (from north-facing base orientation) to match a `facing` property.
+fn rotate_aabb_for_facing(b: [f64; 6], facing: &str) -> [f64; 6] {
+    match facing {
+        "south" => [1.0 - b[3], b[1], 1.0 - b[5], 1.0 - b[0], b[4], 1.0 - b[2]],
+        "west" => [b[2], b[1], 1.0 - b[3], b[5], b[4], 1.0 - b[0]],
+        "east" => [1.0 - b[5], b[1], b[0], 1.0 - b[2], b[4], b[3]],
+        _ => b,
+    }
+}
+
+/// Flips an AABB vertically for `half=top` (or `type=top`) blocks.
+fn flip_aabb_vertical(b: [f64; 6]) -> [f64; 6] {
+    [b[0], 1.0 - b[4], b[2], b[3], 1.0 - b[1], b[5]]
+}
+
+/// Rotates a Y-axis pillar AABB to `axis=x` or `axis=z`.
+fn rotate_aabb_for_axis(b: [f64; 6], axis: &str) -> [f64; 6] {
+    match axis {
+        "x" => [b[1], b[0], b[2], b[4], b[3], b[5]],
+        "z" => [b[0], b[2], b[1], b[3], b[5], b[4]],
+        _ => b,
+    }
+}
+
+/// Expands a simplified hand-authored `ModBlock` (which provides `properties`
+/// and/or `shape` instead of a full `states` array) into concrete `DumpState`s.
+fn expand_hand_authored_states(block: &ModBlock) -> Vec<DumpState> {
+    let mut base = block.defaults.clone().unwrap_or_else(|| DumpState {
+        shape: vec![[0.0, 0.0, 0.0, 1.0, 1.0, 1.0]],
+        outline: vec![[0.0, 0.0, 0.0, 1.0, 1.0, 1.0]],
+        solid: true,
+        full_cube: true,
+        can_occlude: true,
+        solid_render: true,
+        hardness: 1.5,
+        friction: 0.6,
+        ..DumpState::default()
+    });
+    if let Some(shape) = &block.shape {
+        base.shape = shape.clone();
+        base.outline = block.outline.clone().unwrap_or_else(|| shape.clone());
+        let is_cube = shape.len() == 1 && shape[0] == [0.0, 0.0, 0.0, 1.0, 1.0, 1.0];
+        base.full_cube = is_cube;
+        base.can_occlude = is_cube;
+        base.solid_render = is_cube;
+        base.solid = !shape.is_empty();
+    } else if let Some(outline) = &block.outline {
+        base.outline = outline.clone();
+    }
+
+    if block.properties.is_empty() {
+        return vec![base];
+    }
+
+    // Cartesian product of all declared properties.
+    let mut combos: Vec<BTreeMap<String, String>> = vec![BTreeMap::new()];
+    for (prop_name, values) in &block.properties {
+        if values.is_empty() {
+            continue;
+        }
+        let mut next = Vec::with_capacity(combos.len() * values.len());
+        for combo in &combos {
+            for val in values {
+                let mut cloned = combo.clone();
+                cloned.insert(prop_name.clone(), val.clone());
+                next.push(cloned);
+            }
+        }
+        combos = next;
+    }
+
+    combos
+        .into_iter()
+        .map(|props| {
+            let mut st = base.clone();
+            let transform = |boxes: &[[f64; 6]]| -> Vec<[f64; 6]> {
+                boxes
+                    .iter()
+                    .copied()
+                    .map(|mut b| {
+                        if let Some(axis) = props.get("axis") {
+                            b = rotate_aabb_for_axis(b, axis);
+                        }
+                        if let Some(facing) = props.get("facing") {
+                            b = rotate_aabb_for_facing(b, facing);
+                        }
+                        if props.get("half").is_some_and(|v| v == "top")
+                            || props.get("type").is_some_and(|v| v == "top")
+                        {
+                            b = flip_aabb_vertical(b);
+                        }
+                        b
+                    })
+                    .collect()
+            };
+            st.shape = transform(&base.shape);
+            st.outline = transform(&base.outline);
+            if props.get("type").is_some_and(|v| v == "double") {
+                st.shape = vec![[0.0, 0.0, 0.0, 1.0, 1.0, 1.0]];
+                st.outline = vec![[0.0, 0.0, 0.0, 1.0, 1.0, 1.0]];
+                st.full_cube = true;
+                st.can_occlude = true;
+            }
+            st.props = props;
+            st
+        })
+        .collect()
+}
+
+/// Assembles an arbitrary set of Format-5 per-mod dumps (plus optional
+/// `_vanilla.json`) into a single unified `Dump` with deterministic sequential
+/// numeric IDs past vanilla.
+fn assemble_per_mod_dump(
+    vanilla_dump: Option<ModDump>,
+    mut mod_dumps: Vec<(String, PathBuf, ModDump)>,
+) -> Result<Dump, String> {
+    mod_dumps.sort_by(|(a_id, _, a), (b_id, _, b)| {
+        a.load_order
+            .unwrap_or(u32::MAX)
+            .cmp(&b.load_order.unwrap_or(u32::MAX))
+            .then_with(|| a_id.cmp(b_id))
+    });
+    let version = vanilla_dump
+        .as_ref()
+        .and_then(|v| v.game.as_ref())
+        .or_else(|| mod_dumps.iter().find_map(|(_, _, m)| m.game.as_ref()))
+        .map_or_else(|| "1.21.1".to_owned(), |g| g.version.clone());
+
+    // 1. Seed registries from `_vanilla.json` and guaranteed vanilla core tables.
+    let mut reg_sync: HashMap<String, bool> = HashMap::new();
+    let mut reg_entries: HashMap<String, Vec<(u32, String)>> = HashMap::new();
+    let mut reg_seen: HashMap<String, HashSet<String>> = HashMap::new();
+
+    for core in [
+        "minecraft:block",
+        "minecraft:item",
+        "minecraft:entity_type",
+        "minecraft:block_entity_type",
+    ] {
+        if let Some(base) = vanilla_core_registry(core) {
+            reg_sync.insert(core.to_owned(), true);
+            let seen: HashSet<String> = base.iter().map(|(_, n)| n.clone()).collect();
+            reg_seen.insert(core.to_owned(), seen);
+            reg_entries.insert(core.to_owned(), base);
+        }
+    }
+
+    if let Some(vanilla) = vanilla_dump {
+        for (reg_name, reg) in vanilla.registries {
+            reg_sync.entry(reg_name.clone()).or_insert(reg.sync);
+            if reg_entries.contains_key(&reg_name) {
+                continue;
+            }
+            let mut list = Vec::with_capacity(reg.entries.len());
+            let mut seen = HashSet::with_capacity(reg.entries.len());
+            let mut next_id = 0u32;
+            for entry in reg.entries {
+                let (id, name) = match entry {
+                    ModRegistryEntry::Indexed(id, name) => (id, name),
+                    ModRegistryEntry::Name(name) => (next_id, name),
+                };
+                next_id = next_id.max(id.saturating_add(1));
+                if seen.insert(name.clone()) {
+                    list.push((id, name));
+                }
+            }
+            list.sort_by_key(|(id, _)| *id);
+            reg_seen.insert(reg_name.clone(), seen);
+            reg_entries.insert(reg_name, list);
+        }
+    }
+
+    // Helper to append a modded entry into a registry at the next free sequential ID.
+    let append_entry = |reg_name: &str,
+                        sync: bool,
+                        entry_name: String,
+                        reg_sync: &mut HashMap<String, bool>,
+                        reg_entries: &mut HashMap<String, Vec<(u32, String)>>,
+                        reg_seen: &mut HashMap<String, HashSet<String>>| {
+        reg_sync.entry(reg_name.to_owned()).or_insert(sync);
+        let seen = reg_seen.entry(reg_name.to_owned()).or_default();
+        if !seen.insert(entry_name.clone()) {
+            return;
+        }
+        let list = reg_entries.entry(reg_name.to_owned()).or_default();
+        let next_id = list
+            .iter()
+            .map(|(id, _)| id.saturating_add(1))
+            .max()
+            .unwrap_or(0);
+        list.push((next_id, entry_name));
+    };
+
+    // 2. Append every enabled mod's registry entries, blocks, items, entities, recipes, configs.
+    let mut blocks_raw: Vec<(String, ModBlock)> = Vec::new();
+    let mut items_map: HashMap<String, DumpItem> = HashMap::new();
+    let mut entities_map: HashMap<String, DumpEntity> = HashMap::new();
+    let mut raw_tags: HashMap<String, HashMap<String, Vec<String>>> = HashMap::new();
+    let mut processing = Vec::new();
+    let mut recipes = Vec::new();
+    let mut server_configs = Vec::new();
+
+    for (_mod_id, _path, dump) in mod_dumps {
+        let mut reg_names: Vec<String> = dump.registries.keys().cloned().collect();
+        reg_names.sort();
+        for reg_name in reg_names {
+            let reg = &dump.registries[&reg_name];
+            for entry in &reg.entries {
+                let name = match entry {
+                    ModRegistryEntry::Name(n) | ModRegistryEntry::Indexed(_, n) => n.clone(),
+                };
+                append_entry(
+                    &reg_name,
+                    reg.sync,
+                    name,
+                    &mut reg_sync,
+                    &mut reg_entries,
+                    &mut reg_seen,
+                );
+            }
+        }
+
+        for (name, blk) in dump.blocks {
+            append_entry(
+                "minecraft:block",
+                true,
+                name.clone(),
+                &mut reg_sync,
+                &mut reg_entries,
+                &mut reg_seen,
+            );
+            // If the mod JSON didn't explicitly declare a matching block item, create a
+            // standard 64-stack item automatically for hand-authored static blocks.
+            if !dump.items.contains_key(&name)
+                && !reg_seen
+                    .get("minecraft:item")
+                    .is_some_and(|s| s.contains(&name))
+                && dump.registries.is_empty()
+            {
+                append_entry(
+                    "minecraft:item",
+                    true,
+                    name.clone(),
+                    &mut reg_sync,
+                    &mut reg_entries,
+                    &mut reg_seen,
+                );
+                items_map.entry(name.clone()).or_insert(DumpItem {
+                    max_stack: 64,
+                    max_damage: None,
+                });
+            }
+            if let Some(be) = &blk.block_entity {
+                append_entry(
+                    "minecraft:block_entity_type",
+                    true,
+                    be.clone(),
+                    &mut reg_sync,
+                    &mut reg_entries,
+                    &mut reg_seen,
+                );
+            }
+            blocks_raw.push((name, blk));
+        }
+
+        for (name, item) in dump.items {
+            append_entry(
+                "minecraft:item",
+                true,
+                name.clone(),
+                &mut reg_sync,
+                &mut reg_entries,
+                &mut reg_seen,
+            );
+            items_map.insert(name, item);
+        }
+
+        // Ensure every modded item in `minecraft:item` has a DumpItem record
+        // (hand-authored JSONs may omit `{}` entries for default 64-stack items).
+        if let Some(item_reg) = reg_entries.get("minecraft:item") {
+            for (id, name) in item_reg {
+                if *id >= u32::from(Item::COUNT) {
+                    items_map.entry(name.clone()).or_insert(DumpItem {
+                        max_stack: 64,
+                        max_damage: None,
+                    });
+                }
+            }
+        }
+
+        for (name, entity) in dump.entities {
+            append_entry(
+                "minecraft:entity_type",
+                true,
+                name.clone(),
+                &mut reg_sync,
+                &mut reg_entries,
+                &mut reg_seen,
+            );
+            entities_map.insert(name, entity);
+        }
+
+        for (kind, tag_list) in dump.tags {
+            let by_tag = raw_tags.entry(kind).or_default();
+            for (tag_id, members) in tag_list {
+                by_tag.entry(tag_id).or_default().extend(members);
+            }
+        }
+
+        processing.extend(dump.processing);
+        recipes.extend(dump.recipes);
+        for cfg in dump.server_configs {
+            if !server_configs.contains(&cfg) {
+                server_configs.push(cfg);
+            }
+        }
+    }
+
+    // 3. Assign sequential BlockStateIds in `minecraft:block` ID order.
+    let block_order: HashMap<String, u32> = reg_entries
+        .get("minecraft:block")
+        .map(|list| list.iter().map(|(id, name)| (name.clone(), *id)).collect())
+        .unwrap_or_default();
+    blocks_raw.sort_by_key(|(name, _)| block_order.get(name).copied().unwrap_or(u32::MAX));
+
+    let mut next_state = BlockStateId::COUNT;
+    let mut blocks_map = HashMap::with_capacity(blocks_raw.len());
+    for (name, blk) in blocks_raw {
+        let states: Vec<DumpState> = if blk.states.is_empty() {
+            expand_hand_authored_states(&blk)
+        } else {
+            let defaults = blk.defaults.unwrap_or_default();
+            blk.states
+                .iter()
+                .map(|patch| patch.apply(&defaults))
+                .collect()
+        };
+        if states.is_empty() {
+            return Err(format!("block {name} has no states"));
+        }
+        let base = next_state;
+        let default = base.saturating_add(blk.default.unwrap_or(0));
+        next_state = next_state.saturating_add(states.len() as u32);
+        blocks_map.insert(
+            name,
+            DumpBlock {
+                base,
+                default: Some(default),
+                block_entity: blk.block_entity,
+                resistance: blk.resistance,
+                behaviour: blk.behaviour,
+                states,
+            },
+        );
+    }
+
+    // 4. Resolve name-based tags against the newly assigned registry IDs.
+    let lookup_id = |reg_name: &str| -> HashMap<&str, u32> {
+        reg_entries
+            .get(reg_name)
+            .map(|list| list.iter().map(|(id, name)| (name.as_str(), *id)).collect())
+            .unwrap_or_default()
+    };
+    let mut resolved_tags: HashMap<String, Vec<(String, Vec<u32>)>> = HashMap::new();
+    for (kind, reg_name) in [
+        ("block", "minecraft:block"),
+        ("item", "minecraft:item"),
+        ("entity_type", "minecraft:entity_type"),
+    ] {
+        if let Some(by_tag) = raw_tags.get(kind) {
+            let ids = lookup_id(reg_name);
+            let mut out_list = Vec::with_capacity(by_tag.len());
+            for (tag_id, members) in by_tag {
+                let mut member_ids: Vec<u32> = members
+                    .iter()
+                    .filter_map(|name| ids.get(name.as_str()).copied())
+                    .collect();
+                member_ids.sort_unstable();
+                member_ids.dedup();
+                if !member_ids.is_empty() {
+                    out_list.push((tag_id.clone(), member_ids));
+                }
+            }
+            resolved_tags.insert(kind.to_owned(), out_list);
+        }
+    }
+
+    let registries = reg_entries
+        .into_iter()
+        .map(|(name, entries)| {
+            let sync = reg_sync.get(&name).copied().unwrap_or(false);
+            (name, Registry { sync, entries })
+        })
+        .collect();
+
+    Ok(Dump {
+        format: FORMAT_PER_MOD,
+        game: Game { version },
+        registries,
+        blocks: blocks_map,
+        items: items_map,
+        entities: entities_map,
+        tags: resolved_tags,
+        processing,
+        recipes,
+        server_configs,
     })
 }
 
@@ -390,7 +1182,9 @@ fn check_vanilla(dump: &Dump) -> Result<(), String> {
         }
     }
     for (id, name) in entries(dump, "minecraft:item")? {
-        if let Some(known) = fitted(*id).and_then(Item::from_id)
+        if let Some(id) = fitted(*id)
+            && id < Item::COUNT
+            && let Some(known) = Item::from_id(id)
             && known.registry_key != bare(name)
         {
             wrong.push(format!(
@@ -400,7 +1194,9 @@ fn check_vanilla(dump: &Dump) -> Result<(), String> {
         }
     }
     for (id, name) in entries(dump, "minecraft:entity_type")? {
-        if let Some(known) = fitted(*id).and_then(EntityType::from_raw)
+        if let Some(id) = fitted(*id)
+            && usize::from(id) < EntityType::ALL.len()
+            && let Some(known) = EntityType::from_raw(id)
             && known.resource_name != bare(name)
         {
             wrong.push(format!(
@@ -2091,8 +2887,7 @@ pub(crate) mod tests {
             modded,
             namespaces,
             server_configs,
-            recipes: _,
-            unfitted: _,
+            ..
         } = profile;
         assert_eq!(
             namespaces.iter().map(String::as_str).collect::<Vec<_>>(),
@@ -2252,5 +3047,127 @@ pub(crate) mod tests {
         let wheel = profile.modded.blocks.by_name["offroad:wheel_mount"];
         assert_eq!(wheel.default_state.id.as_u32(), overflow_base);
         assert_eq!(wheel.states[1].id.as_u32(), overflow_base + 1);
+    }
+
+    #[test]
+    fn format5_per_mod_dir_loads_hand_authored_static_blocks_and_respects_switches() {
+        let dir = std::env::temp_dir().join(format!("pumpkin-mods-format5-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // Hand-authored furniture mod with non-cube shape, properties, sittable & row_connect
+        // behaviour, plus a companion `.wasm` file.
+        let chairs_json = serde_json::json!({
+            "format": 5,
+            "game": { "version": "1.21.1" },
+            "mod": "chairs",
+            "blocks": {
+                "chairs:oak_chair": {
+                    "resistance": 2.0,
+                    "shape": [[0.125, 0.0, 0.125, 0.875, 0.5, 0.875], [0.125, 0.5, 0.75, 0.875, 1.0, 0.875]],
+                    "properties": {
+                        "facing": ["north", "south", "east", "west"],
+                        "waterlogged": ["false", "true"]
+                    },
+                    "behaviour": {
+                        "facing": "horizontal",
+                        "waterlogged": true,
+                        "sittable": { "y": 0.45, "rotateWithFacing": true },
+                        "shape": "row_connect"
+                    }
+                }
+            },
+            "tags": {
+                "block": [["chairs:seating", ["chairs:oak_chair"]]]
+            }
+        });
+        std::fs::write(
+            dir.join("chairs.json"),
+            serde_json::to_string(&chairs_json).unwrap(),
+        )
+        .unwrap();
+        std::fs::write(dir.join("chairs.wasm"), b"dummy-wasm").unwrap();
+
+        // Disabled mod should be ignored completely (including its `.wasm`).
+        let disabled_json = serde_json::json!({
+            "format": 5,
+            "game": { "version": "1.21.1" },
+            "mod": "disabled_mod",
+            "blocks": {
+                "disabled_mod:block": {
+                    "defaults": { "solid": true, "fullCube": true, "canOcclude": true },
+                    "states": [{ "props": {} }]
+                }
+            }
+        });
+        std::fs::write(
+            dir.join("disabled_mod.json"),
+            serde_json::to_string(&disabled_json).unwrap(),
+        )
+        .unwrap();
+        std::fs::write(dir.join("disabled_mod.wasm"), b"dummy-wasm").unwrap();
+
+        let mut cfg = ModsConfig::default();
+        cfg.mods.insert(
+            "disabled_mod".to_owned(),
+            pumpkin_config::mods::ModConfig { enabled: false },
+        );
+
+        let profile = load_dir(&dir, &cfg)
+            .expect("format-5 directory should load")
+            .expect("profile should be present");
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert!(profile.sync_registries);
+        assert!(
+            profile
+                .modded
+                .blocks
+                .by_name
+                .contains_key("chairs:oak_chair")
+        );
+        assert!(
+            !profile
+                .modded
+                .blocks
+                .by_name
+                .contains_key("disabled_mod:block")
+        );
+        assert!(
+            profile
+                .modded
+                .items
+                .by_name
+                .contains_key("chairs:oak_chair")
+        );
+
+        // 4 facings * 2 waterlogged states = 8 auto-expanded states.
+        let chair = profile.modded.blocks.by_name["chairs:oak_chair"];
+        assert_eq!(chair.states.len(), 8);
+        assert!(!chair.default_state.is_full_cube());
+
+        // Static behaviour spec extracted & companion `.wasm` discovered only for enabled mod.
+        assert_eq!(profile.static_behaviours.len(), 1);
+        assert_eq!(profile.static_behaviours[0].0, "chairs:oak_chair");
+        assert!(profile.static_behaviours[0].1.sittable.is_some());
+        assert_eq!(profile.wasm_mods.len(), 1);
+        assert_eq!(profile.wasm_mods[0].0, "chairs");
+
+        // Name-based tag resolved to the newly assigned runtime BlockId.
+        let seating = profile
+            .modded
+            .block_tags
+            .get("chairs:seating")
+            .expect("tag resolved");
+        assert_eq!(seating.as_ref(), &[chair.id]);
+
+        // Synced registries include vanilla + modded entries for NeoForge FrozenRegistry sync.
+        let block_sync = profile
+            .synced_registries
+            .iter()
+            .find(|(name, _)| name == "minecraft:block")
+            .expect("minecraft:block synced");
+        assert!(block_sync.1.iter().any(|(_, n)| n == "minecraft:air"));
+        assert!(block_sync.1.iter().any(|(_, n)| n == "chairs:oak_chair"));
     }
 }

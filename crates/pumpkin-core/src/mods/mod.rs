@@ -13,8 +13,9 @@ pub mod packets;
 pub mod profile;
 pub mod sails;
 pub mod simulated;
+pub mod static_block;
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
 use pumpkin_config::ModsConfig;
@@ -39,28 +40,58 @@ struct Installed {
     /// The mods' recipes, vanilla's serializers as JSON and the rest as
     /// the bytes their clients take.
     recipes: Box<[profile::ModdedRecipe]>,
+    /// Declarative static block behaviours loaded from JSON `"behaviour"` metadata.
+    static_behaviours: Box<[(String, static_block::StaticBlockBehaviourSpec)]>,
+    /// Optional per-mod `.wasm` files discovered alongside `<mod_id>.json`.
+    wasm_mods: Box<[(String, PathBuf)]>,
+    /// Synced registry snapshots to transmit via `neoforge:frozen_registry`.
+    synced_registries: Box<[(String, Vec<(u32, String)>)]>,
+    /// Whether clients should receive `neoforge:frozen_registry` remapping.
+    sync_registries: bool,
 }
 
 static INSTALLED: OnceLock<Installed> = OnceLock::new();
 
-/// Installs the pack profile the configuration names, if any. It runs
-/// before the first registry is built, so that everything after it sees
-/// the mods' content.
+/// Installs the pack profile (`[mods] profile`) or per-mod directory
+/// (`[mods] dir`, default `"mods"`). It runs before the first registry is
+/// built, so that everything after it sees the mods' content.
 pub fn install(config: &ModsConfig) {
-    let Some(name) = config.profile.as_deref() else {
-        info!("Mods: no profile is configured, so the server knows vanilla content only");
-        return;
-    };
-    let path = Path::new(name);
-    let profile = match profile::load(path) {
-        Ok(profile) => profile,
-        Err(error) => {
-            error!(
-                "Mods: the profile {} was refused: {error}. The server knows vanilla content only, so modded clients will not find their blocks here",
-                path.display()
-            );
-            return;
+    let (source_label, profile) = if let Some(name) = config.profile.as_deref() {
+        let path = Path::new(name);
+        match profile::load(path) {
+            Ok(profile) => (path.display().to_string(), profile),
+            Err(error) => {
+                error!(
+                    "Mods: the profile {} was refused: {error}. The server knows vanilla content only, so modded clients will not find their blocks here",
+                    path.display()
+                );
+                return;
+            }
         }
+    } else if let Some(dir_name) = config.dir.as_deref() {
+        let dir = Path::new(dir_name);
+        match profile::load_dir(dir, config) {
+            Ok(Some(profile)) => (dir.display().to_string(), profile),
+            Ok(None) => {
+                info!(
+                    "Mods: no mod JSONs found in {}, so the server knows vanilla content only",
+                    dir.display()
+                );
+                return;
+            }
+            Err(error) => {
+                error!(
+                    "Mods: failed to load mods from {}: {error}. The server knows vanilla content only",
+                    dir.display()
+                );
+                return;
+            }
+        }
+    } else {
+        info!(
+            "Mods: no profile or mod directory is configured, so the server knows vanilla content only"
+        );
+        return;
     };
     let blocks = profile.modded.blocks.by_id.len();
     let states = profile.modded.blocks.states.len();
@@ -79,10 +110,7 @@ pub fn install(config: &ModsConfig) {
         .filter(|namespace| config.enabled(namespace))
         .collect();
     if pumpkin_data::mods::install(profile.modded).is_err() {
-        warn!(
-            "Mods: a profile is installed already; {} was not read",
-            path.display()
-        );
+        warn!("Mods: a profile is installed already; {source_label} was not read",);
         return;
     }
     let switched = if switched.is_empty() {
@@ -90,15 +118,20 @@ pub fn install(config: &ModsConfig) {
     } else {
         switched.join(", ")
     };
+    let wasm_count = profile.wasm_mods.len();
+    let static_count = profile.static_behaviours.len();
     info!(
-        "Mods: {blocks} blocks ({states} states), {items} items and {entities} entity types from {}; on: {switched}",
-        path.display()
+        "Mods: {blocks} blocks ({states} states, {static_count} static behaviours), {items} items, {entities} entity types, {wasm_count} WASM mod(s) from {source_label}; on: {switched}",
     );
     let _ = INSTALLED.set(Installed {
         namespaces: profile.namespaces,
         config: config.clone(),
         server_configs: profile.server_configs,
         recipes: profile.recipes,
+        static_behaviours: profile.static_behaviours.into_boxed_slice(),
+        wasm_mods: profile.wasm_mods.into_boxed_slice(),
+        synced_registries: profile.synced_registries.into_boxed_slice(),
+        sync_registries: profile.sync_registries,
     });
 }
 
@@ -185,7 +218,26 @@ fn with_type(json: &str, serializer: &str) -> String {
 
 /// Registers the behaviours of the mods' blocks whose ports are
 /// switched on; called as the block registry is built.
+///
+/// Declarative JSON static behaviours are registered first so embedded Rust
+/// ports (`create`, `simulated`, `aeronautics`, `offroad`) override them when
+/// active, and optional per-mod WASM handlers override them when loaded.
 pub fn register_blocks(blocks: &mut crate::block::registry::BlockRegistry) {
+    if let Some(installed) = INSTALLED.get() {
+        for (name, spec) in &installed.static_behaviours {
+            let namespace = name.split(':').next().unwrap_or("");
+            if !active(namespace) {
+                continue;
+            }
+            if let Some(block) = Block::from_registry_key(name) {
+                let behaviour = std::sync::Arc::new(static_block::StaticBlockBehaviour::new(
+                    block,
+                    spec.clone(),
+                ));
+                blocks.register_for_ids(behaviour, &[block.id]);
+            }
+        }
+    }
     create::register_blocks(blocks);
     simulated::register_blocks(blocks);
     aeronautics::register_blocks(blocks);
@@ -252,10 +304,24 @@ pub(crate) fn create_block_entity(
     kind: &str,
     position: BlockPos,
 ) -> Option<std::sync::Arc<dyn crate::block::entities::BlockEntity>> {
-    create::kinetics::blocks::create_block_entity(kind, position)
-        .or_else(|| simulated::create_block_entity(kind, position))
-        .or_else(|| aeronautics::create_block_entity(kind, position))
-        .or_else(|| offroad::create_block_entity(kind, position))
+    (active("create")
+        .then(|| create::kinetics::blocks::create_block_entity(kind, position))
+        .flatten())
+    .or_else(|| {
+        active("simulated")
+            .then(|| simulated::create_block_entity(kind, position))
+            .flatten()
+    })
+    .or_else(|| {
+        active("aeronautics")
+            .then(|| aeronautics::create_block_entity(kind, position))
+            .flatten()
+    })
+    .or_else(|| {
+        active("offroad")
+            .then(|| offroad::create_block_entity(kind, position))
+            .flatten()
+    })
 }
 
 /// The same from the NBT a chunk or a move kept of it.
@@ -264,10 +330,24 @@ pub(crate) fn block_entity_from_nbt(
     nbt: &NbtCompound,
     position: BlockPos,
 ) -> Option<std::sync::Arc<dyn crate::block::entities::BlockEntity>> {
-    create::kinetics::blocks::block_entity_from_nbt(kind, nbt, position)
-        .or_else(|| simulated::block_entity_from_nbt(kind, nbt, position))
-        .or_else(|| aeronautics::block_entity_from_nbt(kind, nbt, position))
-        .or_else(|| offroad::block_entity_from_nbt(kind, nbt, position))
+    (active("create")
+        .then(|| create::kinetics::blocks::block_entity_from_nbt(kind, nbt, position))
+        .flatten())
+    .or_else(|| {
+        active("simulated")
+            .then(|| simulated::block_entity_from_nbt(kind, nbt, position))
+            .flatten()
+    })
+    .or_else(|| {
+        active("aeronautics")
+            .then(|| aeronautics::block_entity_from_nbt(kind, nbt, position))
+            .flatten()
+    })
+    .or_else(|| {
+        active("offroad")
+            .then(|| offroad::block_entity_from_nbt(kind, nbt, position))
+            .flatten()
+    })
 }
 
 /// What gives an entity of a mod's type its behaviour (`EntityType.create`),
@@ -281,33 +361,60 @@ pub(crate) fn entity_constructor(
         | create::contraption::entity::GANTRY_CONTRAPTION_ENTITY
         | create::contraption::entity::ORIENTED_CONTRAPTION_ENTITY
         | create::contraption::propeller::PROPELLER_CONTRAPTION_ENTITY
-        | offroad::BOREHEAD_CONTRAPTION_ENTITY => Some(|entity| {
+            if active("create") =>
+        {
+            Some(|entity| {
+                create::contraption::entity::ControlledContraptionEntity::from_entity(entity)
+                    as EntityBaseRef
+            })
+        }
+        offroad::BOREHEAD_CONTRAPTION_ENTITY if active("offroad") => Some(|entity| {
             create::contraption::entity::ControlledContraptionEntity::from_entity(entity)
                 as EntityBaseRef
         }),
-        create::contraption::seat::SEAT => Some(|entity| {
+        create::contraption::seat::SEAT if active("create") => Some(|entity| {
             create::contraption::seat::SeatEntity::from_entity(entity) as EntityBaseRef
         }),
-        create::trains::train::CARRIAGE_CONTRAPTION_ENTITY => Some(|entity| {
+        create::trains::train::CARRIAGE_CONTRAPTION_ENTITY if active("create") => Some(|entity| {
             create::trains::train::CarriageContraptionEntity::from_entity(entity) as EntityBaseRef
         }),
-        "create:super_glue" => Some(|entity| {
+        "create:super_glue" if active("create") => Some(|entity| {
             glue::GlueEntity::from_entity(entity, glue::GlueKind::Super) as EntityBaseRef
         }),
-        "simulated:honey_glue" => Some(|entity| {
+        "simulated:honey_glue" if active("simulated") => Some(|entity| {
             glue::GlueEntity::from_entity(entity, glue::GlueKind::Honey) as EntityBaseRef
         }),
-        aeronautics::gust::GUST => {
+        aeronautics::gust::GUST if active("aeronautics") => {
             Some(|entity| aeronautics::gust::GustEntity::from_entity(entity) as EntityBaseRef)
         }
-        create::potato_cannon::POTATO_PROJECTILE => Some(|entity| {
+        create::potato_cannon::POTATO_PROJECTILE if active("create") => Some(|entity| {
             create::potato_cannon::PotatoProjectileEntity::from_entity(entity) as EntityBaseRef
         }),
-        create::logistics::package_entity::PACKAGE_ENTITY => Some(|entity| {
+        create::logistics::package_entity::PACKAGE_ENTITY if active("create") => Some(|entity| {
             create::logistics::package_entity::PackageEntity::from_entity(entity) as EntityBaseRef
         }),
         _ => None,
     }
+}
+
+/// Synced built-in registry snapshots to transmit to `NeoForge` clients via
+/// `neoforge:frozen_registry`, when per-mod JSONs were loaded.
+#[must_use]
+pub fn synced_registries() -> Option<&'static [(String, Vec<(u32, String)>)]> {
+    let installed = INSTALLED.get()?;
+    if installed.sync_registries && !installed.synced_registries.is_empty() {
+        Some(&installed.synced_registries)
+    } else {
+        None
+    }
+}
+
+/// Optional per-mod `.wasm` binaries discovered alongside `<mod_id>.json`.
+#[must_use]
+pub fn wasm_mods() -> &'static [(String, PathBuf)] {
+    INSTALLED
+        .get()
+        .map_or(&[], |installed| &installed.wasm_mods)
 }
 
 /// Whether the installed profile shows content of the mod `namespace`.

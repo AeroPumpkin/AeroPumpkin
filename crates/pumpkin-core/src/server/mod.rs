@@ -1158,8 +1158,10 @@ impl Server {
         let suspended = self.suspend_player_flushes();
         if self.tick_rate_manager.runs_normally() || self.tick_rate_manager.is_sprinting() {
             self.tick_worlds();
-            crate::mods::create::tick_server_speed(self);
-            crate::mods::create::kinetics::chain_conveyor::tick_riding(self);
+            if crate::mods::active("create") {
+                crate::mods::create::tick_server_speed(self);
+                crate::mods::create::kinetics::chain_conveyor::tick_riding(self);
+            }
             // Always run player and network ticking, even when game is frozen
         } else {
             self.sync_game_time();

@@ -21,8 +21,11 @@ use pumpkin_core::plugin::{
     loader::{LoaderError, PluginLoadFuture, PluginLoader, PluginUnloadFuture},
 };
 
+mod mod_runtime;
 mod runtime;
 mod scheduler;
+
+pub use mod_runtime::WasmModRuntime;
 
 /// The plugin handed to the plugin manager for a loaded wasm plugin.
 struct WasmPluginHandle(Arc<WasmPlugin>);
@@ -81,6 +84,13 @@ impl WasmPluginLoader {
             legacy_sync_reentry: LegacySyncReentry::new(),
             task_scheduler: Arc::new(TaskScheduler::new()),
         }
+    }
+
+    /// Returns the shared task scheduler so per-mod WASM components tick
+    /// alongside server plugins while remaining logically separate.
+    #[must_use]
+    pub fn task_scheduler(&self) -> Arc<TaskScheduler> {
+        Arc::clone(&self.task_scheduler)
     }
 }
 

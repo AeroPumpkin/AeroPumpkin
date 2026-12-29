@@ -37,10 +37,23 @@ import net.minecraft.world.item.crafting.RecipeType;
 import net.minecraft.world.level.EmptyBlockGetter;
 import net.minecraft.world.level.block.Block;
 import net.minecraft.world.level.block.Blocks;
-import net.minecraft.world.level.block.FireBlock;
+import net.minecraft.world.level.block.CrossCollisionBlock;
+import net.minecraft.world.level.block.DirectionalBlock;
+import net.minecraft.world.level.block.DoorBlock;
+import net.minecraft.world.level.block.DoublePlantBlock;
 import net.minecraft.world.level.block.EntityBlock;
+import net.minecraft.world.level.block.FenceBlock;
+import net.minecraft.world.level.block.FenceGateBlock;
+import net.minecraft.world.level.block.FireBlock;
+import net.minecraft.world.level.block.HorizontalDirectionalBlock;
+import net.minecraft.world.level.block.RotatedPillarBlock;
+import net.minecraft.world.level.block.SimpleWaterloggedBlock;
+import net.minecraft.world.level.block.SlabBlock;
 import net.minecraft.world.level.block.SoundType;
+import net.minecraft.world.level.block.StairBlock;
 import net.minecraft.world.level.block.SupportType;
+import net.minecraft.world.level.block.TrapDoorBlock;
+import net.minecraft.world.level.block.WallBlock;
 import net.minecraft.world.level.block.entity.BlockEntity;
 import net.minecraft.world.level.block.entity.BlockEntityType;
 import net.minecraft.world.level.block.state.BlockState;
@@ -65,24 +78,28 @@ import java.util.ArrayList;
 import java.util.Base64;
 import java.util.Collection;
 import java.util.Comparator;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.TreeMap;
 
 /**
- * Writes the registry dump a Pumpkin server reads as its picture of this
- * client's mods: {@code pumpkin-registry.json} next to the game directory,
- * once the first world has started (tags only exist once a world's data
- * packs are loaded). Registers nothing on the network, so it changes
- * nothing about which servers the client can join.
+ * Writes minified per-mod registry dumps under {@code pumpkin-mods/<mod>.json}
+ * (plus {@code _vanilla.json} for vanilla synced-registry IDs), once the first
+ * world has started (tags only exist once a world's data packs are loaded).
+ * Registers nothing on the network, so it changes nothing about which servers
+ * the client can join.
  */
 @Mod(PumpkinRegistryDump.MODID)
 public final class PumpkinRegistryDump {
     public static final String MODID = "pumpkin_registry_dump";
-    /** The layout the Pumpkin server reads; bump it with the file's shape. */
-    private static final int FORMAT = 4;
-    private static final String FILE_NAME = "pumpkin-registry.json";
+    /** Format 5: minified per-mod files with name-based entries and block-level defaults. */
+    private static final int FORMAT = 5;
+    private static final String DIR_NAME = "pumpkin-mods";
+    private static final String VANILLA_FILE = "_vanilla.json";
     private static final Logger LOG = LoggerFactory.getLogger("PumpkinRegistryDump");
-    private static final Gson GSON = new GsonBuilder().setPrettyPrinting().create();
+    /** Minified JSON (no pretty printing) to keep per-mod dumps compact. */
+    private static final Gson GSON = new GsonBuilder().create();
 
     private static boolean written;
 
@@ -98,43 +115,189 @@ public final class PumpkinRegistryDump {
         written = true;
         long started = System.currentTimeMillis();
         try {
-            Path path = FMLPaths.GAMEDIR.get().resolve(FILE_NAME);
-            Files.writeString(path, GSON.toJson(dump(event.getServer())), StandardCharsets.UTF_8);
-            LOG.info("wrote {} in {} ms", path, System.currentTimeMillis() - started);
+            Path dir = FMLPaths.GAMEDIR.get().resolve(DIR_NAME);
+            Files.createDirectories(dir);
+            Map<String, JsonObject> perMod = dumpPerMod(event.getServer());
+            for (Map.Entry<String, JsonObject> entry : perMod.entrySet()) {
+                String fileName = entry.getKey().equals("minecraft")
+                    ? VANILLA_FILE
+                    : entry.getKey() + ".json";
+                Path path = dir.resolve(fileName);
+                Files.writeString(path, GSON.toJson(entry.getValue()), StandardCharsets.UTF_8);
+            }
+            LOG.info(
+                "wrote {} minified mod dump(s) to {} in {} ms",
+                perMod.size(),
+                dir,
+                System.currentTimeMillis() - started
+            );
         } catch (Exception e) {
-            LOG.error("could not write the registry dump", e);
+            LOG.error("could not write the per-mod registry dumps", e);
         }
     }
 
-    private static JsonElement dump(MinecraftServer server) {
-        JsonObject dump = new JsonObject();
-        dump.addProperty("format", FORMAT);
-        JsonObject game = new JsonObject();
-        game.addProperty("version", SharedConstants.getCurrentVersion().getId());
-        dump.add("game", game);
+    private static final class ModBucket {
+        final String namespace;
+        final Map<String, RegistryBucket> registries = new LinkedHashMap<>();
+        final JsonObject blocks = new JsonObject();
+        final JsonObject items = new JsonObject();
+        final JsonObject entities = new JsonObject();
+        final Map<String, Map<String, List<String>>> tags = new LinkedHashMap<>();
+        final JsonArray serverConfigs = new JsonArray();
+        final JsonArray processing = new JsonArray();
+        final JsonArray recipes = new JsonArray();
 
-        // Every built-in registry, its entries and ids.
-        JsonObject registries = new JsonObject();
+        ModBucket(String namespace) {
+            this.namespace = namespace;
+        }
+
+        RegistryBucket registry(String name, boolean sync) {
+            return registries.computeIfAbsent(name, ignored -> new RegistryBucket(sync));
+        }
+
+        void addTagMember(String kind, String tagId, String member) {
+            tags.computeIfAbsent(kind, ignored -> new LinkedHashMap<>())
+                .computeIfAbsent(tagId, ignored -> new ArrayList<>())
+                .add(member);
+        }
+
+        JsonObject toJson(String version) {
+            JsonObject out = new JsonObject();
+            out.addProperty("format", FORMAT);
+            JsonObject game = new JsonObject();
+            game.addProperty("version", version);
+            out.add("game", game);
+            out.addProperty("mod", namespace);
+
+            JsonObject regs = new JsonObject();
+            for (Map.Entry<String, RegistryBucket> entry : registries.entrySet()) {
+                if (entry.getValue().entries.isEmpty()) {
+                    continue;
+                }
+                JsonObject reg = new JsonObject();
+                reg.addProperty("sync", entry.getValue().sync);
+                JsonArray arr = new JsonArray();
+                if (namespace.equals("minecraft")) {
+                    for (RegistryEntry item : entry.getValue().entries) {
+                        arr.add(array(item.id, item.name));
+                    }
+                } else {
+                    for (RegistryEntry item : entry.getValue().entries) {
+                        arr.add(item.name);
+                    }
+                }
+                reg.add("entries", arr);
+                regs.add(entry.getKey(), reg);
+            }
+            out.add("registries", regs);
+
+            if (!namespace.equals("minecraft")) {
+                if (blocks.size() > 0) {
+                    out.add("blocks", blocks);
+                }
+                if (items.size() > 0) {
+                    out.add("items", items);
+                }
+                if (entities.size() > 0) {
+                    out.add("entities", entities);
+                }
+                if (!tags.isEmpty()) {
+                    JsonObject tagObj = new JsonObject();
+                    for (Map.Entry<String, Map<String, List<String>>> kind : tags.entrySet()) {
+                        JsonArray list = new JsonArray();
+                        for (Map.Entry<String, List<String>> tag : kind.getValue().entrySet()) {
+                            JsonArray members = new JsonArray();
+                            for (String member : tag.getValue()) {
+                                members.add(member);
+                            }
+                            list.add(array(tag.getKey(), members));
+                        }
+                        tagObj.add(kind.getKey(), list);
+                    }
+                    out.add("tags", tagObj);
+                }
+                if (serverConfigs.size() > 0) {
+                    out.add("serverConfigs", serverConfigs);
+                }
+                if (processing.size() > 0) {
+                    out.add("processing", processing);
+                }
+                if (recipes.size() > 0) {
+                    out.add("recipes", recipes);
+                }
+            }
+            return out;
+        }
+    }
+
+    private static final class RegistryBucket {
+        final boolean sync;
+        final List<RegistryEntry> entries = new ArrayList<>();
+
+        RegistryBucket(boolean sync) {
+            this.sync = sync;
+        }
+    }
+
+    private record RegistryEntry(int id, String name) {}
+
+    private static ModBucket bucketOf(Map<String, ModBucket> buckets, String namespace) {
+        return buckets.computeIfAbsent(namespace, ModBucket::new);
+    }
+
+    private static Map<String, JsonObject> dumpPerMod(MinecraftServer server) {
+        String version = SharedConstants.getCurrentVersion().getId();
+        Map<String, ModBucket> buckets = new TreeMap<>();
+        bucketOf(buckets, "minecraft");
+
+        // 1. Built-in registries split by entry namespace, preserving ID order within each mod.
         for (var entry : BuiltInRegistries.REGISTRY.entrySet()) {
-            JsonObject registry = new JsonObject();
-            registry.addProperty("sync", entry.getValue().doesSync());
-            registry.add("entries", entries(entry.getValue()));
-            registries.add(entry.getKey().location().toString(), registry);
+            String regName = entry.getKey().location().toString();
+            Registry<?> registry = entry.getValue();
+            boolean sync = registry.doesSync();
+            List<RegistryEntry> sorted = new ArrayList<>();
+            for (var held : registry.entrySet()) {
+                int id = registry.getId(held.getValue());
+                sorted.add(new RegistryEntry(id, held.getKey().location().toString()));
+            }
+            sorted.sort(Comparator.comparingInt(RegistryEntry::id));
+            for (RegistryEntry item : sorted) {
+                String ns = namespaceOf(item.name);
+                if (ns.equals("brigadier")) {
+                    ns = "minecraft";
+                }
+                if (ns.equals("minecraft") && !sync) {
+                    continue;
+                }
+                bucketOf(buckets, ns).registry(regName, sync).entries.add(item);
+            }
         }
-        dump.add("registries", registries);
 
-        JsonObject blocks = new JsonObject();
-        JsonObject items = new JsonObject();
-        JsonObject entities = new JsonObject();
+        // 2. Non-vanilla items.
         for (Map.Entry<ResourceKey<Item>, Item> held : BuiltInRegistries.ITEM.entrySet()) {
+            ResourceLocation loc = held.getKey().location();
+            if (loc.getNamespace().equals("minecraft")) {
+                continue;
+            }
             JsonObject item = new JsonObject();
-            item.addProperty("maxStack", held.getValue().getDefaultMaxStackSize());
+            int maxStack = held.getValue().getDefaultMaxStackSize();
+            if (maxStack != 64) {
+                item.addProperty("maxStack", maxStack);
+            }
             Integer maxDamage = held.getValue().components().get(DataComponents.MAX_DAMAGE);
-            item.add("maxDamage", maxDamage == null ? JsonNull.INSTANCE : new JsonPrimitive(maxDamage));
-            items.add(held.getKey().location().toString(), item);
+            if (maxDamage != null) {
+                item.addProperty("maxDamage", maxDamage);
+            }
+            bucketOf(buckets, loc.getNamespace()).items.add(loc.toString(), item);
         }
+
+        // 3. Non-vanilla entities.
         for (Map.Entry<ResourceKey<EntityType<?>>, EntityType<?>> held :
             BuiltInRegistries.ENTITY_TYPE.entrySet()) {
+            ResourceLocation loc = held.getKey().location();
+            if (loc.getNamespace().equals("minecraft")) {
+                continue;
+            }
             EntityType<?> type = held.getValue();
             EntityDimensions size = type.getDimensions();
             JsonObject entity = new JsonObject();
@@ -146,93 +309,281 @@ public final class PumpkinRegistryDump {
             entity.addProperty("fireImmune", type.fireImmune());
             entity.addProperty("summon", type.canSummon());
             entity.addProperty("category", type.getCategory().getName());
-            entities.add(held.getKey().location().toString(), entity);
+            bucketOf(buckets, loc.getNamespace()).entities.add(loc.toString(), entity);
         }
 
-        // Every block state, in state id order, under its block.
+        // 4. Non-vanilla blocks with block-level default deduplication & auto-detected behaviours.
         IdMap<BlockState> states = Block.BLOCK_STATE_REGISTRY;
+        Map<String, List<BlockState>> blockStates = new LinkedHashMap<>();
+        Map<String, Block> blocksByName = new LinkedHashMap<>();
         for (int id = 0; id < states.size(); id++) {
             BlockState state = states.byId(id);
             Block block = state.getBlock();
-            String name = BuiltInRegistries.BLOCK.getKey(block).toString();
-            JsonObject blockFacts = blocks.has(name) ? blocks.getAsJsonObject(name) : null;
-            if (blockFacts == null) {
-                blockFacts = new JsonObject();
-                blockFacts.addProperty("base", id);
-                blockFacts.addProperty("default", states.getId(block.defaultBlockState()));
-                blockFacts.add("blockEntity", blockEntity(block, state));
-                blockFacts.addProperty("resistance", block.getExplosionResistance());
-                blockFacts.add("states", new JsonArray());
-                blocks.add(name, blockFacts);
+            ResourceLocation loc = BuiltInRegistries.BLOCK.getKey(block);
+            if (loc.getNamespace().equals("minecraft")) {
+                continue;
             }
-            JsonObject facts;
-            try {
-                facts = facts(state);
-            } catch (Exception e) {
-                // One odd block must not cost the dump: its properties still go in.
-                LOG.warn("could not read every fact of {}", name, e);
-                facts = new JsonObject();
-                facts.add("props", properties(state));
-            }
-            blockFacts.getAsJsonArray("states").add(facts);
+            String name = loc.toString();
+            blocksByName.putIfAbsent(name, block);
+            blockStates.computeIfAbsent(name, ignored -> new ArrayList<>()).add(state);
         }
-        dump.add("blocks", blocks);
-        dump.add("items", items);
-        dump.add("entities", entities);
+        for (Map.Entry<String, List<BlockState>> entry : blockStates.entrySet()) {
+            String name = entry.getKey();
+            Block block = blocksByName.get(name);
+            List<BlockState> stateList = entry.getValue();
+            int defaultOffset = Math.max(0, stateList.indexOf(block.defaultBlockState()));
 
-        // The tags of blocks, entity types and items, without vanilla's own
-        // (the server has those): the tag's id and the ids of its entries.
-        JsonObject tags = new JsonObject();
-        tags.add("block", tags(BuiltInRegistries.BLOCK));
-        tags.add("entity_type", tags(BuiltInRegistries.ENTITY_TYPE));
-        tags.add("item", tags(BuiltInRegistries.ITEM));
-        dump.add("tags", tags);
+            List<JsonObject> rawStates = new ArrayList<>(stateList.size());
+            for (BlockState state : stateList) {
+                try {
+                    rawStates.add(facts(state));
+                } catch (Exception e) {
+                    LOG.warn("could not read every fact of {}", name, e);
+                    JsonObject fallback = new JsonObject();
+                    fallback.add("props", properties(state));
+                    rawStates.add(fallback);
+                }
+            }
 
-        // The SERVER config files of this pack: a modded client keeps a
-        // server config unloaded until the server sends its file.
-        JsonArray serverConfigs = new JsonArray();
+            JsonObject blockJson = new JsonObject();
+            if (defaultOffset != 0) {
+                blockJson.addProperty("default", defaultOffset);
+            }
+            JsonElement be = blockEntity(block, stateList.get(defaultOffset));
+            if (!be.isJsonNull()) {
+                blockJson.add("blockEntity", be);
+            }
+            blockJson.addProperty("resistance", block.getExplosionResistance());
+
+            JsonObject behaviour = detectBehaviour(block, stateList);
+            if (behaviour != null && behaviour.size() > 0) {
+                blockJson.add("behaviour", behaviour);
+            }
+
+            // Hoist shared fields from the first state into block-level `defaults` so
+            // individual states only emit fields that differ.
+            JsonObject defaults = new JsonObject();
+            JsonObject first = rawStates.get(0);
+            for (Map.Entry<String, JsonElement> field : first.entrySet()) {
+                if (!field.getKey().equals("props")) {
+                    defaults.add(field.getKey(), field.getValue());
+                }
+            }
+            blockJson.add("defaults", defaults);
+
+            JsonArray compactStates = new JsonArray();
+            for (JsonObject raw : rawStates) {
+                JsonObject compact = new JsonObject();
+                JsonElement props = raw.get("props");
+                if (props != null && props.isJsonObject() && props.getAsJsonObject().size() > 0) {
+                    compact.add("props", props);
+                }
+                for (Map.Entry<String, JsonElement> field : raw.entrySet()) {
+                    String key = field.getKey();
+                    if (key.equals("props")) {
+                        continue;
+                    }
+                    JsonElement defVal = defaults.get(key);
+                    if (defVal == null || !defVal.equals(field.getValue())) {
+                        compact.add(key, field.getValue());
+                    }
+                }
+                compactStates.add(compact);
+            }
+            blockJson.add("states", compactStates);
+
+            bucketOf(buckets, namespaceOf(name)).blocks.add(name, blockJson);
+        }
+
+        // 5. Tags split by mod namespace (mod tags keep all entries; shared/vanilla tags keep each mod's entries).
+        collectTags(buckets, "block", BuiltInRegistries.BLOCK);
+        collectTags(buckets, "entity_type", BuiltInRegistries.ENTITY_TYPE);
+        collectTags(buckets, "item", BuiltInRegistries.ITEM);
+
+        // 6. Server config files grouped by mod id.
         for (ModConfig config : ModConfigs.getConfigSet(ModConfig.Type.SERVER)) {
-            serverConfigs.add(config.getFileName());
+            String modId = config.getModId();
+            if (modId == null || modId.isEmpty() || modId.equals("minecraft")) {
+                continue;
+            }
+            bucketOf(buckets, modId).serverConfigs.add(config.getFileName());
         }
-        dump.add("serverConfigs", serverConfigs);
 
-        // Create's processing recipes, the way its machines take them: the
-        // game generates them at run time, so they exist only here.
-        dump.add("processing", processing(server.getRecipeManager()));
+        // 7. Create processing recipes grouped by recipe namespace.
+        if (ModList.get().isLoaded("create")) {
+            CreateRecipes.write(server.getRecipeManager(), buckets);
+        }
 
-        // Every recipe the mods add or override, in the recipe manager's
-        // order: vanilla's serializers as their JSON, which the server runs,
-        // and any other serializer as the bytes the game itself sends it to
-        // clients with, which the server passes on unchanged.
-        dump.add("recipes", recipes(server));
-        return dump;
+        // 8. Modded / overridden recipes grouped by recipe namespace.
+        collectRecipes(server, buckets);
+
+        Map<String, JsonObject> out = new LinkedHashMap<>();
+        // Record the dump's block namespace registration order (by block ID) so
+        // full packs preserve identical numeric IDs (keeping forwarded recipe bytes aligned).
+        List<String> order = new ArrayList<>();
+        List<Map.Entry<ResourceKey<Block>, Block>> blockEntries =
+            new ArrayList<>(BuiltInRegistries.BLOCK.entrySet());
+        blockEntries.sort(Comparator.comparingInt(e -> BuiltInRegistries.BLOCK.getId(e.getValue())));
+        for (Map.Entry<ResourceKey<Block>, Block> held : blockEntries) {
+            String ns = held.getKey().location().getNamespace();
+            if (!ns.equals("minecraft") && !order.contains(ns)) {
+                order.add(ns);
+            }
+        }
+        for (Map.Entry<String, ModBucket> entry : buckets.entrySet()) {
+            JsonObject obj = entry.getValue().toJson(version);
+            int idx = order.indexOf(entry.getKey());
+            if (idx >= 0) {
+                obj.addProperty("loadOrder", idx);
+            }
+            out.put(entry.getKey(), obj);
+        }
+        return out;
     }
 
-    /** The first serializer id past vanilla's: a recipe whose serializer
-     * ids from here is a mod's, as is one a mod registered under its own
-     * namespace. */
+    /**
+     * Infers declarative static-block behaviour metadata from the Java Block
+     * class hierarchy and state properties so decorative/building mods work out
+     * of the box without custom WASM or Rust code.
+     */
+    private static JsonObject detectBehaviour(Block block, List<BlockState> states) {
+        JsonObject b = new JsonObject();
+        BlockState def = block.defaultBlockState();
+        Map<String, Property<?>> propsByName = new LinkedHashMap<>();
+        for (Property<?> prop : def.getProperties()) {
+            propsByName.put(prop.getName(), prop);
+        }
+
+        if (block instanceof SimpleWaterloggedBlock || propsByName.containsKey("waterlogged")) {
+            b.addProperty("waterlogged", true);
+        }
+
+        if (block instanceof StairBlock) {
+            b.addProperty("facing", "horizontal_away");
+            b.addProperty("half", true);
+            b.addProperty("shape", "stairs");
+            return b;
+        }
+        if (block instanceof SlabBlock) {
+            b.addProperty("shape", "slab");
+            return b;
+        }
+        if (block instanceof DoorBlock) {
+            b.addProperty("facing", "horizontal_away");
+            b.addProperty("shape", "tall");
+            JsonObject toggle = new JsonObject();
+            toggle.addProperty("property", "open");
+            toggle.addProperty("redstone", true);
+            b.add("toggle", toggle);
+            return b;
+        }
+        if (block instanceof TrapDoorBlock) {
+            b.addProperty("facing", "horizontal");
+            b.addProperty("half", true);
+            JsonObject toggle = new JsonObject();
+            toggle.addProperty("property", "open");
+            toggle.addProperty("redstone", true);
+            b.add("toggle", toggle);
+            return b;
+        }
+        if (block instanceof FenceGateBlock) {
+            b.addProperty("facing", "horizontal_away");
+            JsonObject toggle = new JsonObject();
+            toggle.addProperty("property", "open");
+            toggle.addProperty("redstone", true);
+            b.add("toggle", toggle);
+            return b;
+        }
+        if (block instanceof FenceBlock || block instanceof WallBlock || block instanceof CrossCollisionBlock) {
+            b.addProperty("shape", "horizontal_connect");
+            b.add("connectTo", array("same", "solid"));
+            return b;
+        }
+        if (block instanceof DoublePlantBlock) {
+            b.addProperty("shape", "tall");
+            return b;
+        }
+        if (block instanceof RotatedPillarBlock && propsByName.containsKey("axis")) {
+            b.addProperty("axis", "clicked_face");
+            return b;
+        }
+        if (block instanceof HorizontalDirectionalBlock && propsByName.containsKey("facing")) {
+            b.addProperty("facing", "horizontal");
+        } else if (block instanceof DirectionalBlock && propsByName.containsKey("facing")) {
+            b.addProperty("facing", "all");
+        } else if (propsByName.containsKey("facing")) {
+            Property<?> facing = propsByName.get("facing");
+            boolean hasVertical = facing.getPossibleValues().stream()
+                .map(Object::toString)
+                .anyMatch(v -> v.equals("up") || v.equals("down"));
+            b.addProperty("facing", hasVertical ? "all" : "horizontal");
+        } else if (propsByName.containsKey("axis")) {
+            b.addProperty("axis", "clicked_face");
+        }
+
+        if (propsByName.containsKey("half")) {
+            Property<?> half = propsByName.get("half");
+            boolean topBottom = half.getPossibleValues().stream()
+                .map(Object::toString)
+                .anyMatch(v -> v.equals("top") || v.equals("bottom"));
+            if (topBottom) {
+                b.addProperty("half", true);
+            }
+        }
+        return b;
+    }
+
+    private static <T> void collectTags(Map<String, ModBucket> buckets, String kind, Registry<T> registry) {
+        registry.getTags().forEach(pair -> {
+            ResourceLocation tagLoc = pair.getFirst().location();
+            String tagId = tagLoc.toString();
+            String tagNs = tagLoc.getNamespace();
+            if (tagNs.equals("minecraft")) {
+                pair.getSecond().stream()
+                    .map(Holder::value)
+                    .map(registry::getKey)
+                    .filter(loc -> loc != null && !loc.getNamespace().equals("minecraft"))
+                    .forEach(loc -> bucketOf(buckets, loc.getNamespace()).addTagMember(kind, tagId, loc.toString()));
+            } else {
+                pair.getSecond().stream()
+                    .map(Holder::value)
+                    .map(registry::getKey)
+                    .filter(loc -> loc != null)
+                    .forEach(loc -> {
+                        String mns = loc.getNamespace();
+                        String owner;
+                        if ((tagNs.equals("c") || tagNs.equals("neoforge") || !ModList.get().isLoaded(tagNs))
+                            && !mns.equals("minecraft")) {
+                            owner = mns;
+                        } else if (tagNs.equals("c") && mns.equals("minecraft")) {
+                            owner = "neoforge";
+                        } else {
+                            owner = tagNs;
+                        }
+                        bucketOf(buckets, owner).addTagMember(kind, tagId, loc.toString());
+                    });
+            }
+        });
+    }
+
+    /** The first serializer id past vanilla's. */
     private static final int VANILLA_RECIPE_SERIALIZERS = 23;
 
-    /** The mods' recipes, in the manager's order: `{id, serializer, json}`
-     * for a vanilla serializer, `{id, serializer, bytes}` (base64 of
-     * `RecipeHolder.STREAM_CODEC`, the recipe id left out) otherwise. */
-    private static JsonElement recipes(MinecraftServer server) {
-        JsonArray recipes = new JsonArray();
+    private static void collectRecipes(MinecraftServer server, Map<String, ModBucket> buckets) {
         RecipeManager manager = server.getRecipeManager();
         Registry<RecipeSerializer<?>> serializers = BuiltInRegistries.RECIPE_SERIALIZER;
         RegistryFriendlyByteBuf buffer = new RegistryFriendlyByteBuf(Unpooled.buffer(), server.registryAccess());
         for (RecipeHolder<?> holder : manager.getAllRecipesFor(RecipeType.CRAFTING)) {
-            write(holder, serializers, buffer, recipes);
+            writeRecipe(holder, serializers, buffer, buckets);
         }
         for (RecipeType<?> type : BuiltInRegistries.RECIPE_TYPE) {
             if (type == RecipeType.CRAFTING) {
                 continue;
             }
             for (RecipeHolder<?> holder : allOf(manager, type)) {
-                write(holder, serializers, buffer, recipes);
+                writeRecipe(holder, serializers, buffer, buckets);
             }
         }
-        return recipes;
     }
 
     @SuppressWarnings({"rawtypes", "unchecked"})
@@ -241,8 +592,11 @@ public final class PumpkinRegistryDump {
     }
 
     @SuppressWarnings({"rawtypes", "unchecked"})
-    private static void write(
-        RecipeHolder<?> holder, Registry<RecipeSerializer<?>> serializers, RegistryFriendlyByteBuf buffer, JsonArray out
+    private static void writeRecipe(
+        RecipeHolder<?> holder,
+        Registry<RecipeSerializer<?>> serializers,
+        RegistryFriendlyByteBuf buffer,
+        Map<String, ModBucket> buckets
     ) {
         Recipe<?> recipe = holder.value();
         RecipeSerializer<?> serializer = recipe.getSerializer();
@@ -270,11 +624,13 @@ public final class PumpkinRegistryDump {
             encode((RecipeSerializer) serializer, buffer, recipe);
             json.addProperty("bytes", Base64.getEncoder().encodeToString(copyOfWritten(buffer)));
         }
-        out.add(json);
+        String owner = holder.id().getNamespace();
+        if (owner.equals("minecraft")) {
+            owner = serializerId.getNamespace();
+        }
+        bucketOf(buckets, owner).recipes.add(json);
     }
 
-    /** The recipe as its serializer's JSON, or `null` if it has none (the
-     * crafting specials, which cannot be written). */
     private static <T extends Recipe<?>> JsonElement jsonOf(RecipeSerializer<T> serializer, Recipe<?> recipe) {
         return serializer.codec().encoder().encodeStart(JsonOps.INSTANCE, (T) recipe).result().orElse(null);
     }
@@ -289,29 +645,15 @@ public final class PumpkinRegistryDump {
         return bytes;
     }
 
-    /** The processing recipes the loaded mods add, as the server reads them. */
-    private static JsonElement processing(RecipeManager manager) {
-        JsonArray recipes = new JsonArray();
-        if (ModList.get().isLoaded("create")) {
-            CreateRecipes.write(manager, recipes);
-        }
-        return recipes;
-    }
-
-    /** Every `ProcessingRecipe` of the running game, by recipe type in id
-     * order and then in the recipe manager's order, which is the order its
-     * lookups go through them: `{type, id, ingredients: [[item, ...], ...],
-     * results: [{item, count, chance}, ...], time}`. Create's classes are
-     * only touched once Create is loaded, so the dump works without it. */
     private static final class CreateRecipes {
-        static void write(RecipeManager manager, JsonArray recipes) {
+        static void write(RecipeManager manager, Map<String, ModBucket> buckets) {
             for (RecipeType<?> type : BuiltInRegistries.RECIPE_TYPE) {
-                write(manager, type, recipes);
+                write(manager, type, buckets);
             }
         }
 
         @SuppressWarnings({"rawtypes", "unchecked"})
-        private static void write(RecipeManager manager, RecipeType<?> type, JsonArray recipes) {
+        private static void write(RecipeManager manager, RecipeType<?> type, Map<String, ModBucket> buckets) {
             for (RecipeHolder<?> holder : (Collection<RecipeHolder<?>>) manager.getAllRecipesFor((RecipeType) type)) {
                 if (!(holder.value() instanceof ProcessingRecipe<?, ?> recipe)) {
                     continue;
@@ -338,19 +680,18 @@ public final class PumpkinRegistryDump {
                 }
                 json.add("results", results);
                 json.addProperty("time", recipe.getProcessingDuration());
-                recipes.add(json);
+                String owner = holder.id().getNamespace();
+                if (owner.equals("minecraft")) {
+                    owner = "create";
+                }
+                bucketOf(buckets, owner).processing.add(json);
             }
         }
     }
 
-    /** Every entry of the registry as `[id, "namespace:path"]`, by id. */
-    private static <T> JsonArray entries(Registry<T> registry) {
-        List<JsonArray> entries = new ArrayList<>();
-        for (Map.Entry<ResourceKey<T>, T> held : registry.entrySet()) {
-            entries.add(array(registry.getId(held.getValue()), held.getKey().location().toString()));
-        }
-        entries.sort(Comparator.comparingInt(e -> e.get(0).getAsInt()));
-        return list(entries);
+    private static String namespaceOf(String id) {
+        int colon = id.indexOf(':');
+        return colon > 0 ? id.substring(0, colon) : "minecraft";
     }
 
     /** What the server asks of one block state; `nothing` answers for the world around it. */
@@ -433,19 +774,6 @@ public final class PumpkinRegistryDump {
         }
     }
 
-    private static <T> JsonArray tags(Registry<T> registry) {
-        JsonArray tags = new JsonArray();
-        registry.getTags().forEach(pair -> {
-            if (pair.getFirst().location().getNamespace().equals("minecraft")) {
-                return;
-            }
-            JsonArray ids = new JsonArray();
-            pair.getSecond().stream().map(Holder::value).mapToInt(registry::getId).forEach(ids::add);
-            tags.add(array(pair.getFirst().location().toString(), ids));
-        });
-        return tags;
-    }
-
     private static JsonArray boxes(VoxelShape shape) {
         JsonArray boxes = new JsonArray();
         for (AABB box : shape.toAabbs()) {
@@ -475,14 +803,6 @@ public final class PumpkinRegistryDump {
 
     private static JsonElement location(ResourceLocation location) {
         return location == null ? JsonNull.INSTANCE : new JsonPrimitive(location.toString());
-    }
-
-    private static JsonArray list(List<JsonArray> elements) {
-        JsonArray list = new JsonArray();
-        for (JsonArray element : elements) {
-            list.add(element);
-        }
-        return list;
     }
 
     private static JsonArray array(Object... values) {

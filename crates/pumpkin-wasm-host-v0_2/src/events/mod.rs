@@ -275,7 +275,13 @@ impl WasmPluginEventHandler {
         event: Box<dyn PendingWasmEvent>,
     ) -> wasmtime::Result<Box<dyn Any + Send>> {
         let handler_id = self.handler_id;
-        let function = self.plugin.instance::<crate::Plugin>().func_handle_event();
+        let function = match self.plugin.api_version {
+            pumpkin_wasm_host_common::plugin::PluginApiVersion::ModV0_2 => self
+                .plugin
+                .instance::<crate::ModPlugin>()
+                .func_handle_event(),
+            _ => self.plugin.instance::<crate::Plugin>().func_handle_event(),
+        };
         self.plugin
             .store
             .call_guest(move |mut guest| {

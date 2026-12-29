@@ -1185,8 +1185,22 @@ impl JavaClient {
                                 .fire_blocking(server, &mut unreg_event);
                         }
                     }
-                } else if channel_str == crate::world::sublevel::sable::PUNCH {
+                } else if channel_str == crate::world::sublevel::sable::PUNCH
+                    && (crate::mods::active("simulated")
+                        || crate::mods::active("aeronautics")
+                        || crate::mods::active("sable"))
+                {
                     player.world().punch_sublevel(player, payload.data);
+                } else if channel_str.starts_with("create:") && !crate::mods::active("create") {
+                    // Create JSON is absent or disabled: ignore client Create packets.
+                } else if channel_str.starts_with("aeronautics:")
+                    && !crate::mods::active("aeronautics")
+                {
+                    // Aeronautics JSON is absent or disabled: ignore client Aeronautics packets.
+                } else if channel_str.starts_with("simulated:")
+                    && !crate::mods::active("simulated")
+                {
+                    // Simulated JSON is absent or disabled: ignore client Simulated packets.
                 } else if channel_str == crate::mods::create::GLUE_IN_AREA {
                     crate::mods::create::super_glue::glue_in_area(player, payload.data);
                 } else if channel_str == crate::mods::create::GLUE_REMOVED {

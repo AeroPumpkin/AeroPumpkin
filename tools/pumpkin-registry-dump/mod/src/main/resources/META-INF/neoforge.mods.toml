@@ -4,14 +4,13 @@ license = "MIT"
 
 [[mods]]
 modId = "pumpkin_registry_dump"
-version = "1.1.0"
+version = "2.0.0"
 displayName = "Pumpkin Registry Dump"
 description = '''
-Writes pumpkin-registry.json next to the game directory once a world has
-started: every registry with its numeric ids, every block state, item and
-entity type, the tags, the server config files of the pack, and Create's
-processing recipes. A Pumpkin
-server reads it to know the mods' content by the ids this client uses.
+Writes minified per-mod registry dumps under pumpkin-mods/<mod>.json once a
+world has started: each mod's registries, deduplicated block states, inferred
+static block behaviours, items, entities, tags, server config files and
+recipes. A Pumpkin server loads the folder and syncs IDs to NeoForge clients.
 '''
 authors = "papaIOprog"
 displayTest = "IGNORE_ALL_VERSION"

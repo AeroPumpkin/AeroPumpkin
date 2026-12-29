@@ -1,0 +1,181 @@
+/// Host-provided block-behaviour registration and modded block-state helpers
+/// for per-mod WASM components (`mods/<mod_id>.wasm`). Kept separate from
+/// `world plugin` so server plugins never require client-side mods.
+interface mod-block {
+    use common.{block-pos};
+    use %world.{%world, block-direction};
+    use player.{player};
+
+    /// Outcome of a modded block interaction.
+    enum block-action-result {
+        success,
+        success-server,
+        consume,
+        fail,
+        pass,
+        pass-to-default-block-action,
+    }
+
+    /// Which callbacks a registered WASM block behaviour implements.
+    flags block-hooks {
+        on-place,
+        on-use,
+        on-neighbor-update,
+        on-broken,
+        on-scheduled-tick,
+        on-step,
+        redstone-power,
+    }
+
+    record block-place-context {
+        target-world: %world,
+        player: player,
+        block-name: string,
+        pos: block-pos,
+        direction: block-direction,
+        cursor-x: f32,
+        cursor-y: f32,
+        cursor-z: f32,
+        default-state-id: u32,
+    }
+
+    record block-use-context {
+        target-world: %world,
+        player: player,
+        block-name: string,
+        state-id: u32,
+        pos: block-pos,
+        face: block-direction,
+        cursor-x: f32,
+        cursor-y: f32,
+        cursor-z: f32,
+        sneaking: bool,
+    }
+
+    record block-neighbor-context {
+        target-world: %world,
+        block-name: string,
+        state-id: u32,
+        pos: block-pos,
+        direction: block-direction,
+        neighbor-state-id: u32,
+    }
+
+    record block-broken-context {
+        target-world: %world,
+        block-name: string,
+        state-id: u32,
+        pos: block-pos,
+    }
+
+    record block-tick-context {
+        target-world: %world,
+        block-name: string,
+        state-id: u32,
+        pos: block-pos,
+    }
+
+    record block-step-context {
+        target-world: %world,
+        block-name: string,
+        state-id: u32,
+        pos: block-pos,
+    }
+
+    record block-redstone-context {
+        target-world: %world,
+        block-name: string,
+        state-id: u32,
+        pos: block-pos,
+        direction: block-direction,
+    }
+
+    /// Binds a WASM block behaviour handler to one or more loaded modded block
+    /// registry keys (e.g. `["mymod:kiln"]`). Returns how many blocks matched.
+    register-block-behaviour: func(
+        block-names: list<string>,
+        handler-id: u32,
+        hooks: block-hooks,
+    ) -> result<u32, string>;
+
+    /// Resolves a modded (or vanilla) full u32 block state ID from registry
+    /// name and property pairs.
+    resolve-block-state-id: func(
+        block-name: string,
+        properties: list<tuple<string, string>>,
+    ) -> option<u32>;
+
+    /// Reads a property value from a modded block state ID.
+    get-block-state-prop: func(state-id: u32, key: string) -> option<string>;
+
+    /// Returns the state ID for the same block with the given properties updated.
+    with-block-state-props: func(
+        state-id: u32,
+        properties: list<tuple<string, string>>,
+    ) -> option<u32>;
+
+    /// Sets a block state by full u32 BlockStateId (supports modded states).
+    set-block-state-id: func(target-world: %world, pos: block-pos, state-id: u32);
+
+    /// Gets the current full u32 BlockStateId at `pos`.
+    get-block-state-id: func(target-world: %world, pos: block-pos) -> u32;
+
+    /// Seats `player` on the block at `pos` at height `pos.y + y-offset`.
+    seat-player: func(
+        target-world: %world,
+        pos: block-pos,
+        player: player,
+        y-offset: f64,
+        yaw: option<f32>,
+    ) -> bool;
+}
+
+/// Entry world for optional per-mod WASM logic (`mods/<mod_id>.wasm`).
+/// Kept separate from `world plugin` so regular server plugins never require
+/// client-side mods.
+world mod-plugin {
+    use context.{context};
+    use event.{event};
+    use server.{server as server-instance};
+    use mod-block.{
+        block-action-result,
+        block-broken-context,
+        block-neighbor-context,
+        block-place-context,
+        block-redstone-context,
+        block-step-context,
+        block-tick-context,
+        block-use-context,
+    };
+
+    import logging;
+    import server;
+    import text;
+    import context;
+    import scheduler;
+    import %world;
+    import entity;
+    import block-entity;
+    import player;
+    import inventory;
+    import item-stack;
+    import gui;
+    import recipe;
+    import sounds;
+    import particles;
+    import game-events;
+    import mod-block;
+
+    export init-mod: func();
+    export on-load: func(mod-id: string, context: context) -> result<_, string>;
+    export on-unload: func();
+    export handle-event: func(event-id: u32, server: server-instance, event: event) -> event;
+    export handle-task: func(handler-id: u32, server: server-instance);
+    export handle-block-place: func(handler-id: u32, ctx: block-place-context) -> u32;
+    export handle-block-use: func(handler-id: u32, ctx: block-use-context) -> block-action-result;
+    export handle-block-neighbor-update: func(handler-id: u32, ctx: block-neighbor-context) -> u32;
+    export handle-block-broken: func(handler-id: u32, ctx: block-broken-context);
+    export handle-block-scheduled-tick: func(handler-id: u32, ctx: block-tick-context);
+    export handle-block-step: func(handler-id: u32, ctx: block-step-context);
+    export handle-block-redstone-power: func(handler-id: u32, ctx: block-redstone-context) -> u8;
+}

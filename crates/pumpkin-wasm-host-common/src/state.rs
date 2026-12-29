@@ -133,6 +133,9 @@ pub struct PluginHostState {
     pub server: Option<Arc<Server>>,
     pub permissions: Vec<String>,
     pub name: Option<String>,
+    /// Set only for per-mod WASM components (`mods/<mod_id>.wasm`); `None` for
+    /// regular server plugins in `./plugins/`.
+    pub mod_id: Option<String>,
     pub marketplace_metadata: Option<crate::signature::PumpkinMetadata>,
 }
 
@@ -159,6 +162,7 @@ impl PluginHostState {
             server: None,
             permissions: Vec::new(),
             name: None,
+            mod_id: None,
             marketplace_metadata: None,
         }
     }

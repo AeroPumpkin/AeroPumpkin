@@ -173,6 +173,7 @@ use crate::entity::EntityBase;
 use crate::entity::player::Player;
 use crate::server::Server;
 use crate::world::World;
+use arc_swap::ArcSwap;
 use pumpkin_data::BlockStateId;
 use pumpkin_data::block_properties::SnowLikeProperties;
 use pumpkin_data::block_rotation::{Mirror, Rotation};
@@ -479,19 +480,26 @@ impl BlockActionResult {
 /// Marks a block with no registered behaviour. Never handed out as a real index.
 const NO_BEHAVIOUR: u16 = u16::MAX;
 
-pub struct BlockRegistry {
+#[derive(Clone)]
+struct BlockBehaviourTable {
     /// A behaviour's index for every block id the server knows, vanilla and
     /// modded alike.
     block_indices: Vec<u16>,
     behaviours: Vec<Arc<dyn BlockBehaviour>>,
+}
+
+pub struct BlockRegistry {
+    table: ArcSwap<BlockBehaviourTable>,
     fluids: FxHashMap<u16, Arc<dyn FluidBehaviour>>,
 }
 
 impl Default for BlockRegistry {
     fn default() -> Self {
         Self {
-            block_indices: vec![NO_BEHAVIOUR; pumpkin_data::mods::block_count()],
-            behaviours: Vec::new(),
+            table: ArcSwap::from_pointee(BlockBehaviourTable {
+                block_indices: vec![NO_BEHAVIOUR; pumpkin_data::mods::block_count()],
+                behaviours: Vec::new(),
+            }),
             fluids: FxHashMap::default(),
         }
     }
@@ -815,14 +823,39 @@ impl BlockRegistry {
     #[allow(clippy::expect_used)]
     pub fn register<T: BlockBehaviour + BlockMetadata + 'static>(&mut self, block: T) {
         let ids = T::ids();
-        let idx = u16::try_from(self.behaviours.len())
-            .ok()
-            .filter(|idx| *idx != NO_BEHAVIOUR)
-            .expect("Too many block behaviours for the index table");
-        self.behaviours.push(Arc::new(block));
-        for i in ids {
-            self.block_indices[i.as_u16() as usize] = idx;
+        self.register_for_ids(Arc::new(block), &ids);
+    }
+
+    /// Registers a behaviour instance for an explicit list of block IDs during
+    /// registry construction (used by declarative JSON static blocks).
+    pub fn register_for_ids(&mut self, behaviour: Arc<dyn BlockBehaviour>, ids: &[BlockId]) {
+        if ids.is_empty() {
+            return;
         }
+        self.register_dynamic(behaviour, ids);
+    }
+
+    /// Dynamically binds a `BlockBehaviour` (for example from a per-mod WASM
+    /// module) to the given block IDs at runtime via a lock-free `ArcSwap`.
+    pub fn register_dynamic(&self, behaviour: Arc<dyn BlockBehaviour>, ids: &[BlockId]) {
+        if ids.is_empty() {
+            return;
+        }
+        self.table.rcu(|current| {
+            let mut next = (**current).clone();
+            let idx = u16::try_from(next.behaviours.len())
+                .ok()
+                .filter(|idx| *idx != NO_BEHAVIOUR)
+                .expect("Too many block behaviours for the index table");
+            next.behaviours.push(Arc::clone(&behaviour));
+            for &id in ids {
+                let slot = id.as_u16() as usize;
+                if slot < next.block_indices.len() {
+                    next.block_indices[slot] = idx;
+                }
+            }
+            next
+        });
     }
 
     pub fn register_fluid<T: FluidBehaviour + FluidMetadata + 'static>(&mut self, fluid: T) {
@@ -1442,9 +1475,10 @@ impl BlockRegistry {
 
     #[inline]
     #[must_use]
-    pub fn get_pumpkin_block(&self, block: BlockId) -> Option<&Arc<dyn BlockBehaviour>> {
+    pub fn get_pumpkin_block(&self, block: BlockId) -> Option<Arc<dyn BlockBehaviour>> {
         // A block id past the table is one nobody registered a profile for.
-        let idx = self
+        let table = self.table.load();
+        let idx = table
             .block_indices
             .get(block.as_u16() as usize)
             .copied()
@@ -1452,7 +1486,7 @@ impl BlockRegistry {
         if idx == NO_BEHAVIOUR {
             None
         } else {
-            self.behaviours.get(idx as usize)
+            table.behaviours.get(idx as usize).cloned()
         }
     }
 

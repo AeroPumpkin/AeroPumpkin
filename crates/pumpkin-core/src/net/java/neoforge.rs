@@ -24,6 +24,11 @@ pub const ADVANCED_ADD_ENTITY: &str = "neoforge:advanced_add_entity";
 
 /// `ConnectionProtocol` ordinals on the wire.
 const PROTOCOL_PLAY: i32 = 1;
+const PROTOCOL_CONFIGURATION: i32 = 4;
+
+pub const FROZEN_REGISTRY_SYNC_START: &str = "neoforge:frozen_registry_sync_start";
+pub const FROZEN_REGISTRY: &str = "neoforge:frozen_registry";
+pub const FROZEN_REGISTRY_SYNC_COMPLETED: &str = "neoforge:frozen_registry_sync_completed";
 
 /// Bound on the channel list a client may announce; a real modpack stays far
 /// below this.
@@ -113,6 +118,15 @@ impl NeoforgeChannels {
             .iter()
             .any(|(protocol, id, _)| *protocol == PROTOCOL_PLAY && id == channel)
     }
+
+    /// Whether the client listens on a CONFIGURATION channel, e.g.
+    /// `neoforge:frozen_registry`.
+    #[must_use]
+    pub fn has_config_channel(&self, channel: &str) -> bool {
+        self.channels
+            .iter()
+            .any(|(protocol, id, _)| *protocol == PROTOCOL_CONFIGURATION && id == channel)
+    }
 }
 
 /// Encodes a vanilla `minecraft:register` / `minecraft:unregister` payload:
@@ -127,21 +141,58 @@ pub fn encode_channel_list(identifiers: &[&str]) -> Vec<u8> {
     out
 }
 
-/// Server config files the clients of the mods Pumpkin ports expect.
-///
-/// The installed profile adds the rest of its pack's. A client only loads
-/// a mod's server config once that file arrives, and a mod reading an
-/// unloaded config crashes the client; an empty file is corrected to the
-/// mod's defaults.
-pub const SERVER_CONFIG_FILES: &[&str] = &[
-    "neoforge-server.toml",
-    "sable-server.toml",
-    "create-server.toml",
-    "simulated-server.toml",
-    "aeronautics-server.toml",
-    "offroad-server.toml",
-];
+/// Core loader server config files always expected by NeoForge clients;
+/// per-mod server configs come from each loaded mod's JSON (`serverConfigs`).
+pub const SERVER_CONFIG_FILES: &[&str] = &["neoforge-server.toml"];
 const CONFIG_FILE_CHANNEL: &str = "neoforge:config_file";
+
+/// Encodes `FrozenRegistrySyncStartPayload`: list of registry resource locations.
+pub fn encode_frozen_registry_sync_start(registries: &[&str]) -> Result<Vec<u8>, WritingError> {
+    let mut out = Vec::new();
+    out.write_var_int(&VarInt(i32::try_from(registries.len()).unwrap_or(i32::MAX)))?;
+    for name in registries {
+        out.write_string(name)?;
+    }
+    Ok(out)
+}
+
+/// Encodes `FrozenRegistryPayload`: registry resource location + `RegistrySnapshot`
+/// (`Map<VarInt, ResourceLocation>` ids + empty `Map<ResourceLocation, ResourceLocation>` aliases).
+pub fn encode_frozen_registry(
+    registry_name: &str,
+    entries: &[(u32, String)],
+) -> Result<Vec<u8>, WritingError> {
+    let mut out = Vec::new();
+    out.write_string(registry_name)?;
+    out.write_var_int(&VarInt(i32::try_from(entries.len()).unwrap_or(i32::MAX)))?;
+    for (id, name) in entries {
+        out.write_var_int(&VarInt(i32::try_from(*id).unwrap_or(i32::MAX)))?;
+        out.write_string(name)?;
+    }
+    // Empty aliases map.
+    out.write_var_int(&VarInt(0))?;
+    Ok(out)
+}
+
+#[must_use]
+pub const fn frozen_registry_sync_start_payload(data: &[u8]) -> CPluginMessage<'_> {
+    CPluginMessage::new(FROZEN_REGISTRY_SYNC_START, data)
+}
+
+#[must_use]
+pub const fn frozen_registry_payload(data: &[u8]) -> CPluginMessage<'_> {
+    CPluginMessage::new(FROZEN_REGISTRY, data)
+}
+
+#[must_use]
+pub const fn frozen_registry_sync_completed_payload() -> CPluginMessage<'static> {
+    CPluginMessage::new(FROZEN_REGISTRY_SYNC_COMPLETED, &[])
+}
+
+#[must_use]
+pub fn is_frozen_registry_sync_completed(channel: &str) -> bool {
+    channel == FROZEN_REGISTRY_SYNC_COMPLETED
+}
 
 /// Encodes `ConfigFilePayload`: the file name, then a length-prefixed body.
 #[must_use]
@@ -276,6 +327,51 @@ mod tests {
             buf.get_str_bounded_borrowed(32767).unwrap(),
             "sable-server.toml"
         );
+        assert_eq!(read_var_int(&mut buf).unwrap(), 0);
+        assert!(buf.is_empty());
+    }
+
+    #[test]
+    fn frozen_registry_sync_start_and_snapshot_layout() {
+        let start =
+            encode_frozen_registry_sync_start(&["minecraft:block", "minecraft:item"]).unwrap();
+        let mut buf: &[u8] = &start;
+        assert_eq!(read_var_int(&mut buf).unwrap(), 2);
+        assert_eq!(
+            buf.get_str_bounded_borrowed(32767).unwrap(),
+            "minecraft:block"
+        );
+        assert_eq!(
+            buf.get_str_bounded_borrowed(32767).unwrap(),
+            "minecraft:item"
+        );
+        assert!(buf.is_empty());
+
+        let snapshot = encode_frozen_registry(
+            "minecraft:block",
+            &[
+                (0, "minecraft:air".to_owned()),
+                (1060, "chairs:oak_chair".to_owned()),
+            ],
+        )
+        .unwrap();
+        let mut buf: &[u8] = &snapshot;
+        assert_eq!(
+            buf.get_str_bounded_borrowed(32767).unwrap(),
+            "minecraft:block"
+        );
+        assert_eq!(read_var_int(&mut buf).unwrap(), 2);
+        assert_eq!(read_var_int(&mut buf).unwrap(), 0);
+        assert_eq!(
+            buf.get_str_bounded_borrowed(32767).unwrap(),
+            "minecraft:air"
+        );
+        assert_eq!(read_var_int(&mut buf).unwrap(), 1060);
+        assert_eq!(
+            buf.get_str_bounded_borrowed(32767).unwrap(),
+            "chairs:oak_chair"
+        );
+        // Empty aliases map.
         assert_eq!(read_var_int(&mut buf).unwrap(), 0);
         assert!(buf.is_empty());
     }

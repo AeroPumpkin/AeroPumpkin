@@ -276,6 +276,27 @@ impl PluginManager {
     }
 
     /// Add a new plugin loader implementation
+    /// Creates an isolated [`Context`] for a per-mod WASM component loaded from
+    /// `mods/<mod_id>.wasm` without registering it as a server plugin in `./plugins`.
+    #[must_use]
+    pub fn new_mod_context(self: &Arc<Self>, mod_id: &str, server: Arc<Server>) -> Arc<Context> {
+        let metadata = PluginMetadata {
+            name: format!("mod:{mod_id}"),
+            version: String::new(),
+            authors: Vec::new(),
+            description: format!("Per-mod WASM logic for {mod_id}"),
+            dependencies: Vec::new(),
+            permissions: Vec::new(),
+        };
+        Arc::new(Context::new(
+            metadata,
+            server,
+            Arc::clone(&self.handlers),
+            Arc::clone(self),
+            Arc::clone(&LOGGER_IMPL),
+        ))
+    }
+
     pub async fn add_loader(self: &Arc<Self>, server: &Arc<Server>, loader: Arc<dyn PluginLoader>) {
         self.loaders.write().await.push(loader);
 

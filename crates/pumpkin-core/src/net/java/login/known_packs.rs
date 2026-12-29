@@ -10,7 +10,7 @@ impl PendingConnection {
                 let mut merged = server
                     .datapack_manager
                     .merge_damage_type_entries(&reg.registry_entries);
-                if crate::mods::present("create") {
+                if crate::mods::active("create") {
                     for entry in crate::mods::create::damage_type_entries() {
                         if !merged.iter().any(|e| e.entry_id == entry.entry_id) {
                             merged.push(entry);
@@ -27,7 +27,7 @@ impl PendingConnection {
             self.send_packet_now(&CRegistryData::new(&reg.registry_id, &merged))
                 .await;
         }
-        if crate::mods::present("create")
+        if crate::mods::active("create")
             && self.neoforge_channels.as_ref().is_some_and(|channels| {
                 channels.has_play_channel(crate::mods::create::potato_cannon::POTATO_CANNON_PACKET)
             })
@@ -49,6 +49,10 @@ impl PendingConnection {
             }
         }
         self.send_packet_now(&CUpdateTags::new(&tags)).await;
-        self.send_packet_now(&CFinishConfig).await;
+        if self.awaiting_registry_sync {
+            self.pending_finish_config = true;
+        } else {
+            self.send_packet_now(&CFinishConfig).await;
+        }
     }
 }
