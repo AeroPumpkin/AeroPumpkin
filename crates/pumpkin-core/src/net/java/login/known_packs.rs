@@ -27,6 +27,18 @@ impl PendingConnection {
             self.send_packet_now(&CRegistryData::new(&reg.registry_id, &merged))
                 .await;
         }
+        if crate::mods::present("create")
+            && self.neoforge_channels.as_ref().is_some_and(|channels| {
+                channels.has_play_channel(crate::mods::create::potato_cannon::POTATO_CANNON_PACKET)
+            })
+        {
+            let potato_types =
+                crate::mods::create::potato_cannon::projectile_type_registry_entries();
+            let registry_id =
+                crate::mods::create::potato_cannon::POTATO_PROJECTILE_TYPE_REGISTRY.to_owned();
+            self.send_packet_now(&CRegistryData::new(&registry_id, &potato_types))
+                .await;
+        }
         let mut tags = Vec::new();
         for &key in pumpkin_data::tag::RegistryKey::NETWORK_KEYS {
             if pumpkin_data::tag::get_registry_key_tags(version, key)

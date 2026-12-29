@@ -20,10 +20,13 @@ use pumpkin_data::entity::EntityType;
 use pumpkin_data::item::Item;
 use pumpkin_data::item_stack::ItemStack;
 use pumpkin_data::potion::Effect;
+use pumpkin_data::registry::RegistryEntryData;
 use pumpkin_data::sound::{Sound, SoundCategory};
 use pumpkin_inventory::Inventory;
 use pumpkin_inventory::player::player_inventory::PlayerInventory;
+use pumpkin_nbt::Nbt;
 use pumpkin_nbt::compound::NbtCompound;
+use pumpkin_nbt::tag::NbtTag;
 use pumpkin_protocol::codec::item_stack_seralizer::ItemStackSerializer;
 use pumpkin_protocol::codec::var_int::VarInt;
 use pumpkin_protocol::java::client::play::CCustomPayload;
@@ -52,6 +55,8 @@ pub const POTATO_PROJECTILE: &str = "create:potato_projectile";
 pub const POTATO_CANNON: &str = "create:potato_cannon";
 /// Create's `AllPackets.POTATO_CANNON` (S2C recoil, muzzle smoke, and fwoomp sound).
 pub const POTATO_CANNON_PACKET: &str = "create:potato_cannon";
+/// Create's synced datapack registry `CreateRegistries.POTATO_PROJECTILE_TYPE`.
+pub const POTATO_PROJECTILE_TYPE_REGISTRY: &str = "create:potato_projectile/type";
 
 /// Base gravity per tick before `gravity_multiplier` (`PotatoProjectileEntity.tick`).
 const BASE_GRAVITY: f64 = 0.05;
@@ -174,13 +179,30 @@ pub fn ammo_for_item(item: &Item) -> Option<PotatoAmmo> {
             sticky: true,
             ..PotatoAmmo::basic(8.0, 15, 1.1, 0.1, 1.0)
         },
+        "create:blaze_cake" => PotatoAmmo {
+            sticky: true,
+            on_hit: AmmoHitEffect::SetOnFire(12),
+            ..PotatoAmmo::basic(15.0, 20, 1.1, 0.3, 1.0)
+        },
+        "cod" | "cooked_cod" | "salmon" | "cooked_salmon" | "tropical_fish" => PotatoAmmo {
+            sticky: true,
+            ..PotatoAmmo::basic(4.0, 10, 1.3, 0.6, 1.3)
+        },
+        "pufferfish" => PotatoAmmo {
+            sticky: true,
+            on_hit: AmmoHitEffect::Poison,
+            ..PotatoAmmo::basic(4.0, 10, 1.1, 0.4, 1.1)
+        },
+        "melon" => PotatoAmmo::basic(8.0, 20, 0.95, 2.0, 0.9),
+        "pumpkin" => PotatoAmmo::basic(6.0, 15, 0.95, 2.0, 0.9),
+        "suspicious_stew" => PotatoAmmo::basic(3.0, 40, 0.8, 0.2, 1.0),
         "create:chocolate_glazed_berries" => PotatoAmmo {
             split: 3,
-            ..PotatoAmmo::basic(4.0, 10, 1.05, 0.1, 1.25)
+            ..PotatoAmmo::basic(4.0, 10, 1.05, 0.2, 1.25)
         },
         "create:honeyed_apple" => PotatoAmmo {
             sticky: true,
-            ..PotatoAmmo::basic(6.0, 10, 1.35, 0.5, 1.1)
+            ..PotatoAmmo::basic(6.0, 15, 1.35, 0.1, 1.1)
         },
         "create:sweet_roll" => PotatoAmmo {
             sticky: true,
@@ -188,6 +210,402 @@ pub fn ammo_for_item(item: &Item) -> Option<PotatoAmmo> {
         },
         _ => return None,
     })
+}
+
+/// Synced `create:potato_projectile/type` datapack registry entries matching
+/// Create 6.0.10's `data/create/create/potato_projectile/type/*.json`.
+///
+/// NeoForge clients require this registry (including `create:fallback`) to be
+/// synced during Configuration; without it, `PotatoProjectileEntity.setItem`
+/// throws `IllegalStateException` on spawn and rendering crashes with NPE.
+#[must_use]
+#[expect(clippy::too_many_lines)]
+pub fn projectile_type_registry_entries() -> Vec<RegistryEntryData> {
+    #[derive(Clone, Copy)]
+    enum RenderMode {
+        Billboard,
+        Tumble,
+        TowardMotion { spin: f32, angle_offset: i32 },
+    }
+
+    struct Spec {
+        id: &'static str,
+        items: &'static [&'static str],
+        damage: i32,
+        reload_ticks: i32,
+        split: i32,
+        knockback: f32,
+        velocity: f32,
+        sound_pitch: f32,
+        sticky: bool,
+        render: RenderMode,
+    }
+
+    const SPECS: &[Spec] = &[
+        Spec {
+            id: "create:fallback",
+            items: &[],
+            damage: 0,
+            reload_ticks: 10,
+            split: 1,
+            knockback: 1.0,
+            velocity: 1.0,
+            sound_pitch: 1.0,
+            sticky: false,
+            render: RenderMode::Billboard,
+        },
+        Spec {
+            id: "create:potato",
+            items: &["minecraft:potato"],
+            damage: 5,
+            reload_ticks: 15,
+            split: 1,
+            knockback: 1.5,
+            velocity: 1.25,
+            sound_pitch: 1.0,
+            sticky: false,
+            render: RenderMode::Tumble,
+        },
+        Spec {
+            id: "create:baked_potato",
+            items: &["minecraft:baked_potato"],
+            damage: 5,
+            reload_ticks: 15,
+            split: 1,
+            knockback: 0.5,
+            velocity: 1.25,
+            sound_pitch: 1.0,
+            sticky: false,
+            render: RenderMode::Tumble,
+        },
+        Spec {
+            id: "create:poison_potato",
+            items: &["minecraft:poisonous_potato"],
+            damage: 5,
+            reload_ticks: 15,
+            split: 1,
+            knockback: 0.05,
+            velocity: 1.25,
+            sound_pitch: 1.0,
+            sticky: false,
+            render: RenderMode::Tumble,
+        },
+        Spec {
+            id: "create:carrot",
+            items: &["minecraft:carrot"],
+            damage: 4,
+            reload_ticks: 12,
+            split: 1,
+            knockback: 0.3,
+            velocity: 1.45,
+            sound_pitch: 1.5,
+            sticky: false,
+            render: RenderMode::TowardMotion {
+                spin: 1.0,
+                angle_offset: 140,
+            },
+        },
+        Spec {
+            id: "create:golden_carrot",
+            items: &["minecraft:golden_carrot"],
+            damage: 12,
+            reload_ticks: 15,
+            split: 1,
+            knockback: 0.5,
+            velocity: 1.45,
+            sound_pitch: 1.5,
+            sticky: false,
+            render: RenderMode::TowardMotion {
+                spin: 2.0,
+                angle_offset: 140,
+            },
+        },
+        Spec {
+            id: "create:beetroot",
+            items: &["minecraft:beetroot"],
+            damage: 2,
+            reload_ticks: 5,
+            split: 1,
+            knockback: 0.1,
+            velocity: 1.6,
+            sound_pitch: 1.6,
+            sticky: false,
+            render: RenderMode::TowardMotion {
+                spin: 2.0,
+                angle_offset: 140,
+            },
+        },
+        Spec {
+            id: "create:apple",
+            items: &["minecraft:apple"],
+            damage: 5,
+            reload_ticks: 10,
+            split: 1,
+            knockback: 0.5,
+            velocity: 1.45,
+            sound_pitch: 1.1,
+            sticky: false,
+            render: RenderMode::Tumble,
+        },
+        Spec {
+            id: "create:golden_apple",
+            items: &["minecraft:golden_apple"],
+            damage: 1,
+            reload_ticks: 100,
+            split: 1,
+            knockback: 0.05,
+            velocity: 1.45,
+            sound_pitch: 1.1,
+            sticky: false,
+            render: RenderMode::Tumble,
+        },
+        Spec {
+            id: "create:enchanted_golden_apple",
+            items: &["minecraft:enchanted_golden_apple"],
+            damage: 1,
+            reload_ticks: 100,
+            split: 1,
+            knockback: 0.05,
+            velocity: 1.45,
+            sound_pitch: 1.1,
+            sticky: false,
+            render: RenderMode::Tumble,
+        },
+        Spec {
+            id: "create:sweet_berry",
+            items: &["minecraft:sweet_berries"],
+            damage: 3,
+            reload_ticks: 10,
+            split: 3,
+            knockback: 0.1,
+            velocity: 1.05,
+            sound_pitch: 1.25,
+            sticky: false,
+            render: RenderMode::Tumble,
+        },
+        Spec {
+            id: "create:glow_berry",
+            items: &["minecraft:glow_berries"],
+            damage: 2,
+            reload_ticks: 10,
+            split: 2,
+            knockback: 0.05,
+            velocity: 1.05,
+            sound_pitch: 1.2,
+            sticky: false,
+            render: RenderMode::Tumble,
+        },
+        Spec {
+            id: "create:melon_slice",
+            items: &["minecraft:melon_slice"],
+            damage: 3,
+            reload_ticks: 8,
+            split: 1,
+            knockback: 0.1,
+            velocity: 1.45,
+            sound_pitch: 1.5,
+            sticky: false,
+            render: RenderMode::Tumble,
+        },
+        Spec {
+            id: "create:glistering_melon",
+            items: &["minecraft:glistering_melon_slice"],
+            damage: 5,
+            reload_ticks: 8,
+            split: 1,
+            knockback: 0.1,
+            velocity: 1.45,
+            sound_pitch: 1.5,
+            sticky: false,
+            render: RenderMode::Tumble,
+        },
+        Spec {
+            id: "create:melon_block",
+            items: &["minecraft:melon"],
+            damage: 8,
+            reload_ticks: 20,
+            split: 1,
+            knockback: 2.0,
+            velocity: 0.95,
+            sound_pitch: 0.9,
+            sticky: false,
+            render: RenderMode::Tumble,
+        },
+        Spec {
+            id: "create:pumpkin_block",
+            items: &["minecraft:pumpkin"],
+            damage: 6,
+            reload_ticks: 15,
+            split: 1,
+            knockback: 2.0,
+            velocity: 0.95,
+            sound_pitch: 0.9,
+            sticky: false,
+            render: RenderMode::Tumble,
+        },
+        Spec {
+            id: "create:pumpkin_pie",
+            items: &["minecraft:pumpkin_pie"],
+            damage: 7,
+            reload_ticks: 15,
+            split: 1,
+            knockback: 0.05,
+            velocity: 1.1,
+            sound_pitch: 1.1,
+            sticky: true,
+            render: RenderMode::Tumble,
+        },
+        Spec {
+            id: "create:cake",
+            items: &["minecraft:cake"],
+            damage: 8,
+            reload_ticks: 15,
+            split: 1,
+            knockback: 0.1,
+            velocity: 1.1,
+            sound_pitch: 1.0,
+            sticky: true,
+            render: RenderMode::Tumble,
+        },
+        Spec {
+            id: "create:blaze_cake",
+            items: &["create:blaze_cake"],
+            damage: 15,
+            reload_ticks: 20,
+            split: 1,
+            knockback: 0.3,
+            velocity: 1.1,
+            sound_pitch: 1.0,
+            sticky: true,
+            render: RenderMode::Tumble,
+        },
+        Spec {
+            id: "create:chorus_fruit",
+            items: &["minecraft:chorus_fruit"],
+            damage: 3,
+            reload_ticks: 15,
+            split: 1,
+            knockback: 0.05,
+            velocity: 1.2,
+            sound_pitch: 1.0,
+            sticky: false,
+            render: RenderMode::Tumble,
+        },
+        Spec {
+            id: "create:fish",
+            items: &[
+                "minecraft:cod",
+                "minecraft:cooked_cod",
+                "minecraft:salmon",
+                "minecraft:cooked_salmon",
+                "minecraft:tropical_fish",
+            ],
+            damage: 4,
+            reload_ticks: 10,
+            split: 1,
+            knockback: 0.6,
+            velocity: 1.3,
+            sound_pitch: 1.3,
+            sticky: true,
+            render: RenderMode::TowardMotion {
+                spin: 1.0,
+                angle_offset: 140,
+            },
+        },
+        Spec {
+            id: "create:pufferfish",
+            items: &["minecraft:pufferfish"],
+            damage: 4,
+            reload_ticks: 10,
+            split: 1,
+            knockback: 0.4,
+            velocity: 1.1,
+            sound_pitch: 1.1,
+            sticky: true,
+            render: RenderMode::TowardMotion {
+                spin: 1.0,
+                angle_offset: 140,
+            },
+        },
+        Spec {
+            id: "create:suspicious_stew",
+            items: &["minecraft:suspicious_stew"],
+            damage: 3,
+            reload_ticks: 40,
+            split: 1,
+            knockback: 0.2,
+            velocity: 0.8,
+            sound_pitch: 1.0,
+            sticky: false,
+            render: RenderMode::TowardMotion {
+                spin: 1.0,
+                angle_offset: 140,
+            },
+        },
+        Spec {
+            id: "create:chocolate_berry",
+            items: &["create:chocolate_glazed_berries"],
+            damage: 4,
+            reload_ticks: 10,
+            split: 3,
+            knockback: 0.2,
+            velocity: 1.05,
+            sound_pitch: 1.25,
+            sticky: false,
+            render: RenderMode::Tumble,
+        },
+        Spec {
+            id: "create:honeyed_apple",
+            items: &["create:honeyed_apple"],
+            damage: 6,
+            reload_ticks: 15,
+            split: 1,
+            knockback: 0.1,
+            velocity: 1.35,
+            sound_pitch: 1.1,
+            sticky: false,
+            render: RenderMode::Tumble,
+        },
+    ];
+
+    SPECS
+        .iter()
+        .map(|spec| {
+            let mut nbt = NbtCompound::new();
+            let items: Vec<NbtTag> = spec
+                .items
+                .iter()
+                .map(|id| NbtTag::String((*id).into()))
+                .collect();
+            nbt.put_list("items", items);
+            nbt.put_int("damage", spec.damage);
+            nbt.put_int("reload_ticks", spec.reload_ticks);
+            nbt.put_int("split", spec.split);
+            nbt.put_float("knockback", spec.knockback);
+            nbt.put_float("velocity_multiplier", spec.velocity);
+            nbt.put_float("sound_pitch", spec.sound_pitch);
+            nbt.put_bool("sticky", spec.sticky);
+            let mut render_nbt = NbtCompound::new();
+            match spec.render {
+                RenderMode::Billboard => {
+                    render_nbt.put_string("type", "create:billboard".to_owned());
+                }
+                RenderMode::Tumble => {
+                    render_nbt.put_string("type", "create:tumble".to_owned());
+                }
+                RenderMode::TowardMotion { spin, angle_offset } => {
+                    render_nbt.put_string("type", "create:toward_motion".to_owned());
+                    render_nbt.put_float("spin", spin);
+                    render_nbt.put_int("sprite_angle_offset", angle_offset);
+                }
+            }
+            nbt.put_compound("render_mode", render_nbt);
+            RegistryEntryData {
+                entry_id: spec.id.to_owned(),
+                data: Some(Nbt::from(nbt).write_unnamed().to_vec().into_boxed_slice()),
+            }
+        })
+        .collect()
 }
 
 /// Whether `item` is valid potato cannon ammunition.
@@ -837,5 +1255,18 @@ mod tests {
         assert_eq!(tail[0], 1); // MAIN_HAND = true
         assert_eq!(&tail[1..5], &1.25f32.to_be_bytes());
         assert_eq!(tail[5], 1); // self_shot = true
+    }
+
+    #[test]
+    fn projectile_type_registry_includes_fallback_and_potato_with_valid_nbt() {
+        let entries = projectile_type_registry_entries();
+        assert!(entries.len() >= 25);
+        assert!(entries.iter().any(|e| e.entry_id == "create:fallback"));
+        let potato = entries
+            .iter()
+            .find(|e| e.entry_id == "create:potato")
+            .expect("create:potato entry");
+        let bytes = potato.data.as_ref().expect("nbt bytes");
+        assert_eq!(bytes[0], 0x0A); // TAG_Compound (unnamed network NBT)
     }
 }
