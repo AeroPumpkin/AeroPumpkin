@@ -40,6 +40,7 @@ use crate::block::{
 };
 use crate::entity::EntityBase;
 use crate::entity::item::ItemEntity;
+use crate::mods::create::contraption::propeller::Propeller;
 use crate::mods::create::logistics::{chute, depot, inventory};
 use crate::mods::create::wrench;
 use crate::mods::simulated::directional_axis::{direction_name, facing, with};
@@ -58,6 +59,13 @@ const FAN_BLOCK_CHECK_RATE: i32 = 30;
 const FAN_PROCESSING_TIME: i32 = 150;
 /// Ticks between entity scans in `EncasedFanBlockEntity` and `NozzleBlockEntity`.
 const ENTITY_SCAN_RATE: i32 = 5;
+/// `KineticBlockEntity.convertToAngular`: degrees per tick for 1 RPM.
+const DEGREES_PER_RPM: f32 = 360.0 / 60.0 / 20.0;
+/// Sable's `EncasedFanBlockEntityMixin` (`fans_provide_force`) constants.
+const SUBLEVEL_PROP_SPEED_SCALE: f32 = 3.0;
+const SUBLEVEL_AIRFLOW_SCALE: f32 = 0.1;
+const SUBLEVEL_THRUST_SCALE: f32 = 0.3;
+const SUBLEVEL_MIN_PROP_SPEED: f32 = 0.01;
 /// `AirCurrent.DEPTH_TEST_COORDINATES`: five sample points across a block face.
 const DEPTH_TEST_COORDINATES: [(f64, f64); 5] = [
     (0.25, 0.25),
@@ -737,6 +745,11 @@ const fn convert_to_direction(speed: f32, direction: BlockDirection) -> f32 {
     }
 }
 
+/// Sable's `EncasedFanBlockEntityMixin.sable$getPropSpeed`.
+const fn sublevel_prop_speed_for(speed: f32, direction: BlockDirection) -> f32 {
+    convert_to_direction(speed * DEGREES_PER_RPM, direction) * SUBLEVEL_PROP_SPEED_SCALE
+}
+
 /// `EncasedFanBlockEntity.getAirFlowDirection`.
 #[must_use]
 pub(in crate::mods::create) fn air_flow_direction(
@@ -959,6 +972,47 @@ impl KineticEntity for EncasedFanBlockEntity {
     fn speed_changed(&self, world: &Arc<World>, _previous: f32) {
         self.update_airflow.store(true, Ordering::Relaxed);
         self.update_chute(world);
+    }
+}
+
+/// Sable's `EncasedFanBlockEntityMixin` (`fans_provide_force`): an unblocked
+/// spinning fan mounted on a sub-level pushes it like a weak propeller.
+impl Propeller for EncasedFanBlockEntity {
+    fn thrust(&self, world: &Arc<World>) -> f64 {
+        let speed = sublevel_prop_speed_for(self.speed(), self.origin_side(world));
+        f64::from(SUBLEVEL_THRUST_SCALE * speed)
+    }
+
+    fn airflow(&self, world: &Arc<World>) -> f64 {
+        let speed = sublevel_prop_speed_for(self.speed(), self.origin_side(world));
+        f64::from(SUBLEVEL_AIRFLOW_SCALE * speed)
+    }
+
+    fn active(&self, world: &Arc<World>) -> bool {
+        let origin = self.origin_side(world);
+        if sublevel_prop_speed_for(self.speed(), origin).abs() <= SUBLEVEL_MIN_PROP_SPEED {
+            return false;
+        }
+        let front = self.position.offset(origin.to_offset());
+        world.get_block_state(&front).is_air()
+    }
+
+    fn thrust_direction(&self, world: &Arc<World>) -> Vector3<f64> {
+        let offset = self.origin_side(world).to_offset();
+        Vector3::new(
+            f64::from(offset.x),
+            f64::from(offset.y),
+            f64::from(offset.z),
+        )
+    }
+
+    fn layers(&self) -> Vec<(f64, f64)> {
+        // Entity pushing is handled by `AirCurrent`, not `PropellerActorBehaviour`.
+        Vec::new()
+    }
+
+    fn position(&self) -> BlockPos {
+        self.position
     }
 }
 
@@ -1461,7 +1515,8 @@ impl BlockBehaviour for NozzleBlock {
 #[cfg(test)]
 mod tests {
     use super::{
-        FAN_PROCESSING_TIME, air_flow_direction, max_distance_for, processing_time_for_count,
+        FAN_PROCESSING_TIME, SUBLEVEL_AIRFLOW_SCALE, SUBLEVEL_THRUST_SCALE, air_flow_direction,
+        max_distance_for, processing_time_for_count, sublevel_prop_speed_for,
     };
     use pumpkin_data::BlockDirection;
 
@@ -1491,5 +1546,19 @@ mod tests {
             Some(BlockDirection::West)
         );
         assert_eq!(air_flow_direction(0.0, BlockDirection::Up), None);
+    }
+
+    #[test]
+    fn sublevel_fan_prop_speed_matches_sable_mixin() {
+        // 64 RPM -> convertToAngular = 19.2 deg/tick -> * 3.0 = 57.6
+        let east = sublevel_prop_speed_for(64.0, BlockDirection::East);
+        assert!((east - 57.6).abs() < 1.0e-4);
+        assert!((SUBLEVEL_THRUST_SCALE * east - 17.28).abs() < 1.0e-4);
+        assert!((SUBLEVEL_AIRFLOW_SCALE * east - 5.76).abs() < 1.0e-4);
+        // Blowing west (-64 RPM on West) yields the same positive prop speed.
+        let west = sublevel_prop_speed_for(-64.0, BlockDirection::West);
+        assert!((west - 57.6).abs() < 1.0e-4);
+        // Pulling on East (-64 RPM) reverses thrust sign.
+        assert!((sublevel_prop_speed_for(-64.0, BlockDirection::East) + 57.6).abs() < 1.0e-4);
     }
 }

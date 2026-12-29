@@ -51,7 +51,7 @@ impl World {
                 if let Some(propeller) =
                     crate::mods::create::contraption::propeller::propeller_of(entity)
                 {
-                    if !propeller.active() {
+                    if !propeller.active(self) {
                         continue;
                     }
                     let Some(found) = self.found_propeller(propeller) else {
@@ -201,7 +201,7 @@ impl World {
                 else {
                     continue;
                 };
-                if propeller.active()
+                if propeller.active(self)
                     && let Some(found) = self.found_propeller(propeller)
                 {
                     push_entities(self, propeller, &found);

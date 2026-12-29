@@ -140,7 +140,7 @@ pub trait Propeller {
     /// `getAirflow`, in m/s.
     fn airflow(&self, world: &Arc<World>) -> f64;
     /// `isActive`: whether it pushes at all.
-    fn active(&self) -> bool;
+    fn active(&self, world: &Arc<World>) -> bool;
     /// The way it pushes, in its block's own frame.
     fn thrust_direction(&self, world: &Arc<World>) -> Vector3<f64>;
     /// `PropellerActorBehaviour.getLayers`: each ring of blades, as its
@@ -291,7 +291,7 @@ impl Propeller for PropellerBlockEntity {
         f64::from(self.direction_independent_speed(world)) * self.kind.config_airflow()
     }
 
-    fn active(&self) -> bool {
+    fn active(&self, _world: &Arc<World>) -> bool {
         self.rotation_speed().abs() > 0.01
     }
 
@@ -353,10 +353,10 @@ impl BlockEntity for PropellerBlockEntity {
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .attend(self.position);
         }
-        let was_active = self.active();
+        let was_active = self.active(world);
         self.update_rotation_speed();
         self.update_hinge(world);
-        if was_active || self.active() {
+        if was_active || self.active(world) {
             // The clients draw the blades by `RotationSpeed` (including the final stop to 0).
             self.tell(world);
         }
@@ -1082,7 +1082,7 @@ impl Propeller for PropellerBearingBlockEntity {
             * BEARING_AIRFLOW
     }
 
-    fn active(&self) -> bool {
+    fn active(&self, _world: &Arc<World>) -> bool {
         self.rotation_speed().abs() > 0.01 && self.contraption().is_some()
     }
 
@@ -1160,8 +1160,11 @@ pub(crate) fn propeller_of(entity: &Arc<dyn BlockEntity>) -> Option<&dyn Propell
     if let Some(small) = any.downcast_ref::<PropellerBlockEntity>() {
         return Some(small);
     }
-    any.downcast_ref::<PropellerBearingBlockEntity>()
-        .map(|bearing| bearing as &dyn Propeller)
+    if let Some(bearing) = any.downcast_ref::<PropellerBearingBlockEntity>() {
+        return Some(bearing);
+    }
+    any.downcast_ref::<crate::mods::create::kinetics::machines::fan::EncasedFanBlockEntity>()
+        .map(|fan| fan as &dyn Propeller)
 }
 
 impl KineticEntity for PropellerBearingBlockEntity {
