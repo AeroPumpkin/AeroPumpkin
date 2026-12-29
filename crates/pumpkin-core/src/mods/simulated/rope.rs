@@ -871,6 +871,13 @@ impl RopeWinchBlockEntity {
         }
         self.update_extension(world, &mut strand);
         self.holder.set_strand(Some(strand));
+        let mut stretch = self
+            .stretch
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if stretch.timer > 0 {
+            stretch.timer -= 1;
+        }
     }
 
     /// `updateRopeStrandExtension`: the winch's reach follows its turning
@@ -979,10 +986,12 @@ impl BlockEntity for RopeWinchBlockEntity {
         self.position
     }
 
-    /// `getUpdateTag`.
+    /// `getUpdateTag`: rope attachment state plus kinetic rotation data so
+    /// clients animate the winch drum and shaft.
     fn chunk_data_nbt(&self) -> Option<NbtCompound> {
         let mut nbt = NbtCompound::new();
         self.holder.write(&mut nbt, true);
+        kinetics::write_nbt(&self.lock_kinetic(), &mut nbt);
         Some(nbt)
     }
 
@@ -1262,5 +1271,14 @@ mod tests {
         assert_eq!(data.len(), 98);
         // The stop packet is the owner alone.
         assert_eq!(rope_stopped(&owner), owner.as_long().to_be_bytes());
+    }
+
+    #[test]
+    fn rope_winch_client_update_tag_includes_kinetic_speed() {
+        let winch = RopeWinchBlockEntity::new(BlockPos::new(12, -59, 148));
+        winch.lock_kinetic().speed = 32.0;
+        let tag = winch.chunk_data_nbt().expect("update tag");
+        assert_eq!(tag.get_float("Speed"), Some(32.0));
+        assert_eq!(tag.get_bool("OwnStrand"), Some(false));
     }
 }

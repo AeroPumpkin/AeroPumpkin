@@ -806,12 +806,13 @@ struct SubLevel {
     simulated: bool,
 }
 
-struct Surroundings {
-    region: SurroundingsRequest,
+#[derive(Debug)]
+pub(crate) struct Surroundings {
+    pub(crate) region: SurroundingsRequest,
     /// The cells of the shared static world the region covers.
-    cells: Vec<[i32; 3]>,
+    pub(crate) cells: Vec<[i32; 3]>,
     /// The world blocks holding liquid, which the body floats in.
-    liquids: HashSet<[i32; 3]>,
+    pub(crate) liquids: HashSet<[i32; 3]>,
 }
 
 /// One cell of the shared static world: the colliders of its blocks, the
@@ -1185,7 +1186,40 @@ impl SubLevelSystem {
             self.sublevels[index].surroundings_pending = None;
             self.sublevels[index].active = false;
             self.clear_surroundings(index);
+            if let Some(joint) = self.sublevels[index].hold_joint.take() {
+                self.impulse_joints.remove(joint, false);
+            }
             let body_handle = self.sublevels[index].body;
+            self.swivels.retain(|&h| {
+                let touches = self
+                    .impulse_joints
+                    .get(h)
+                    .is_some_and(|j| j.body1 == body_handle || j.body2 == body_handle);
+                if touches {
+                    self.impulse_joints.remove(h, false);
+                }
+                !touches
+            });
+            self.docks.retain(|&h| {
+                let touches = self
+                    .impulse_joints
+                    .get(h)
+                    .is_some_and(|j| j.body1 == body_handle || j.body2 == body_handle);
+                if touches {
+                    self.impulse_joints.remove(h, false);
+                }
+                !touches
+            });
+            self.merges.retain(|&h| {
+                let touches = self
+                    .impulse_joints
+                    .get(h)
+                    .is_some_and(|j| j.body1 == body_handle || j.body2 == body_handle);
+                if touches {
+                    self.impulse_joints.remove(h, false);
+                }
+                !touches
+            });
             if let Some(body) = self.bodies.get_mut(body_handle) {
                 body.set_enabled(false);
             }
@@ -1284,30 +1318,16 @@ impl SubLevelSystem {
                 sublevel.refresh = true;
             }
         }
+        self.note_rope_edit(pos);
     }
 
-    /// Delivers the sampled world for a pending request: `voxels` are the
-    /// blocks of the region, counted from the request's `min`, and become
-    /// the static ground and walls the sub-level collides with. The cells
-    /// of the region are shared with every other sub-level whose
-    /// surroundings cover them: a cell stands as it was built until a
-    /// sample shows it changed, which rebuilds it for everyone. A delivery
-    /// that answers no pending request is dropped.
-    pub fn set_surroundings(
+    /// Inserts or refreshes the shared static cells covering `request` and
+    /// increments each cell's reference count.
+    pub(crate) fn install_static_cells(
         &mut self,
-        id: u32,
         request: SurroundingsRequest,
         voxels: &[Voxel],
-    ) -> bool {
-        let Some(index) = self.sublevels.iter().position(|s| s.id == id) else {
-            return false;
-        };
-        if self.sublevels[index].surroundings_pending != Some(request) {
-            return false;
-        }
-        self.sublevels[index].surroundings_pending = None;
-        self.clear_surroundings(index);
-
+    ) -> (Vec<[i32; 3]>, HashSet<[i32; 3]>) {
         let mut liquids: HashSet<[i32; 3]> = HashSet::default();
         let mut sampled: HashMap<[i32; 3], Vec<Voxel>> = HashMap::default();
         for voxel in voxels {
@@ -1353,6 +1373,50 @@ impl SubLevelSystem {
                 }
             }
         }
+        (cells, liquids)
+    }
+
+    /// Releases a user's reference to `cells`, removing colliders for any cell
+    /// that no longer has any users.
+    pub(crate) fn release_static_cells(&mut self, cells: Vec<[i32; 3]>) {
+        for cell in cells {
+            let Some(shared) = self.static_cells.get_mut(&cell) else {
+                continue;
+            };
+            shared.users = shared.users.saturating_sub(1);
+            if shared.users == 0 {
+                for collider in shared.colliders.drain(..) {
+                    self.colliders
+                        .remove(collider, &mut self.islands, &mut self.bodies, false);
+                }
+                self.static_cells.remove(&cell);
+            }
+        }
+    }
+
+    /// Delivers the sampled world for a pending request: `voxels` are the
+    /// blocks of the region, counted from the request's `min`, and become
+    /// the static ground and walls the sub-level collides with. The cells
+    /// of the region are shared with every other sub-level whose
+    /// surroundings cover them: a cell stands as it was built until a
+    /// sample shows it changed, which rebuilds it for everyone. A delivery
+    /// that answers no pending request is dropped.
+    pub fn set_surroundings(
+        &mut self,
+        id: u32,
+        request: SurroundingsRequest,
+        voxels: &[Voxel],
+    ) -> bool {
+        let Some(index) = self.sublevels.iter().position(|s| s.id == id) else {
+            return false;
+        };
+        if self.sublevels[index].surroundings_pending != Some(request) {
+            return false;
+        }
+        self.sublevels[index].surroundings_pending = None;
+        self.clear_surroundings(index);
+
+        let (cells, liquids) = self.install_static_cells(request, voxels);
         self.sublevels[index].surroundings = Some(Surroundings {
             region: request,
             cells,
@@ -1416,19 +1480,7 @@ impl SubLevelSystem {
         let Some(surroundings) = self.sublevels[index].surroundings.take() else {
             return;
         };
-        for cell in surroundings.cells {
-            let Some(shared) = self.static_cells.get_mut(&cell) else {
-                continue;
-            };
-            shared.users = shared.users.saturating_sub(1);
-            if shared.users == 0 {
-                for collider in shared.colliders.drain(..) {
-                    self.colliders
-                        .remove(collider, &mut self.islands, &mut self.bodies, false);
-                }
-                self.static_cells.remove(&cell);
-            }
-        }
+        self.release_static_cells(surroundings.cells);
     }
 
     /// Lets gravity and the air act on a sub-level once it has both its
@@ -1901,8 +1953,14 @@ impl SubLevelSystem {
         turn: [f32; 4],
         glue: [f32; 3],
     ) -> Option<ImpulseJointHandle> {
-        let base_body = base.and_then(|id| self.body_of(id)).unwrap_or(self.ground);
-        let plate_body = plate.and_then(|id| self.body_of(id)).unwrap_or(self.ground);
+        let base_body = match base {
+            Some(id) => self.active_body_of(id)?,
+            None => self.ground,
+        };
+        let plate_body = match plate {
+            Some(id) => self.active_body_of(id)?,
+            None => self.ground,
+        };
         let mass_of = |id: u32| {
             self.body_of(id)
                 .and_then(|body| self.bodies.get(body))
@@ -1957,13 +2015,18 @@ impl SubLevelSystem {
             self.impulse_joints.remove(joint, false);
         }
         for swivel in swivels {
-            let Some(plate) = self.body_of(swivel.plate) else {
+            let Some(plate) = self.active_body_of(swivel.plate) else {
                 continue;
             };
-            let base = swivel
-                .base
-                .and_then(|id| self.body_of(id))
-                .unwrap_or(self.ground);
+            let base = match swivel.base {
+                Some(id) => {
+                    let Some(handle) = self.active_body_of(id) else {
+                        continue;
+                    };
+                    handle
+                }
+                None => self.ground,
+            };
             let rot1 = hinge_frame_rotation(swivel.axis);
             let rot2 = hinge_frame_rotation(swivel.plate_axis);
             let frame1 =
@@ -2574,6 +2637,9 @@ impl SubLevelSystem {
         if let Some(joint) = sublevel.hold_joint.take() {
             self.impulse_joints.remove(joint, false);
         }
+        if !self.bodies.get(body).is_some_and(RigidBody::is_enabled) {
+            return;
+        }
         let orientation = UnitQuaternion::new_normalize(orientation);
         let joint = GenericJointBuilder::new(JointAxesMask::empty())
             .local_frame1(Isometry::from_parts(Translation::identity(), orientation))
@@ -2963,6 +3029,17 @@ impl SubLevelSystem {
         self.index_of(sublevel)
             .and_then(|index| self.sublevels.get(index))
             .map(|sublevel| sublevel.body)
+    }
+
+    /// Returns the rigid body handle for `sublevel` only when it is currently
+    /// enabled in Rapier's active solver; attaching joints to disabled bodies
+    /// panics inside Rapier's `JointOneBodyConstraintBuilder`.
+    pub(crate) fn active_body_of(&self, sublevel: u32) -> Option<RigidBodyHandle> {
+        let handle = self.body_of(sublevel)?;
+        self.bodies
+            .get(handle)
+            .filter(|body| body.is_enabled())
+            .map(|_| handle)
     }
 
     fn index_of(&self, id: u32) -> Option<usize> {
@@ -3973,6 +4050,97 @@ mod tests {
         system.set_ropes(&[]);
         assert!(!system.has_rope(7));
         assert!(system.rope_points(7).is_empty());
+    }
+
+    #[test]
+    fn a_rope_collides_with_static_ground_via_rope_surroundings() {
+        let mut system = SubLevelSystem::new(Air::default());
+        // A slack 11-block rope anchored 1.5 blocks above a flat floor at y = 64.0
+        // (`flat_ground(request, 64)` fills y < 64). Without ground it would sag to y ~ 60.5.
+        let points: Vec<[f32; 3]> = (0..12)
+            .map(|i| [i as f32 * 0.4, 65.5, 0.0])
+            .collect();
+        let strand = RopeStrand {
+            id: 42,
+            points,
+            start: RopeEnd {
+                sub_level: None,
+                anchor: [0.0, 65.5, 0.0],
+            },
+            end: RopeEnd {
+                sub_level: None,
+                anchor: [4.4, 65.5, 0.0],
+            },
+            first_segment: 1.0,
+        };
+        system.set_ropes(std::slice::from_ref(&strand));
+        let requests = system.take_rope_surroundings_requests();
+        assert_eq!(requests.len(), 1);
+        let (id, request) = requests[0];
+        assert_eq!(id, 42);
+        assert!(system.set_rope_surroundings(id, request, &flat_ground(request, 64)));
+        assert!(!system.static_cells.is_empty());
+
+        for _ in 0..100 {
+            system.set_ropes(std::slice::from_ref(&strand));
+            system.step();
+        }
+        let settled = system.rope_points(42);
+        assert_eq!(settled.len(), 12);
+        // Interior rope points must rest on top of the y=64.0 floor (radius 0.125), never fall underground.
+        for pt in &settled[1..settled.len() - 1] {
+            assert!(
+                pt[1] >= 64.0,
+                "rope point fell through ground: y={}",
+                pt[1]
+            );
+        }
+
+        // Removing the rope releases its static surroundings cells cleanly.
+        system.set_ropes(&[]);
+        assert!(system.static_cells.is_empty());
+    }
+
+    #[test]
+    fn pausing_a_swiveled_sublevel_detaches_its_joints_without_panicking() {
+        let mut system = SubLevelSystem::new(Air::default());
+        let id = system.spawn([0.0, 66.0, 0.0]);
+        land_on(&mut system, id, slab(3, 3), 64);
+        let swivel = Swivel {
+            base: None,
+            plate: id,
+            anchor: [0.0, 66.0, 0.0],
+            axis: [0.0, 1.0, 0.0],
+            attach: [0.0, 0.0, 0.0],
+            plate_axis: [0.0, 1.0, 0.0],
+            goal: 0.0,
+            stiffness: 1600.0,
+            damping: 40.0,
+        };
+        system.set_swivels(&[swivel]);
+        system.step();
+
+        // Pause the sub-level while a swivel and a rope exist; stepping must not
+        // panic inside Rapier's JointOneBodyConstraintBuilder.
+        assert!(system.set_simulated(id, false));
+        system.set_swivels(&[swivel]);
+        let strand = RopeStrand {
+            id: 99,
+            points: vec![[0.0, 66.0, 0.0], [1.0, 66.0, 0.0]],
+            start: RopeEnd {
+                sub_level: Some(id),
+                anchor: [0.0, 0.0, 0.0],
+            },
+            end: RopeEnd {
+                sub_level: None,
+                anchor: [1.0, 66.0, 0.0],
+            },
+            first_segment: 1.0,
+        };
+        system.set_ropes(&[strand]);
+        for _ in 0..5 {
+            system.step();
+        }
     }
 
     #[test]

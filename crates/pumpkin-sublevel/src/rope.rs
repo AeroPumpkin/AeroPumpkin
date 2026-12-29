@@ -8,7 +8,10 @@
 use rapier3d::na::Vector3;
 use rapier3d::prelude::*;
 
-use crate::SubLevelSystem;
+use crate::{
+    SURROUNDINGS_MARGIN, SURROUNDINGS_REFRESH, SubLevelSystem, Surroundings, SurroundingsRequest,
+    Voxel,
+};
 
 /// How far a rope point reaches, and what it weighs: Sable's
 /// `RopePhysicsObject(points, 0.125)` and `create_rope_body`.
@@ -76,6 +79,10 @@ pub struct Rope {
     /// The free constraint between the two crafts, when they differ.
     tether: Option<ImpulseJointHandle>,
     first_segment: f32,
+    /// Static world cells loaded around this rope's points so it collides with
+    /// terrain even when not inside a sub-level's surroundings box.
+    surroundings: Option<Surroundings>,
+    refresh: bool,
 }
 
 impl Rope {
@@ -165,6 +172,9 @@ impl SubLevelSystem {
             let Some(mut rope) = self.ropes.remove(&id) else {
                 continue;
             };
+            if let Some(surroundings) = rope.surroundings.take() {
+                self.release_static_cells(surroundings.cells);
+            }
             for joint in rope.joints() {
                 self.impulse_joints.remove(joint, false);
             }
@@ -201,6 +211,8 @@ impl SubLevelSystem {
             end: None,
             tether: None,
             first_segment: strand.first_segment,
+            surroundings: None,
+            refresh: false,
         };
         self.attach_rope(&mut rope, &strand.start, &strand.end);
         self.ropes.insert(strand.id, rope);
@@ -313,7 +325,7 @@ impl SubLevelSystem {
         };
         let body_of = |end: &RopeEnd| {
             end.sub_level
-                .and_then(|id| self.body_of(id))
+                .and_then(|id| self.active_body_of(id))
                 .unwrap_or(self.ground)
         };
         let (start_body, end_body) = (body_of(start), body_of(end));
@@ -374,5 +386,102 @@ impl SubLevelSystem {
     #[must_use]
     pub fn has_rope(&self, id: u128) -> bool {
         self.ropes.contains_key(&id)
+    }
+
+    /// Ropes whose static-world surroundings are missing, invalidated by a
+    /// block edit, or no longer reach around their points.
+    pub fn take_rope_surroundings_requests(&mut self) -> Vec<(u128, SurroundingsRequest)> {
+        let mut requests = Vec::new();
+        for (&id, rope) in &mut self.ropes {
+            let mut min = [f32::INFINITY; 3];
+            let mut max = [f32::NEG_INFINITY; 3];
+            let mut any = false;
+            for &handle in &rope.points {
+                let Some(body) = self.bodies.get(handle) else {
+                    continue;
+                };
+                let t = body.translation();
+                for axis in 0..3 {
+                    min[axis] = min[axis].min(t[axis] - POINT_RADIUS);
+                    max[axis] = max[axis].max(t[axis] + POINT_RADIUS);
+                }
+                any = true;
+            }
+            if !any {
+                continue;
+            }
+            let left_behind = rope.surroundings.as_ref().is_none_or(|surroundings| {
+                let region = surroundings.region;
+                (0..3).any(|axis| {
+                    min[axis] < region.min[axis] as f32 + SURROUNDINGS_REFRESH
+                        || max[axis] > region.max[axis] as f32 + 1.0 - SURROUNDINGS_REFRESH
+                })
+            });
+            if !left_behind && !rope.refresh {
+                continue;
+            }
+            let request = SurroundingsRequest {
+                min: [
+                    (min[0] - SURROUNDINGS_MARGIN).floor() as i32,
+                    (min[1] - SURROUNDINGS_MARGIN).floor() as i32,
+                    (min[2] - SURROUNDINGS_MARGIN).floor() as i32,
+                ],
+                max: [
+                    (max[0] + SURROUNDINGS_MARGIN).ceil() as i32,
+                    (max[1] + SURROUNDINGS_MARGIN).ceil() as i32,
+                    (max[2] + SURROUNDINGS_MARGIN).ceil() as i32,
+                ],
+            }
+            .aligned();
+            rope.refresh = false;
+            requests.push((id, request));
+        }
+        requests
+    }
+
+    /// Delivers sampled world terrain for rope `id` into the shared static-cell
+    /// pool so rope points collide with ground and walls.
+    pub fn set_rope_surroundings(
+        &mut self,
+        id: u128,
+        request: SurroundingsRequest,
+        voxels: &[Voxel],
+    ) -> bool {
+        let Some(old_cells) = self
+            .ropes
+            .get_mut(&id)
+            .map(|rope| rope.surroundings.take().map(|s| s.cells))
+        else {
+            return false;
+        };
+        if let Some(cells) = old_cells {
+            self.release_static_cells(cells);
+        }
+        let (cells, liquids) = self.install_static_cells(request, voxels);
+        if let Some(rope) = self.ropes.get_mut(&id) {
+            rope.surroundings = Some(Surroundings {
+                region: request,
+                cells,
+                liquids,
+            });
+            true
+        } else {
+            self.release_static_cells(cells);
+            false
+        }
+    }
+
+    /// Marks any rope whose surroundings cover `pos` to resample static cells.
+    pub(crate) fn note_rope_edit(&mut self, pos: [i32; 3]) {
+        for rope in self.ropes.values_mut() {
+            if rope.surroundings.as_ref().is_some_and(|surroundings| {
+                (0..3).all(|axis| {
+                    pos[axis] >= surroundings.region.min[axis]
+                        && pos[axis] <= surroundings.region.max[axis]
+                })
+            }) {
+                rope.refresh = true;
+            }
+        }
     }
 }

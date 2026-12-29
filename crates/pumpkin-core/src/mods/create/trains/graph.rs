@@ -206,15 +206,55 @@ impl BezierConnection {
         }
     }
 
+    /// `BezierConnection$Runtime.determineHandles`: computes Create's exact
+    /// cubic Bezier handle length so server arc lengths and curve coordinates
+    /// match the client 1:1.
+    #[must_use]
+    pub fn handle_length(&self) -> f64 {
+        let p0 = self.starts[0];
+        let p3 = self.starts[1];
+        let a0 = normalize_vec3(self.axes[0]);
+        let a1 = normalize_vec3(self.axes[1]);
+        let n0 = Vector3::new(-a0.z, 0.0, a0.x);
+        let n1 = Vector3::new(-a1.z, 0.0, a1.x);
+
+        let tau = std::f64::consts::TAU;
+        let a1_angle = (-a1.z).atan2(-a1.x);
+        let a0_angle = a0.z.atan2(a0.x);
+        let mut diff = (a1_angle - a0_angle + tau) % tau;
+        if (tau - diff).abs() < diff.abs() {
+            diff = tau - diff;
+        }
+        let chord = ((p3.x - p0.x).powi(2) + (p3.y - p0.y).powi(2) + (p3.z - p0.z).powi(2)).sqrt();
+        if diff.abs() < 1e-5 {
+            if let Some((t0, t1)) = intersect_xz(p0, p3, a0, n1) {
+                let lo = t0.abs().min(t1.abs());
+                let hi = t0.abs().max(t1.abs());
+                if lo > 1.2 && hi / lo > 1.0 && hi / lo < 3.0 {
+                    return hi - lo;
+                }
+            }
+            return (chord / 3.0).max(1e-3);
+        }
+        let sectors = tau / diff;
+        let k = (4.0 / 3.0) * (std::f64::consts::PI / (2.0 * sectors)).tan();
+        let Some((_, t1)) = intersect_xz(p0, p3, n0, n1) else {
+            return (chord / 3.0).max(1e-3);
+        };
+        let handle = t1.abs() * k;
+        if handle.abs() < 1e-5 { 1.0 } else { handle }
+    }
+
     /// Evaluates the cubic Bezier curve at `t in [0, 1]`.
     #[must_use]
     pub fn position_at(&self, t: f64) -> Vector3<f64> {
         let p0 = self.starts[0];
         let p3 = self.starts[1];
-        let chord = ((p3.x - p0.x).powi(2) + (p3.y - p0.y).powi(2) + (p3.z - p0.z).powi(2)).sqrt();
-        let handle = (chord * 0.45).max(0.5);
-        let p1 = p0 + self.axes[0] * handle;
-        let p2 = p3 + self.axes[1] * handle;
+        let a0 = normalize_vec3(self.axes[0]);
+        let a1 = normalize_vec3(self.axes[1]);
+        let handle = self.handle_length();
+        let p1 = p0 + a0 * handle;
+        let p2 = p3 + a1 * handle;
         let u = 1.0 - t;
         let b0 = u * u * u;
         let b1 = 3.0 * u * u * t;
@@ -227,7 +267,7 @@ impl BezierConnection {
         )
     }
 
-    /// Approximate arc length of the Bezier curve.
+    /// Arc length of the Bezier curve (`BezierConnection$Runtime.computeLength(16)`).
     #[must_use]
     pub fn length(&self) -> f64 {
         let mut len = 0.0;
@@ -344,6 +384,33 @@ impl BezierConnection {
     }
 }
 
+fn normalize_vec3(v: Vector3<f64>) -> Vector3<f64> {
+    let len = (v.x * v.x + v.y * v.y + v.z * v.z).sqrt();
+    if len > 1e-9 {
+        Vector3::new(v.x / len, v.y / len, v.z / len)
+    } else {
+        Vector3::new(0.0, 0.0, 0.0)
+    }
+}
+
+/// 2D XZ ray intersection matching `VecHelper.intersect(p1, p2, r, s, Axis.Y)`.
+fn intersect_xz(
+    p1: Vector3<f64>,
+    p2: Vector3<f64>,
+    r: Vector3<f64>,
+    s: Vector3<f64>,
+) -> Option<(f64, f64)> {
+    let denom = r.x * s.z - r.z * s.x;
+    if denom.abs() < 1e-9 {
+        return None;
+    }
+    let dx = p2.x - p1.x;
+    let dz = p2.z - p1.z;
+    let t = (dx * s.z - dz * s.x) / denom;
+    let u = (dx * r.z - dz * r.x) / denom;
+    Some((t, u))
+}
+
 fn wrap_pos(p: BlockPos) -> NbtTag {
     let mut c = NbtCompound::new();
     inventory::write_block_pos(&mut c, "Pos", p);
@@ -458,6 +525,32 @@ impl TrackEdge {
             },
             |bez| bez.position_at(t),
         )
+    }
+
+    /// `TrackEdge.getDirection(fromFirst)`: unit tangent at the start (`true`)
+    /// or end (`false`) of this directed edge.
+    #[must_use]
+    pub fn direction(&self, n1: &TrackNode, n2: &TrackNode, from_first: bool) -> Vector3<f64> {
+        let (t_hi, t_lo) = if from_first { (0.25, 0.0) } else { (1.0, 0.75) };
+        let a = self.position_at(n1, n2, t_hi);
+        let b = self.position_at(n1, n2, t_lo);
+        normalize_vec3(Vector3::new(a.x - b.x, a.y - b.y, a.z - b.z))
+    }
+
+    /// `TrackEdge.canTravelTo`: whether a wheel leaving `self` can smoothly
+    /// enter `next` (`dot > 0.875`).
+    #[must_use]
+    pub fn can_travel_to(
+        &self,
+        n1: &TrackNode,
+        n2: &TrackNode,
+        next: &Self,
+        next_n1: &TrackNode,
+        next_n2: &TrackNode,
+    ) -> bool {
+        let d_out = self.direction(n1, n2, false);
+        let d_in = next.direction(next_n1, next_n2, true);
+        d_out.x * d_in.x + d_out.y * d_in.y + d_out.z * d_in.z > 0.875
     }
 }
 
@@ -733,10 +826,65 @@ impl TrackGraph {
 
     #[must_use]
     pub fn neighbors_of(&self, node_id: i32) -> Vec<i32> {
-        self.edges
+        let mut out: Vec<i32> = self
+            .edges
             .keys()
             .filter_map(|&(a, b)| (a == node_id).then_some(b))
-            .collect()
+            .collect();
+        out.sort_unstable();
+        out
+    }
+
+    /// Deterministic list of outgoing nodes from `via` that `edge(from -> via)`
+    /// can smoothly travel onto (`TrackEdge.canTravelTo`).
+    #[must_use]
+    pub fn valid_next_nodes(&self, from: i32, via: i32) -> Vec<i32> {
+        let (Some(n1), Some(n2), Some(cur)) = (
+            self.nodes.get(&from),
+            self.nodes.get(&via),
+            self.edges.get(&(from, via)),
+        ) else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        for next in self.neighbors_of(via) {
+            if next == from {
+                continue;
+            }
+            if let (Some(n3), Some(next_edge)) =
+                (self.nodes.get(&next), self.edges.get(&(via, next)))
+                && cur.can_travel_to(n1, n2, next_edge, n2, n3)
+            {
+                out.push(next);
+            }
+        }
+        out
+    }
+
+    /// Deterministic list of incoming nodes into `via` from which a point
+    /// reversing off `edge(via -> to)` can smoothly enter `edge(prev -> via)`.
+    #[must_use]
+    pub fn valid_prev_nodes(&self, via: i32, to: i32) -> Vec<i32> {
+        let (Some(n1), Some(n2), Some(cur)) = (
+            self.nodes.get(&via),
+            self.nodes.get(&to),
+            self.edges.get(&(via, to)),
+        ) else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        for prev in self.neighbors_of(via) {
+            if prev == to {
+                continue;
+            }
+            if let (Some(n0), Some(prev_edge)) =
+                (self.nodes.get(&prev), self.edges.get(&(prev, via)))
+                && prev_edge.can_travel_to(n0, n1, cur, n1, n2)
+            {
+                out.push(prev);
+            }
+        }
+        out
     }
 }
 

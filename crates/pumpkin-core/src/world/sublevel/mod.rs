@@ -3052,9 +3052,27 @@ impl World {
         };
         let ropes = self.rope_strands();
         let springs = any_simulated.then(|| self.feed_sublevel_forces());
-        let (dirty, requests, step, news, laid) = {
+        let rope_requests = {
             let mut manager = self.lock_sublevels();
             manager.physics.set_ropes(&ropes.strands);
+            manager.physics.take_rope_surroundings_requests()
+        };
+        if !rope_requests.is_empty() {
+            let assembling = self.lock_sublevels().assembling_regions();
+            let sampled: Vec<(u128, SurroundingsRequest, Vec<Voxel>)> = rope_requests
+                .into_iter()
+                .filter_map(|(id, request)| {
+                    let voxels = self.sample_loaded_surroundings(request, &assembling)?;
+                    Some((id, request, voxels))
+                })
+                .collect();
+            let mut manager = self.lock_sublevels();
+            for (id, request, voxels) in sampled {
+                manager.physics.set_rope_surroundings(id, request, &voxels);
+            }
+        }
+        let (dirty, requests, step, news, laid) = {
+            let mut manager = self.lock_sublevels();
             let (requests, step) = manager.step_physics();
             (
                 manager.take_dirty(),
@@ -5286,6 +5304,83 @@ impl World {
         if !manager.set_surroundings(id, request, &voxels) {
             manager.cancel_surroundings(id);
         }
+    }
+
+    /// Samples already-loaded terrain voxels for `request` without blocking on
+    /// chunk generation, skipping regions that are oversized or inside the
+    /// plotyard. Used so ropes immediately collide with static world blocks.
+    fn sample_loaded_surroundings(
+        &self,
+        request: SurroundingsRequest,
+        assembling: &[[[i32; 3]; 2]],
+    ) -> Option<Vec<Voxel>> {
+        let min = Vector3::new(request.min[0], request.min[1], request.min[2]);
+        let max = Vector3::new(request.max[0], request.max[1], request.max[2]);
+        let span = max - min;
+        if span.x > 4 * MAX_ASSEMBLE_SPAN
+            || span.y > 4 * MAX_ASSEMBLE_SPAN
+            || span.z > 4 * MAX_ASSEMBLE_SPAN
+            || SubLevelManager::is_plot_chunk(Vector2::new(
+                min.x.div_euclid(16),
+                min.z.div_euclid(16),
+            ))
+        {
+            return None;
+        }
+        let bottom = self.get_bottom_y();
+        let top = self.get_top_y();
+        let y_min = min.y.max(bottom);
+        let y_max = max.y.min(top);
+        if y_min > y_max {
+            return Some(Vec::new());
+        }
+        let inside = |x: i32, y: i32, z: i32| {
+            assembling.iter().any(|region| {
+                x >= region[0][0]
+                    && x <= region[1][0]
+                    && y >= region[0][1]
+                    && y <= region[1][1]
+                    && z >= region[0][2]
+                    && z <= region[1][2]
+            })
+        };
+        let mut voxels = Vec::new();
+        for cx in min.x.div_euclid(16)..=max.x.div_euclid(16) {
+            for cz in min.z.div_euclid(16)..=max.z.div_euclid(16) {
+                if !self.level.is_chunk_loaded(&Vector2::new(cx, cz)) {
+                    continue;
+                }
+                let x0 = (cx * 16).max(min.x);
+                let x1 = (cx * 16 + 15).min(max.x);
+                let z0 = (cz * 16).max(min.z);
+                let z1 = (cz * 16 + 15).min(max.z);
+                for x in x0..=x1 {
+                    for z in z0..=z1 {
+                        for y in y_min..=y_max {
+                            if inside(x, y, z) {
+                                continue;
+                            }
+                            let pos = BlockPos(Vector3::new(x, y, z));
+                            let Some(state_id) = self.get_block_state_id_if_loaded(&pos) else {
+                                continue;
+                            };
+                            let state = pumpkin_data::BlockState::from_id(state_id);
+                            if state.is_air() {
+                                continue;
+                            }
+                            let block = Block::from_state_id(state_id);
+                            voxels.push(aero::block_voxel(
+                                [x - min.x, y - min.y, z - min.z],
+                                block,
+                                state,
+                                0,
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+        Some(voxels)
     }
 
     /// Empties a plot chunk of what an earlier sub-level left in it. Chunks

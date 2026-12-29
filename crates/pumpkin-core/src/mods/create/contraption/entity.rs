@@ -40,6 +40,7 @@ use pumpkin_util::math::boundingbox::BoundingBox;
 use pumpkin_util::math::position::BlockPos;
 use pumpkin_util::math::vector3::Vector3;
 use pumpkin_util::text::TextComponent;
+use pumpkin_world::tick::TickPriority;
 use pumpkin_world::world::BlockFlags;
 use rand::RngExt;
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -53,6 +54,7 @@ use crate::block::entities::block_entity_from_nbt;
 use crate::entity::living::LivingEntity;
 use crate::entity::player::Player;
 use crate::entity::{Entity, EntityBase};
+use crate::mods::create::decoration::set_flag;
 use crate::mods::create::fluids;
 use crate::mods::create::kinetics::machines::deployer;
 use crate::mods::create::kinetics::{self, breaking, processing, saw};
@@ -119,6 +121,7 @@ enum ActorKind {
     FluidPsi,
     Roller,
     Deployer,
+    RedstoneContact,
     /// Offroad's `RockCuttingWheelActor`: a wheel on a borehead
     /// contraption, which tells its bearing where it rolls.
     RockCuttingWheel,
@@ -135,6 +138,7 @@ impl ActorKind {
             "create:portable_fluid_interface" => Some(Self::FluidPsi),
             "create:mechanical_roller" => Some(Self::Roller),
             "create:deployer" => Some(Self::Deployer),
+            "create:redstone_contact" => Some(Self::RedstoneContact),
             crate::mods::offroad::ROCK_CUTTING_WHEEL => Some(Self::RockCuttingWheel),
             _ => None,
         }
@@ -150,6 +154,7 @@ impl ActorKind {
             Self::FluidPsi => "create:portable_fluid_interface",
             Self::Roller => "create:mechanical_roller",
             Self::Deployer => "create:deployer",
+            Self::RedstoneContact => "create:redstone_contact",
             Self::RockCuttingWheel => crate::mods::offroad::ROCK_CUTTING_WHEEL,
         }
     }
@@ -162,7 +167,7 @@ impl ActorKind {
     fn active_offset(self, facing: BlockDirection) -> Vector3<f64> {
         let dir = facing.to_offset().to_f64();
         match self {
-            Self::Drill | Self::Saw => dir * 0.65,
+            Self::Drill | Self::Saw | Self::RedstoneContact => dir * 0.65,
             Self::Harvester | Self::Plough => dir * 0.45,
             Self::Psi | Self::FluidPsi => dir * 1.85,
             Self::Roller => dir * 0.45 + Vector3::new(0.0, -2.0, 0.0),
@@ -200,6 +205,8 @@ struct ActorState {
     /// Deployer held item & mode.
     held_item: ItemStack,
     deployer_punch: bool,
+    /// Redstone contact: last stationary contact powered (`lastContact`).
+    last_contact: Option<BlockPos>,
     /// Rock cutting wheel: the index its bearing knows it by (`Index`),
     /// once it has asked (`Initialized`).
     wheel_index: Option<usize>,
@@ -251,6 +258,7 @@ impl ActorState {
             filter,
             held_item,
             deployer_punch,
+            last_contact: None,
             wheel_index: None,
         }
     }
@@ -4426,6 +4434,9 @@ fn cancel_one_actor(world: &Arc<World>, actor: &mut ActorState) {
     if matches!(actor.kind, ActorKind::Psi | ActorKind::FluidPsi) {
         psi::cancel_actor(world, &mut actor.working_pos);
     }
+    if actor.kind == ActorKind::RedstoneContact {
+        deactivate_last_visited_contact(world, actor);
+    }
     actor.progress = 0;
     actor.ticks_until_next_progress = 0;
     actor.waiting_ticks = 0;
@@ -4523,6 +4534,7 @@ fn tick_one_actor(
         | ActorKind::Deployer
         | ActorKind::Psi
         | ActorKind::FluidPsi
+        | ActorKind::RedstoneContact
         | ActorKind::RockCuttingWheel => true,
         ActorKind::Saw | ActorKind::Harvester | ActorKind::Plough => {
             !is_vec_pointing_towards(actor.relative_motion, facing.opposite())
@@ -4533,6 +4545,14 @@ fn tick_one_actor(
         }
     };
     if !active {
+        return;
+    }
+
+    if actor.kind == ActorKind::RedstoneContact {
+        if new_pos_visited && !actor.stall {
+            visit_contact_actor(world, actor, grid_pos, facing, angle, axis);
+            actor.first_movement = false;
+        }
         return;
     }
 
@@ -4563,6 +4583,51 @@ fn tick_one_actor(
 
     if actor.kind != ActorKind::Harvester {
         tick_breaker(world, actor, storages, block_pos_containing(actor_pos));
+    }
+}
+
+/// `ContactMovementBehaviour.visitNewPosition`: powers a stationary redstone
+/// contact faced head-on and schedules deactivation of the previous one.
+fn visit_contact_actor(
+    world: &Arc<World>,
+    actor: &mut ActorState,
+    pos: BlockPos,
+    facing: BlockDirection,
+    angle: f32,
+    axis: Axis,
+) {
+    if actor.first_movement {
+        return;
+    }
+    deactivate_last_visited_contact(world, actor);
+    let (block, state) = world.get_block_and_state(&pos);
+    if block.name != super::elevator::REDSTONE_CONTACT
+        && block.name != super::elevator::ELEVATOR_CONTACT
+    {
+        return;
+    }
+    let world_facing = rotated_facing(facing, angle, axis);
+    if facing_of(state.id) != Some(world_facing.opposite()) {
+        return;
+    }
+    if block.name == super::elevator::REDSTONE_CONTACT
+        && let Some(next) = set_flag(block, state.id, "powered", true)
+    {
+        world.set_block_state(&pos, next, BlockFlags::NOTIFY_ALL);
+    }
+    actor.last_contact = Some(pos);
+}
+
+/// `ContactMovementBehaviour.deactivateLastVisitedContact`: schedules a 1-tick
+/// update on the previously visited redstone contact so it unpowers if nothing
+/// faces it anymore.
+fn deactivate_last_visited_contact(world: &Arc<World>, actor: &mut ActorState) {
+    let Some(last) = actor.last_contact.take() else {
+        return;
+    };
+    let block = world.get_block(&last);
+    if block.name == super::elevator::REDSTONE_CONTACT {
+        world.schedule_block_tick(block, last, 1, TickPriority::Normal);
     }
 }
 
@@ -5150,6 +5215,7 @@ fn can_break_actor(world: &Arc<World>, pos: &BlockPos, kind: ActorKind) -> Optio
         ActorKind::Harvester
         | ActorKind::Psi
         | ActorKind::FluidPsi
+        | ActorKind::RedstoneContact
         | ActorKind::RockCuttingWheel => {
             return None;
         }
@@ -5699,6 +5765,7 @@ fn apply_actor_nbt(actor: &mut ActorState, comp: &NbtCompound) {
         actor.progress = data.get_int("Progress").unwrap_or(0);
         actor.ticks_until_next_progress = data.get_int("TicksUntilNextProgress").unwrap_or(0);
         actor.stationary_timer = data.get_int("StationaryTimer").unwrap_or(0);
+        actor.last_contact = nbt_block_pos(data, "lastContact");
     }
 }
 
@@ -5811,6 +5878,9 @@ fn write_actors_list(actors: &[ActorState], blocks: &[ContraptionBlock]) -> NbtT
             data.put_int("BreakerId", actor.breaker_id);
             if let Some(breaking_pos) = actor.breaking_pos {
                 inventory::write_block_pos(&mut data, "BreakingPos", breaking_pos);
+            }
+            if let Some(last_contact) = actor.last_contact {
+                inventory::write_block_pos(&mut data, "lastContact", last_contact);
             }
             if actor.progress != 0 {
                 data.put_int("Progress", actor.progress);
@@ -5987,6 +6057,7 @@ fn is_colliding_with_world(
                 ActorKind::Psi
                 | ActorKind::FluidPsi
                 | ActorKind::Deployer
+                | ActorKind::RedstoneContact
                 | ActorKind::RockCuttingWheel => {}
             }
         }

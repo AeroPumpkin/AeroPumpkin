@@ -10,7 +10,7 @@
 //! `ScheduleEditPacket`) (Create 6.0.10, MIT licensed).
 
 use std::any::Any;
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 
@@ -24,8 +24,11 @@ use pumpkin_protocol::codec::var_int::VarInt;
 use pumpkin_protocol::java::client::play::CSetEntityMetadata;
 use pumpkin_protocol::ser::{NetworkReadExt, NetworkWriteExt};
 use pumpkin_util::GameMode;
+use pumpkin_util::math::get_section_cord;
 use pumpkin_util::math::position::BlockPos;
 use pumpkin_util::math::vector3::Vector3;
+use pumpkin_util::text::TextComponent;
+use pumpkin_util::text::color::RGBColor;
 use pumpkin_world::world::BlockFlags;
 use uuid::Uuid;
 
@@ -67,10 +70,31 @@ pub const RELOCATE_TRAIN: &str = "create:relocate_train";
 pub const CONFIGURE_SCHEDULE: &str = "create:configure_schedule";
 pub const TRAIN_MAP_REQUEST: &str = "create:train_map_request";
 
-/// `CTrains` default top speed (blocks/tick) and acceleration.
-const MAX_TRAIN_SPEED: f64 = 1.4;
-const TRAIN_ACCEL: f64 = 0.05;
+/// `CTrains` default top speed (28 b/s = 1.4 b/tick), turn speed (14 b/s = 0.7 b/tick),
+/// manual speed modifier (0.75), and acceleration (3 b/s^2 = 0.0075 b/tick^2).
+const MAX_TRAIN_SPEED: f64 = 28.0 / 20.0;
+const MAX_TURN_SPEED: f64 = 14.0 / 20.0;
+const MANUAL_SPEED_MODIFIER: f64 = 0.75;
+const TRAIN_ACCEL: f64 = 3.0 / 400.0;
+const WHEEL_POINT_SPACING: f64 = 2.0;
 const CONTROLS_TIMEOUT: i32 = 30;
+const HUD_SYNC_INTERVAL: i32 = 5;
+
+/// `TravellingPoint.SteerDirection`: manual switch steering via A/D keys.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SteerDirection {
+    #[default]
+    None,
+    Left,
+    Right,
+}
+
+/// How a `TravellingPoint` chooses its next edge when crossing a junction node.
+enum TrackSelector<'a> {
+    Steer(SteerDirection),
+    Follow { target_n1: i32, target_n2: i32 },
+    Path(&'a [(i32, i32)]),
+}
 
 /// One wheel axle point moving along a `TrackGraph` edge.
 #[derive(Debug, Clone)]
@@ -92,10 +116,33 @@ impl TravellingPoint {
         }
     }
 
-    /// Advances this point by `distance` along `graph` edges and updates `world_pos`.
-    pub fn travel(&mut self, graph: &graph::TrackGraph, distance: f64) -> f64 {
+    /// Updates `world_pos` from the current `(node1, node2, position)` with
+    /// Create's bogey vertical offset (`+1` upright, `-1` upside-down).
+    fn refresh_world_pos(&mut self, graph: &graph::TrackGraph, upside_down: bool) {
+        if let (Some(n1), Some(n2), Some(edge)) = (
+            graph.nodes.get(&self.node1),
+            graph.nodes.get(&self.node2),
+            graph.edges.get(&(self.node1, self.node2)),
+        ) {
+            let len = edge.length(n1, n2).max(1e-6);
+            let mut p = edge.position_at(n1, n2, (self.position / len).clamp(0.0, 1.0));
+            p.y += if upside_down { -1.0 } else { 1.0 };
+            self.world_pos = p;
+        }
+    }
+
+    /// Advances this point by `distance` along `graph` edges using `selector`
+    /// at junctions, respecting `TrackEdge.canTravelTo`. Returns the signed
+    /// distance actually travelled.
+    fn travel_with(
+        &mut self,
+        graph: &graph::TrackGraph,
+        distance: f64,
+        upside_down: bool,
+        selector: &TrackSelector<'_>,
+    ) -> f64 {
         let mut remaining = distance;
-        for _ in 0..8 {
+        for _ in 0..16 {
             if remaining.abs() < 1e-6 {
                 break;
             }
@@ -106,36 +153,32 @@ impl TravellingPoint {
             ) else {
                 break;
             };
-            let len = edge.length(n1, n2);
+            let len = edge.length(n1, n2).max(1e-6);
             let next_pos = self.position + remaining;
             if next_pos >= 0.0 && next_pos <= len {
                 self.position = next_pos;
-                self.world_pos = edge.position_at(n1, n2, self.position / len);
+                self.refresh_world_pos(graph, upside_down);
                 return distance;
             }
             if next_pos > len {
                 remaining = next_pos - len;
-                // Advance past node2 onto an outgoing edge other than back to node1.
-                let next_node = graph
-                    .neighbors_of(self.node2)
-                    .into_iter()
-                    .find(|&n| n != self.node1);
+                let options = graph.valid_next_nodes(self.node1, self.node2);
+                let next_node =
+                    pick_outgoing_node(graph, self.node1, self.node2, &options, selector, true);
                 if let Some(n3) = next_node {
                     self.node1 = self.node2;
                     self.node2 = n3;
                     self.position = 0.0;
                 } else {
                     self.position = len;
-                    self.world_pos = edge.position_at(n1, n2, 1.0);
+                    self.refresh_world_pos(graph, upside_down);
                     return distance - remaining;
                 }
             } else {
-                // Moving backwards past node1.
                 remaining = next_pos;
-                let prev_node = graph
-                    .neighbors_of(self.node1)
-                    .into_iter()
-                    .find(|&n| n != self.node2);
+                let options = graph.valid_prev_nodes(self.node1, self.node2);
+                let prev_node =
+                    pick_outgoing_node(graph, self.node2, self.node1, &options, selector, false);
                 if let Some(n0) = prev_node {
                     let prev_len = graph
                         .edges
@@ -149,13 +192,154 @@ impl TravellingPoint {
                     self.position = prev_len;
                 } else {
                     self.position = 0.0;
-                    self.world_pos = edge.position_at(n1, n2, 0.0);
+                    self.refresh_world_pos(graph, upside_down);
                     return distance - remaining;
                 }
             }
         }
-        distance
+        self.refresh_world_pos(graph, upside_down);
+        distance - remaining
     }
+
+    /// Advances this point by `distance` along `graph` edges using straight steering.
+    pub fn travel(&mut self, graph: &graph::TrackGraph, distance: f64) -> f64 {
+        self.travel_with(
+            graph,
+            distance,
+            false,
+            &TrackSelector::Steer(SteerDirection::None),
+        )
+    }
+}
+
+/// Picks the outgoing node from `via` (arriving from `from`) among valid
+/// `canTravelTo` candidates according to `selector`.
+fn pick_outgoing_node(
+    graph: &graph::TrackGraph,
+    from: i32,
+    via: i32,
+    options: &[i32],
+    selector: &TrackSelector<'_>,
+    forward: bool,
+) -> Option<i32> {
+    if options.is_empty() {
+        return None;
+    }
+    if options.len() == 1 {
+        return Some(options[0]);
+    }
+    match selector {
+        TrackSelector::Path(path) => {
+            for &opt in options {
+                let directed = (via, opt);
+                if path.contains(&directed) {
+                    return Some(opt);
+                }
+            }
+        }
+        TrackSelector::Follow {
+            target_n1,
+            target_n2,
+        } => {
+            let target_edge = if forward {
+                (*target_n1, *target_n2)
+            } else {
+                (*target_n2, *target_n1)
+            };
+            if let Some(chosen) = find_branch_toward(graph, via, options, target_edge) {
+                return Some(chosen);
+            }
+        }
+        TrackSelector::Steer(steer) => {
+            return pick_steered_node(graph, from, via, options, *steer);
+        }
+    }
+    pick_steered_node(graph, from, via, options, SteerDirection::None)
+}
+
+/// Short BFS matching `TravellingPoint.follow`: checks which branch leaving `via`
+/// reaches `target_edge` within 6 hops following `canTravelTo`.
+fn find_branch_toward(
+    graph: &graph::TrackGraph,
+    via: i32,
+    options: &[i32],
+    target_edge: (i32, i32),
+) -> Option<i32> {
+    for &opt in options {
+        if (via, opt) == target_edge {
+            return Some(opt);
+        }
+    }
+    let mut frontiers: Vec<(i32, Vec<(i32, i32)>, HashSet<(i32, i32)>)> = options
+        .iter()
+        .map(|&opt| {
+            let mut visited = HashSet::new();
+            visited.insert((via, opt));
+            (opt, vec![(via, opt)], visited)
+        })
+        .collect();
+    for _ in 0..6 {
+        for (root, frontier, visited) in &mut frontiers {
+            let mut next_frontier = Vec::new();
+            for &(u, v) in frontier.iter() {
+                for w in graph.valid_next_nodes(u, v) {
+                    if !visited.insert((v, w)) {
+                        continue;
+                    }
+                    if (v, w) == target_edge {
+                        return Some(*root);
+                    }
+                    next_frontier.push((v, w));
+                }
+            }
+            *frontier = next_frontier;
+        }
+    }
+    None
+}
+
+/// `TravellingPoint.steer`: picks the straightest (`None`), leftmost (`Left`),
+/// or rightmost (`Right`) outgoing edge relative to the incoming tangent.
+fn pick_steered_node(
+    graph: &graph::TrackGraph,
+    from: i32,
+    via: i32,
+    options: &[i32],
+    steer: SteerDirection,
+) -> Option<i32> {
+    let (Some(n_from), Some(n_via), Some(in_edge)) = (
+        graph.nodes.get(&from),
+        graph.nodes.get(&via),
+        graph.edges.get(&(from, via)),
+    ) else {
+        return options.first().copied();
+    };
+    let in_dir = in_edge.direction(n_from, n_via, false);
+    // Horizontal cross product (in_dir x out_dir).y: positive = turning left (CCW from above),
+    // negative = turning right (CW from above) in Minecraft's +X east / +Z south coords.
+    let mut best = options[0];
+    let mut best_score = f64::NEG_INFINITY;
+    for &opt in options {
+        let (Some(n_opt), Some(out_edge)) = (graph.nodes.get(&opt), graph.edges.get(&(via, opt)))
+        else {
+            continue;
+        };
+        let out_dir = out_edge.direction(n_via, n_opt, true);
+        let dot = in_dir.x * out_dir.x + in_dir.y * out_dir.y + in_dir.z * out_dir.z;
+        // Cross product Y in right-handed coords (+X east, +Y up, +Z south):
+        // out_dir to the left of in_dir has (in_dir.z * out_dir.x - in_dir.x * out_dir.z) > 0.
+        let left_cross = in_dir.z * out_dir.x - in_dir.x * out_dir.z;
+        let score = match steer {
+            SteerDirection::None => dot,
+            SteerDirection::Left => left_cross,
+            SteerDirection::Right => -left_cross,
+        };
+        if score > best_score {
+            best_score = score;
+            best = opt;
+        }
+    }
+    Some(best)
 }
 
 #[derive(Debug, Clone)]
@@ -201,7 +385,11 @@ impl Carriage {
 
     /// Encodes `CarriageSyncData` for synched entity data slot 12 (`create:carriage_data`).
     #[must_use]
-    pub fn encode_sync_data(&self, leading_carriage: bool) -> Vec<u8> {
+    pub fn encode_sync_data(
+        &self,
+        leading_carriage: bool,
+        distance_to_destination: f32,
+    ) -> Vec<u8> {
         let mut buf = Vec::with_capacity(64);
         let _ = buf.write_bool(leading_carriage);
         let Some(ref b1) = self.bogeys[0] else {
@@ -231,7 +419,7 @@ impl Carriage {
                 break;
             }
         }
-        let _ = buf.write_f32_be(0.0); // distanceToDestination
+        let _ = buf.write_f32_be(distance_to_destination);
         buf
     }
 
@@ -261,6 +449,33 @@ fn write_bogey_wire(buf: &mut Vec<u8>, b: &CarriageBogey) {
     let _ = buf.write_nbt(NbtTag::Compound(b.bogey_data.clone()));
 }
 
+/// Active station-approach navigation state (`Navigation`).
+#[derive(Debug, Clone, Default)]
+pub struct TrainNavigation {
+    pub destination: Option<Uuid>,
+    pub destination_name: String,
+    pub destination_behind: bool,
+    pub distance_to_destination: f64,
+    pub distance_started_at: f64,
+    pub path: Vec<(i32, i32)>,
+}
+
+impl TrainNavigation {
+    pub fn cancel(&mut self) {
+        self.destination = None;
+        self.destination_name.clear();
+        self.destination_behind = false;
+        self.distance_to_destination = 0.0;
+        self.distance_started_at = 0.0;
+        self.path.clear();
+    }
+
+    #[must_use]
+    pub const fn is_active(&self) -> bool {
+        self.destination.is_some()
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct Train {
     pub id: Uuid,
@@ -288,6 +503,9 @@ pub struct Train {
     pub occupied_observers_nbt: Option<Vec<NbtTag>>,
     pub migrating_points_nbt: Option<Vec<NbtTag>>,
     pub schedule: Option<NbtCompound>,
+    pub navigation: TrainNavigation,
+    pub manual_steer: SteerDirection,
+    pub sync_dirty: bool,
     pub sync_ticks: i32,
 }
 
@@ -331,6 +549,8 @@ struct ActiveControl {
     controls_pos: BlockPos,
     keys: HashSet<i32>,
     timeout: i32,
+    hud_cooldown: i32,
+    station_message: bool,
 }
 
 #[derive(Default)]
@@ -460,14 +680,58 @@ impl CarriageContraptionEntity {
         CSetEntityMetadata::new(VarInt(self.entity.entity_id), buf.into_boxed_slice())
     }
 
+    /// Builds a compact metadata packet carrying only slot 12 (`CARRIAGE_DATA`)
+    /// for periodic movement updates without re-sending `TRACK_GRAPH` or
+    /// `INITIAL_ORIENTATION`.
+    #[must_use]
+    pub fn build_carriage_data_packet(&self) -> Option<CSetEntityMetadata> {
+        let ser_id = mods::entity_data_serializer_wire_id(CARRIAGE_DATA_SERIALIZER)?;
+        let sync = self
+            .sync_data
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        if sync.is_empty() {
+            return None;
+        }
+        let mut buf = Vec::with_capacity(sync.len() + 8);
+        let _ = buf.write_u8(12);
+        let _ = buf.write_var_int(&VarInt(ser_id));
+        buf.extend_from_slice(&sync);
+        let _ = buf.write_u8(0xFF);
+        Some(CSetEntityMetadata::new(
+            VarInt(self.entity.entity_id),
+            buf.into_boxed_slice(),
+        ))
+    }
+
     pub fn broadcast_metadata(&self, world: &World) {
         let pkt = self.build_metadata_packet();
+        if let Some(tracked) = world
+            .entity_tracker
+            .get_tracked_entity(self.entity.entity_id)
+        {
+            tracked.send_to_tracking_players(&pkt, world);
+            return;
+        }
         for player in world.players.load().iter() {
             if let ClientPlatform::Java(client) = &*player.client
                 && let Ok(bytes) = client.serialize_packet(&pkt)
             {
                 client.try_enqueue_packet(bytes);
             }
+        }
+    }
+
+    pub fn send_carriage_data(&self, world: &World) {
+        let Some(pkt) = self.build_carriage_data_packet() else {
+            return;
+        };
+        if let Some(tracked) = world
+            .entity_tracker
+            .get_tracked_entity(self.entity.entity_id)
+        {
+            tracked.send_to_tracking_players(&pkt, world);
         }
     }
 
@@ -825,12 +1089,25 @@ pub fn assemble_from_station(
         .unwrap_or_default();
 
     let world_anchor = anchor.to_centered_f64();
+    let (leading, trailing) = {
+        let mut lead = TravellingPoint::new(node1, node2, 0.5, world_anchor);
+        let mut trail = TravellingPoint::new(node1, node2, 0.5, world_anchor);
+        let mgr = graph::railways()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(g) = mgr.graphs.get(&graph_id) {
+            let half = WHEEL_POINT_SPACING * 0.5;
+            lead.travel(g, half);
+            trail.travel(g, -half);
+        }
+        (lead, trail)
+    };
     let bogey = CarriageBogey {
         block_id: first_block.id.as_u16(),
         upside_down: false,
         bogey_data,
-        leading: TravellingPoint::new(node1, node2, 0.5, world_anchor),
-        trailing: TravellingPoint::new(node1, node2, 0.5, world_anchor),
+        leading,
+        trailing,
     };
 
     // Clear gathered blocks from the world (leaves tracks intact).
@@ -859,7 +1136,7 @@ pub fn assemble_from_station(
     };
 
     let spawn_nbt = build_carriage_spawn_nbt(train_id, 0, &carriage);
-    let sync_bytes = carriage.encode_sync_data(true);
+    let sync_bytes = carriage.encode_sync_data(true, 0.0);
 
     // Build & register Train, broadcast AddTrainPacket BEFORE spawning CarriageContraptionEntity!
     let mut train = Train {
@@ -888,6 +1165,9 @@ pub fn assemble_from_station(
         occupied_observers_nbt: None,
         migrating_points_nbt: None,
         schedule: None,
+        navigation: TrainNavigation::default(),
+        manual_steer: SteerDirection::None,
+        sync_dirty: false,
         sync_ticks: 0,
     };
 
@@ -1091,6 +1371,8 @@ pub fn try_handle_carriage_interact(player: &Player, entity_id: i32, local_pos: 
             controls_pos: local_pos,
             keys: HashSet::new(),
             timeout: CONTROLS_TIMEOUT,
+            hud_cooldown: 0,
+            station_message: false,
         },
     );
     drop(st);
@@ -1098,7 +1380,465 @@ pub fn try_handle_carriage_interact(player: &Player, entity_id: i32, local_pos: 
     true
 }
 
-/// Per-server-tick train movement, manual control timeout, and sync broadcast.
+/// Outbound prompt/HUD actions queued while holding `TRAINS` and `RAILWAYS` locks.
+enum DriverNotice {
+    Prompt {
+        player_id: Uuid,
+        text: TextComponent,
+        shadow: bool,
+    },
+    ClearPrompt {
+        player_id: Uuid,
+    },
+    Hud {
+        player_id: Uuid,
+        train_id: Uuid,
+        throttle: f64,
+        speed: f64,
+        fuel: i32,
+    },
+}
+
+/// Result of `find_nearest_approachable`.
+struct ApproachedStation {
+    station_id: Uuid,
+    name: String,
+    distance: f64,
+    behind: bool,
+    path: Vec<(i32, i32)>,
+}
+
+/// Encodes and sends `TrainPromptPacket` (`create:s_train_prompt`).
+fn send_train_prompt(player: &Player, text: &TextComponent, shadow: bool) {
+    let encoded = text.encode();
+    let mut buf = Vec::with_capacity(encoded.len() + 1);
+    buf.extend_from_slice(&encoded);
+    let _ = buf.write_bool(shadow);
+    send_custom_to_player(player, S_TRAIN_PROMPT, &buf);
+}
+
+fn mix_rgb(a: u32, b: u32, t: f32) -> RGBColor {
+    let t = t.clamp(0.0, 1.0);
+    let ar = ((a >> 16) & 0xFF) as f32;
+    let ag = ((a >> 8) & 0xFF) as f32;
+    let ab = (a & 0xFF) as f32;
+    let br = ((b >> 16) & 0xFF) as f32;
+    let bg = ((b >> 8) & 0xFF) as f32;
+    let bb = (b & 0xFF) as f32;
+    RGBColor::new(
+        (ar + (br - ar) * t).round() as u8,
+        (ag + (bg - ag) * t).round() as u8,
+        (ab + (bb - ab) * t).round() as u8,
+    )
+}
+
+/// `CarriageContraptionEntity.control` station-approach progress bar.
+fn build_approach_progress_prompt(distance_remaining: f64, distance_total: f64) -> TextComponent {
+    let ratio = if distance_total > 1e-6 {
+        distance_remaining / distance_total
+    } else {
+        0.0
+    };
+    let progress = ((1.0 - (1.0 - ratio) * (1.0 - ratio)).clamp(0.0, 1.0) * 30.0) as usize;
+    let done_bars = "|".repeat(30 - progress);
+    let rem_bars = "|".repeat(progress);
+    let gold: u32 = 16_761_412; // 0xFFC044
+    let green: u32 = 5_413_141; // 0x529955
+    let dark: u32 = 5_524_805; // 0x544D45
+    let done_color = mix_rgb(green, gold, progress as f32 / 30.0);
+    let rem_color = if progress == 0 {
+        RGBColor::new(
+            ((green >> 16) & 0xFF) as u8,
+            ((green >> 8) & 0xFF) as u8,
+            (green & 0xFF) as u8,
+        )
+    } else {
+        RGBColor::new(
+            ((dark >> 16) & 0xFF) as u8,
+            ((dark >> 8) & 0xFF) as u8,
+            (dark & 0xFF) as u8,
+        )
+    };
+    TextComponent::text(done_bars)
+        .color_rgb(done_color)
+        .add_child(TextComponent::text(rem_bars).color_rgb(rem_color))
+}
+
+fn station_name_in_graph(graph: &graph::TrackGraph, station_id: Uuid) -> String {
+    graph
+        .points
+        .get(&station_id)
+        .and_then(|pt| match &pt.data {
+            graph::EdgePointData::Station { name, .. } => Some(name.clone()),
+            _ => None,
+        })
+        .unwrap_or_else(|| "Track Station".to_owned())
+}
+
+fn leading_point(train: &Train) -> Option<&TravellingPoint> {
+    train.carriages.first()?.bogeys[0]
+        .as_ref()
+        .map(|b| &b.leading)
+}
+
+fn trailing_point(train: &Train) -> Option<&TravellingPoint> {
+    let last = train.carriages.last()?;
+    last.bogeys[1]
+        .as_ref()
+        .or(last.bogeys[0].as_ref())
+        .map(|b| &b.trailing)
+}
+
+fn train_on_turn(graph: &graph::TrackGraph, train: &Train) -> bool {
+    let lead_turn = leading_point(train)
+        .and_then(|p| graph.edges.get(&(p.node1, p.node2)))
+        .is_some_and(|e| e.turn.is_some());
+    let trail_turn = trailing_point(train)
+        .and_then(|p| graph.edges.get(&(p.node1, p.node2)))
+        .is_some_and(|e| e.turn.is_some());
+    lead_turn || trail_turn
+}
+
+/// `Navigation.findNearestApproachable`: Dijkstra search ahead of the train
+/// along `graph` edges respecting `canTravelTo` and station primary direction.
+fn find_nearest_approachable(
+    graph: &graph::TrackGraph,
+    train: &Train,
+    occupied_stations: &HashMap<Uuid, Uuid>,
+    forward: bool,
+) -> Option<ApproachedStation> {
+    let accel = TRAIN_ACCEL;
+    let min_dist = 0.75 * train.speed * train.speed / (2.0 * accel);
+    let max_dist = (1.5 * train.speed * train.speed / (2.0 * accel)).max(32.0);
+
+    let (start_n1, start_n2, start_pos) = if forward {
+        let pt = leading_point(train)?;
+        (pt.node1, pt.node2, pt.position)
+    } else {
+        let pt = trailing_point(train)?;
+        let n1 = graph.nodes.get(&pt.node1)?;
+        let n2 = graph.nodes.get(&pt.node2)?;
+        let len = graph.edges.get(&(pt.node1, pt.node2))?.length(n1, n2);
+        (pt.node2, pt.node1, (len - pt.position).max(0.0))
+    };
+
+    let start_edge = graph.edges.get(&(start_n1, start_n2))?;
+    let start_n1_ref = graph.nodes.get(&start_n1)?;
+    let start_n2_ref = graph.nodes.get(&start_n2)?;
+    let start_len = start_edge.length(start_n1_ref, start_n2_ref);
+
+    // Check stations on the current edge ahead of `start_pos` first.
+    let mut best: Option<ApproachedStation> = None;
+    check_edge_stations(
+        graph,
+        train.id,
+        occupied_stations,
+        (start_n1, start_n2),
+        -start_pos,
+        min_dist,
+        max_dist,
+        !forward,
+        &[(start_n1, start_n2)],
+        &mut best,
+    );
+
+    // Best-first search over subsequent edges up to `max_dist`.
+    let mut best_edge_dist: HashMap<(i32, i32), f64> = HashMap::new();
+    let mut queue: VecDeque<((i32, i32), f64, Vec<(i32, i32)>)> = VecDeque::new();
+    let rem_start = (start_len - start_pos).max(0.0);
+    best_edge_dist.insert((start_n1, start_n2), 0.0);
+    queue.push_back(((start_n1, start_n2), rem_start, vec![(start_n1, start_n2)]));
+
+    let mut iterations = 0usize;
+    while let Some(((u, v), dist_to_v, path)) = queue.pop_front() {
+        iterations += 1;
+        if iterations > 256 || dist_to_v > max_dist {
+            continue;
+        }
+        if let Some(ref found) = best
+            && dist_to_v >= found.distance
+        {
+            continue;
+        }
+        for w in graph.valid_next_nodes(u, v) {
+            let Some(next_edge) = graph.edges.get(&(v, w)) else {
+                continue;
+            };
+            let (Some(nv), Some(nw)) = (graph.nodes.get(&v), graph.nodes.get(&w)) else {
+                continue;
+            };
+            let next_len = next_edge.length(nv, nw);
+            if best_edge_dist
+                .get(&(v, w))
+                .is_some_and(|&prev| prev <= dist_to_v + 1e-4)
+            {
+                continue;
+            }
+            best_edge_dist.insert((v, w), dist_to_v);
+            let mut next_path = path.clone();
+            next_path.push((v, w));
+            check_edge_stations(
+                graph,
+                train.id,
+                occupied_stations,
+                (v, w),
+                dist_to_v,
+                min_dist,
+                max_dist,
+                !forward,
+                &next_path,
+                &mut best,
+            );
+            if dist_to_v + next_len <= max_dist {
+                queue.push_back(((v, w), dist_to_v + next_len, next_path));
+            }
+        }
+    }
+    best
+}
+
+#[expect(clippy::too_many_arguments)]
+fn check_edge_stations(
+    graph: &graph::TrackGraph,
+    train_id: Uuid,
+    occupied_stations: &HashMap<Uuid, Uuid>,
+    edge_key: (i32, i32),
+    base_dist: f64,
+    min_dist: f64,
+    max_dist: f64,
+    behind: bool,
+    path: &[(i32, i32)],
+    best: &mut Option<ApproachedStation>,
+) {
+    let Some(edge) = graph.edges.get(&edge_key) else {
+        return;
+    };
+    let (Some(n1), Some(n2)) = (graph.nodes.get(&edge_key.0), graph.nodes.get(&edge_key.1)) else {
+        return;
+    };
+    for &pid in &edge.edge_points {
+        let Some(pt) = graph.points.get(&pid) else {
+            continue;
+        };
+        let graph::EdgePointData::Station {
+            name, assembling, ..
+        } = &pt.data
+        else {
+            continue;
+        };
+        if *assembling {
+            continue;
+        }
+        // `GlobalStation.canApproachFrom`: only approachable from primary node `edge[0]`.
+        if pt.edge[0] != n1.loc || pt.edge[1] != n2.loc {
+            continue;
+        }
+        if occupied_stations
+            .get(&pid)
+            .is_some_and(|&other| other != train_id)
+        {
+            continue;
+        }
+        let dist = base_dist + pt.position;
+        if dist < min_dist.max(0.25) || dist > max_dist {
+            continue;
+        }
+        if best.as_ref().is_none_or(|cur| dist < cur.distance) {
+            *best = Some(ApproachedStation {
+                station_id: pid,
+                name: name.clone(),
+                distance: dist,
+                behind,
+                path: path.to_vec(),
+            });
+        }
+    }
+}
+
+/// `Train.approachTargetSpeed(float accelerationMod)`.
+fn approach_target_speed(train: &mut Train, accel_mod: f64) {
+    let target = train.target_speed;
+    if (target - train.speed).abs() < 1e-6 {
+        return;
+    }
+    let step = TRAIN_ACCEL * accel_mod;
+    if train.speed < target {
+        train.speed = (train.speed + step).min(target);
+    } else {
+        train.speed = (train.speed - step).max(target);
+    }
+}
+
+/// `Navigation.tick` speed profile for approaching a station cleanly.
+fn tick_train_navigation(graph: &graph::TrackGraph, train: &mut Train) {
+    if !train.navigation.is_active() {
+        return;
+    }
+    let dist = train.navigation.distance_to_destination;
+    let dir = if train.navigation.destination_behind {
+        -1.0
+    } else {
+        1.0
+    };
+    let max_speed = if train_on_turn(graph, train) {
+        MAX_TURN_SPEED
+    } else {
+        MAX_TRAIN_SPEED
+    };
+    if dist < 10.0 {
+        let cap = max_speed * (dist / 10.0).max(0.0);
+        let directed_speed = train.speed * dir;
+        if directed_speed > cap {
+            train.speed += (cap - train.speed.abs()) * 0.5 * dir;
+            return;
+        }
+    }
+    let braking = train.speed * train.speed / (2.0 * TRAIN_ACCEL);
+    let throttled = max_speed * train.throttle.clamp(1.0 / 18.0, 1.0);
+    train.target_speed = if dist > braking { throttled * dir } else { 0.0 };
+    approach_target_speed(train, 1.0);
+}
+
+/// Advances every bogey of every carriage in front-to-back (or back-to-front)
+/// order, keeping trailing wheel points on the exact branch taken by the point
+/// ahead of them and maintaining bogey wheelbase spacing. Returns the actual
+/// signed distance travelled by the lead wheel point.
+fn travel_train(graph: &graph::TrackGraph, train: &mut Train, distance: f64) -> f64 {
+    if distance.abs() < 1e-6 || train.carriages.is_empty() {
+        return 0.0;
+    }
+    let forward = distance > 0.0;
+    let lead_selector = if train.navigation.is_active() {
+        TrackSelector::Path(&train.navigation.path)
+    } else {
+        TrackSelector::Steer(train.manual_steer)
+    };
+
+    // Probe the travelable distance so a dead end stops the whole train cleanly
+    // without collapsing wheel spacing.
+    let step = clamp_train_travel_with(graph, &train.carriages, distance, &lead_selector);
+    if step.abs() < 1e-6 {
+        return 0.0;
+    }
+
+    let mut prev_edge: Option<(i32, i32)> = None;
+    let carriage_count = train.carriages.len();
+    for ci in 0..carriage_count {
+        let idx = if forward { ci } else { carriage_count - 1 - ci };
+        let carriage = &mut train.carriages[idx];
+        let two_bogeys = carriage.bogeys[1].is_some();
+        let bogey_order: [usize; 2] = if forward { [0, 1] } else { [1, 0] };
+
+        // Gentle wheelbase & bogey-spacing stress matching `Carriage.travel`.
+        let bogey_stress = if two_bogeys
+            && let (Some(b1), Some(b2)) = (&carriage.bogeys[0], &carriage.bogeys[1])
+        {
+            let p1 = (b1.leading.world_pos + b1.trailing.world_pos) * 0.5;
+            let p2 = (b2.leading.world_pos + b2.trailing.world_pos) * 0.5;
+            let actual =
+                ((p1.x - p2.x).powi(2) + (p1.y - p2.y).powi(2) + (p1.z - p2.z).powi(2)).sqrt();
+            (f64::from(carriage.bogey_spacing) - actual).clamp(-0.25, 0.25)
+        } else {
+            0.0
+        };
+
+        for bi in bogey_order {
+            let Some(ref mut bogey) = carriage.bogeys[bi] else {
+                continue;
+            };
+            let upside_down = bogey.upside_down;
+            let bogey_adj = if two_bogeys {
+                bogey_stress * if bi == 0 { 0.5 } else { -0.5 }
+            } else {
+                0.0
+            };
+            let wheel_dist = ((bogey.leading.world_pos.x - bogey.trailing.world_pos.x).powi(2)
+                + (bogey.leading.world_pos.y - bogey.trailing.world_pos.y).powi(2)
+                + (bogey.leading.world_pos.z - bogey.trailing.world_pos.z).powi(2))
+            .sqrt();
+            let wheel_stress = if wheel_dist > 0.1 {
+                (WHEEL_POINT_SPACING - wheel_dist).clamp(-0.25, 0.25)
+            } else {
+                0.0
+            };
+
+            if forward {
+                let sel_lead = match prev_edge {
+                    Some((tn1, tn2)) => TrackSelector::Follow {
+                        target_n1: tn1,
+                        target_n2: tn2,
+                    },
+                    None => match lead_selector {
+                        TrackSelector::Path(p) => TrackSelector::Path(p),
+                        TrackSelector::Steer(s) => TrackSelector::Steer(s),
+                        TrackSelector::Follow {
+                            target_n1,
+                            target_n2,
+                        } => TrackSelector::Follow {
+                            target_n1,
+                            target_n2,
+                        },
+                    },
+                };
+                bogey.leading.travel_with(
+                    graph,
+                    step + bogey_adj + wheel_stress * 0.5,
+                    upside_down,
+                    &sel_lead,
+                );
+                let follow_lead = TrackSelector::Follow {
+                    target_n1: bogey.leading.node1,
+                    target_n2: bogey.leading.node2,
+                };
+                bogey.trailing.travel_with(
+                    graph,
+                    step + bogey_adj - wheel_stress * 0.5,
+                    upside_down,
+                    &follow_lead,
+                );
+                prev_edge = Some((bogey.trailing.node1, bogey.trailing.node2));
+            } else {
+                let sel_trail = match prev_edge {
+                    Some((tn1, tn2)) => TrackSelector::Follow {
+                        target_n1: tn1,
+                        target_n2: tn2,
+                    },
+                    None => match lead_selector {
+                        TrackSelector::Path(p) => TrackSelector::Path(p),
+                        TrackSelector::Steer(s) => TrackSelector::Steer(s),
+                        TrackSelector::Follow {
+                            target_n1,
+                            target_n2,
+                        } => TrackSelector::Follow {
+                            target_n1,
+                            target_n2,
+                        },
+                    },
+                };
+                bogey.trailing.travel_with(
+                    graph,
+                    step + bogey_adj - wheel_stress * 0.5,
+                    upside_down,
+                    &sel_trail,
+                );
+                let follow_trail = TrackSelector::Follow {
+                    target_n1: bogey.trailing.node1,
+                    target_n2: bogey.trailing.node2,
+                };
+                bogey.leading.travel_with(
+                    graph,
+                    step + bogey_adj + wheel_stress * 0.5,
+                    upside_down,
+                    &follow_trail,
+                );
+                prev_edge = Some((bogey.leading.node1, bogey.leading.node2));
+            }
+        }
+    }
+    step
+}
+
+/// Per-server-tick train movement, manual control, station approach, and sync.
 #[expect(clippy::too_many_lines)]
 pub fn tick_all(server: &Server) {
     let worlds = server.worlds.load();
@@ -1113,14 +1853,47 @@ pub fn tick_all(server: &Server) {
         return;
     }
 
-    // Expire stale control sessions and collect target speeds from held keys.
+    // Reap stale carriage entity references (e.g. after chunk unload) so
+    // `Carriage.manageEntities` below respawns them cleanly instead of losing
+    // the train permanently.
+    let mut dead_eids: Vec<i32> = Vec::new();
+    let mut entities_snapshot: HashMap<i32, Arc<CarriageContraptionEntity>> = HashMap::new();
+    for (&eid, weak) in &st.entities {
+        if let Some(cce) = weak.upgrade()
+            && !cce.entity.is_removed()
+            && overworld.entity_tracker.has_entity_with_id(eid)
+        {
+            entities_snapshot.insert(eid, cce);
+        } else {
+            dead_eids.push(eid);
+        }
+    }
+    for eid in dead_eids {
+        st.entities.remove(&eid);
+        st.controls.remove(&eid);
+    }
+    for train in st.trains.values_mut() {
+        for carriage in &mut train.carriages {
+            if let Some(eid) = carriage.entity_id
+                && !entities_snapshot.contains_key(&eid)
+            {
+                carriage.entity_id = None;
+            }
+        }
+    }
+
+    // Expire stale control sessions and snapshot active manual inputs.
+    struct ManualInput {
+        player_id: Uuid,
+        entity_id: i32,
+        accel_dir: i32,
+        steer_dir: i32,
+        inverted: bool,
+        space: bool,
+        send_hud: bool,
+    }
     let mut expired: Vec<(i32, Uuid)> = Vec::new();
-    let mut manual_accel: HashMap<Uuid, (f64, bool)> = HashMap::new();
-    let entities_snapshot: HashMap<i32, Arc<CarriageContraptionEntity>> = st
-        .entities
-        .iter()
-        .filter_map(|(&id, w)| Some((id, w.upgrade()?)))
-        .collect();
+    let mut manual_inputs: HashMap<Uuid, ManualInput> = HashMap::new();
 
     for (&eid, ctrl) in &mut st.controls {
         ctrl.timeout -= 1;
@@ -1128,21 +1901,34 @@ pub fn tick_all(server: &Server) {
             expired.push((eid, ctrl.player_id));
             continue;
         }
-        if let Some(cce) = entities_snapshot.get(&eid) {
-            let fwd = ctrl.keys.contains(&0);
-            let back = ctrl.keys.contains(&1);
-            let mut accel = if fwd && !back {
-                1.0
-            } else if back && !fwd {
-                -0.25
-            } else {
-                0.0
-            };
-            if cce.is_controls_inverted(ctrl.controls_pos) {
-                accel = -accel;
-            }
-            manual_accel.insert(cce.train_id, (accel, ctrl.keys.contains(&4)));
+        let Some(cce) = entities_snapshot.get(&eid) else {
+            expired.push((eid, ctrl.player_id));
+            continue;
+        };
+        let inverted = cce.is_controls_inverted(ctrl.controls_pos);
+        let mut accel_dir = i32::from(ctrl.keys.contains(&0)) - i32::from(ctrl.keys.contains(&1));
+        let mut steer_dir = i32::from(ctrl.keys.contains(&2)) - i32::from(ctrl.keys.contains(&3));
+        if inverted {
+            accel_dir = -accel_dir;
+            steer_dir = -steer_dir;
         }
+        ctrl.hud_cooldown -= 1;
+        let send_hud = ctrl.hud_cooldown <= 0;
+        if send_hud {
+            ctrl.hud_cooldown = HUD_SYNC_INTERVAL;
+        }
+        manual_inputs.insert(
+            cce.train_id,
+            ManualInput {
+                player_id: ctrl.player_id,
+                entity_id: eid,
+                accel_dir,
+                steer_dir,
+                inverted,
+                space: ctrl.keys.contains(&4),
+                send_hud,
+            },
+        );
     }
     for (eid, uid) in expired {
         st.controls.remove(&eid);
@@ -1154,19 +1940,34 @@ pub fn tick_all(server: &Server) {
         }
     }
 
-    // Advance every train along its TrackGraph and lazily spawn carriage entities
-    // for loaded trains once their chunk is loaded (matching `Carriage.manageEntities`).
+    let occupied_stations: HashMap<Uuid, Uuid> = st
+        .trains
+        .values()
+        .filter_map(|t| Some((t.station_id?, t.id)))
+        .collect();
+
     let mgr = graph::railways()
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let mut hud_updates: Vec<(Uuid, f64, f64, i32)> = Vec::new();
-    let mut meta_updates: Vec<(Arc<CarriageContraptionEntity>, Vector3<f64>, Vec<u8>)> = Vec::new();
+    let mut notices: Vec<DriverNotice> = Vec::new();
+    let mut pos_updates: Vec<(Arc<CarriageContraptionEntity>, Vector3<f64>)> = Vec::new();
+    let mut sync_updates: Vec<(Arc<CarriageContraptionEntity>, Vec<u8>)> = Vec::new();
     let mut to_spawn: Vec<(Uuid, usize, Arc<CarriageContraptionEntity>)> = Vec::new();
+    let mut station_msg_updates: Vec<(i32, bool)> = Vec::new();
     let cce_type = EntityType::from_name(CARRIAGE_CONTRAPTION_ENTITY);
 
+    // Take station_message state per controlled entity so we can update it cleanly.
+    let mut station_msgs: HashMap<i32, bool> = st
+        .controls
+        .iter()
+        .map(|(&eid, c)| (eid, c.station_message))
+        .collect();
+
     for train in st.trains.values_mut() {
+        // Lazily spawn carriage entities whenever their chunk is loaded.
         if let Some(etype) = cce_type {
             let carriage_count = train.carriages.len();
+            let dist_dest = train.navigation.distance_to_destination as f32;
             for (idx, carriage) in train.carriages.iter_mut().enumerate() {
                 if carriage.entity_id.is_some() || carriage.blocks.is_empty() {
                     continue;
@@ -1183,7 +1984,7 @@ pub fn tick_all(server: &Server) {
                 let leading = (train.speed >= 0.0 && idx == 0)
                     || (train.speed < 0.0 && idx + 1 == carriage_count);
                 let spawn_nbt = build_carriage_spawn_nbt(train.id, idx as i32, carriage);
-                let sync_bytes = carriage.encode_sync_data(leading);
+                let sync_bytes = carriage.encode_sync_data(leading, dist_dest);
                 let base_entity = Entity::new(overworld.clone(), wp, etype);
                 let eid = base_entity.entity_id;
                 let controls_facings = extract_controls_facings(&carriage.blocks);
@@ -1204,65 +2005,244 @@ pub fn tick_all(server: &Server) {
                 to_spawn.push((train.id, idx, cce));
             }
         }
-        if let Some(&(accel, _brake)) = manual_accel.get(&train.id) {
-            let cap = MAX_TRAIN_SPEED * train.throttle.clamp(1.0 / 18.0, 1.0);
-            train.target_speed = accel * cap;
-            if accel.abs() > 0.0 {
-                train.station_id = None;
+
+        let graph_opt = mgr.graphs.get(&train.graph_id);
+        let mut handled_by_navigation = false;
+
+        if let Some(input) = manual_inputs.get(&train.id) {
+            if input.send_hud {
+                notices.push(DriverNotice::Hud {
+                    player_id: input.player_id,
+                    train_id: train.id,
+                    throttle: train.throttle,
+                    speed: train.speed,
+                    fuel: train.fuel,
+                });
             }
-        } else {
-            train.target_speed = 0.0;
-        }
+            let current_station = train.station_id;
+            if let Some(sid) = current_station {
+                let sname = graph_opt
+                    .map(|g| station_name_in_graph(g, sid))
+                    .unwrap_or_else(|| "Track Station".to_owned());
+                if input.space {
+                    notices.push(DriverNotice::Prompt {
+                        player_id: input.player_id,
+                        text: TextComponent::translate(
+                            "create.train.arrived_at",
+                            [
+                                TextComponent::text(sname)
+                                    .color_rgb(RGBColor::new(0x52, 0x99, 0x55)),
+                            ],
+                        ),
+                        shadow: false,
+                    });
+                    handled_by_navigation = true;
+                } else if input.accel_dir != 0 {
+                    train.station_id = None;
+                    station_msgs.insert(input.entity_id, false);
+                    station_msg_updates.push((input.entity_id, false));
+                    notices.push(DriverNotice::Prompt {
+                        player_id: input.player_id,
+                        text: TextComponent::translate(
+                            "create.train.departing_from",
+                            [
+                                TextComponent::text(sname)
+                                    .color_rgb(RGBColor::new(0xFF, 0xC0, 0x44)),
+                            ],
+                        ),
+                        shadow: false,
+                    });
+                }
+            }
 
-        // Smooth acceleration / braking.
-        if (train.speed - train.target_speed).abs() <= TRAIN_ACCEL {
-            train.speed = train.target_speed;
-        } else if train.speed < train.target_speed {
-            train.speed += TRAIN_ACCEL;
-        } else {
-            train.speed -= TRAIN_ACCEL;
-        }
-
-        if train.speed.abs() > 1e-5
-            && let Some(g) = mgr.graphs.get(&train.graph_id)
-        {
-            let step = clamp_train_travel(g, &train.carriages, train.speed);
-            if step.abs() > 1e-6 {
-                for carriage in &mut train.carriages {
-                    if let Some(ref mut b1) = carriage.bogeys[0] {
-                        b1.leading.travel(g, step);
-                        b1.trailing.travel(g, step);
+            if !handled_by_navigation && train.station_id.is_none() {
+                if train.navigation.is_active() {
+                    if !input.space {
+                        train.navigation.cancel();
+                    } else {
+                        notices.push(DriverNotice::Prompt {
+                            player_id: input.player_id,
+                            text: build_approach_progress_prompt(
+                                train.navigation.distance_to_destination,
+                                train.navigation.distance_started_at,
+                            ),
+                            shadow: true,
+                        });
+                        if let Some(g) = graph_opt {
+                            tick_train_navigation(g, train);
+                        }
+                        handled_by_navigation = true;
                     }
-                    if let Some(ref mut b2) = carriage.bogeys[1] {
-                        b2.leading.travel(g, step);
-                        b2.trailing.travel(g, step);
+                } else if let Some(g) = graph_opt {
+                    let dir_probe = if input.accel_dir != 0 {
+                        f64::from(input.accel_dir)
+                    } else {
+                        train.speed
+                    };
+                    let search_forward = !train.double_ended
+                        || if dir_probe != 0.0 {
+                            dir_probe > 0.0
+                        } else {
+                            !input.inverted
+                        };
+                    if let Some(found) =
+                        find_nearest_approachable(g, train, &occupied_stations, search_forward)
+                    {
+                        if input.space {
+                            train.navigation = TrainNavigation {
+                                destination: Some(found.station_id),
+                                destination_name: found.name,
+                                destination_behind: found.behind,
+                                distance_to_destination: found.distance,
+                                distance_started_at: found.distance,
+                                path: found.path,
+                            };
+                            notices.push(DriverNotice::Prompt {
+                                player_id: input.player_id,
+                                text: build_approach_progress_prompt(
+                                    train.navigation.distance_to_destination,
+                                    train.navigation.distance_started_at,
+                                ),
+                                shadow: true,
+                            });
+                            tick_train_navigation(g, train);
+                            handled_by_navigation = true;
+                        } else {
+                            notices.push(DriverNotice::Prompt {
+                                player_id: input.player_id,
+                                text: TextComponent::translate(
+                                    "create.contraption.controls.approach_station",
+                                    [
+                                        TextComponent::keybind("key.jump"),
+                                        TextComponent::text(found.name),
+                                    ],
+                                ),
+                                shadow: false,
+                            });
+                            station_msgs.insert(input.entity_id, true);
+                            station_msg_updates.push((input.entity_id, true));
+                        }
+                    } else if station_msgs.get(&input.entity_id).copied().unwrap_or(false) {
+                        station_msgs.insert(input.entity_id, false);
+                        station_msg_updates.push((input.entity_id, false));
+                        notices.push(DriverNotice::ClearPrompt {
+                            player_id: input.player_id,
+                        });
                     }
                 }
             }
-            if (step - train.speed).abs() > 1e-4 {
+
+            if !handled_by_navigation {
+                train.manual_steer = if input.steer_dir < 0 {
+                    SteerDirection::Right
+                } else if input.steer_dir > 0 {
+                    SteerDirection::Left
+                } else {
+                    SteerDirection::None
+                };
+                let mut max_speed = MAX_TRAIN_SPEED * MANUAL_SPEED_MODIFIER;
+                let throttled = max_speed * train.throttle.clamp(1.0 / 18.0, 1.0);
+                if let Some(g) = graph_opt
+                    && train_on_turn(g, train)
+                {
+                    max_speed = MAX_TURN_SPEED;
+                }
+                let moving_backwards_for_driver = input.inverted ^ (input.accel_dir < 0);
+                if moving_backwards_for_driver {
+                    max_speed /= 4.0;
+                }
+                train.target_speed = max_speed.min(throttled) * f64::from(input.accel_dir);
+                let reversing = (f64::from(input.accel_dir).signum() - train.speed.signum()).abs()
+                    > 1.5
+                    && input.accel_dir != 0
+                    && train.speed.abs() > 1e-5;
+                approach_target_speed(train, if reversing { 2.0 } else { 1.0 });
+            }
+        } else {
+            if train.navigation.is_active() {
+                train.navigation.cancel();
+            }
+            train.manual_steer = SteerDirection::None;
+            train.target_speed = 0.0;
+            approach_target_speed(train, 1.0);
+        }
+
+        // Advance along the track graph.
+        if train.speed.abs() > 1e-5
+            && let Some(g) = graph_opt
+        {
+            let mut desired = train.speed;
+            if train.navigation.is_active() {
+                let rem = train.navigation.distance_to_destination.max(0.0);
+                if desired.abs() >= rem {
+                    desired = rem * desired.signum();
+                }
+            }
+            let moved = travel_train(g, train, desired);
+            if moved.abs() > 1e-6 {
+                train.sync_dirty = true;
+                for carriage in &train.carriages {
+                    if let Some(eid) = carriage.entity_id
+                        && let Some(cce) = entities_snapshot.get(&eid)
+                    {
+                        pos_updates.push((Arc::clone(cce), carriage.world_pos()));
+                    }
+                }
+            }
+            if train.navigation.is_active() {
+                train.navigation.distance_to_destination =
+                    (train.navigation.distance_to_destination - moved.abs()).max(0.0);
+                if train.navigation.distance_to_destination <= 0.1 || moved.abs() < 1e-6 {
+                    let arrived_id = train.navigation.destination;
+                    let arrived_name = train.navigation.destination_name.clone();
+                    train.navigation.cancel();
+                    train.speed = 0.0;
+                    train.target_speed = 0.0;
+                    train.station_id = arrived_id;
+                    train.sync_dirty = true;
+                    if let Some(input) = manual_inputs.get(&train.id) {
+                        notices.push(DriverNotice::Prompt {
+                            player_id: input.player_id,
+                            text: TextComponent::translate(
+                                "create.train.arrived_at",
+                                [TextComponent::text(arrived_name)
+                                    .color_rgb(RGBColor::new(0x52, 0x99, 0x55))],
+                            ),
+                            shadow: false,
+                        });
+                    }
+                }
+            } else if (moved - desired).abs() > 1e-4 {
                 train.speed = 0.0;
             }
         }
 
+        // Sync `CARRIAGE_DATA` every 3 ticks (`EntityType.updateInterval() == 3`)
+        // only when wheel positions changed.
         train.sync_ticks += 1;
         if train.sync_ticks >= 3 {
             train.sync_ticks = 0;
-            for (idx, carriage) in train.carriages.iter().enumerate() {
-                if let Some(eid) = carriage.entity_id
-                    && let Some(cce) = entities_snapshot.get(&eid)
-                {
-                    let leading = (train.speed >= 0.0 && idx == 0)
-                        || (train.speed < 0.0 && idx + 1 == train.carriages.len());
-                    meta_updates.push((
-                        Arc::clone(cce),
-                        carriage.world_pos(),
-                        carriage.encode_sync_data(leading),
-                    ));
+            if train.sync_dirty {
+                train.sync_dirty = false;
+                let dist_dest = train.navigation.distance_to_destination as f32;
+                for (idx, carriage) in train.carriages.iter().enumerate() {
+                    if let Some(eid) = carriage.entity_id
+                        && let Some(cce) = entities_snapshot.get(&eid)
+                    {
+                        let leading = (train.speed >= 0.0 && idx == 0)
+                            || (train.speed < 0.0 && idx + 1 == train.carriages.len());
+                        sync_updates.push((
+                            Arc::clone(cce),
+                            carriage.encode_sync_data(leading, dist_dest),
+                        ));
+                    }
                 }
             }
-            if manual_accel.contains_key(&train.id) {
-                hud_updates.push((train.id, train.throttle, train.speed, train.fuel));
-            }
+        }
+    }
+    for (eid, flag) in station_msg_updates {
+        if let Some(ctrl) = st.controls.get_mut(&eid) {
+            ctrl.station_message = flag;
         }
     }
     for (_, _, cce) in &to_spawn {
@@ -1276,19 +2256,63 @@ pub fn tick_all(server: &Server) {
         overworld.spawn_entity(Arc::clone(&cce) as Arc<dyn EntityBase>);
         cce.broadcast_metadata(overworld);
     }
-    for (cce, pos, sync_bytes) in meta_updates {
+    for (cce, pos) in pos_updates {
+        let old_pos = cce.entity.pos.load();
         cce.entity.set_pos(pos);
-        cce.update_sync_data(sync_bytes);
-        cce.broadcast_metadata(overworld);
+        let old_sec = Vector3::new(
+            get_section_cord(old_pos.x.floor() as i32),
+            get_section_cord(old_pos.y.floor() as i32),
+            get_section_cord(old_pos.z.floor() as i32),
+        );
+        let new_sec = Vector3::new(
+            get_section_cord(pos.x.floor() as i32),
+            get_section_cord(pos.y.floor() as i32),
+            get_section_cord(pos.z.floor() as i32),
+        );
+        if old_sec != new_sec {
+            overworld
+                .entity_tracker
+                .update_entity_position(cce.as_ref(), overworld);
+        }
     }
-    for (tid, throttle, speed, fuel) in hud_updates {
-        let mut buf = Vec::with_capacity(38);
-        write_uuid_wire(&mut buf, tid);
-        let _ = buf.write_bool(true);
-        let _ = buf.write_f64_be(throttle);
-        let _ = buf.write_f64_be(speed);
-        let _ = buf.write_var_int(&VarInt(fuel));
-        broadcast_custom(overworld, S_TRAIN_HUD, &buf);
+    for (cce, sync_bytes) in sync_updates {
+        cce.update_sync_data(sync_bytes);
+        cce.send_carriage_data(overworld);
+    }
+    for notice in notices {
+        match notice {
+            DriverNotice::Prompt {
+                player_id,
+                text,
+                shadow,
+            } => {
+                if let Some(player) = overworld.get_player_by_uuid(player_id) {
+                    send_train_prompt(&player, &text, shadow);
+                }
+            }
+            DriverNotice::ClearPrompt { player_id } => {
+                if let Some(player) = overworld.get_player_by_uuid(player_id) {
+                    player.send_system_message_raw(&TextComponent::text(""), true);
+                }
+            }
+            DriverNotice::Hud {
+                player_id,
+                train_id,
+                throttle,
+                speed,
+                fuel,
+            } => {
+                if let Some(player) = overworld.get_player_by_uuid(player_id) {
+                    let mut buf = Vec::with_capacity(38);
+                    write_uuid_wire(&mut buf, train_id);
+                    let _ = buf.write_bool(true);
+                    let _ = buf.write_f64_be(throttle);
+                    let _ = buf.write_f64_be(speed);
+                    let _ = buf.write_var_int(&VarInt(fuel));
+                    send_custom_to_player(&player, S_TRAIN_HUD, &buf);
+                }
+            }
+        }
     }
 }
 
@@ -1349,6 +2373,8 @@ pub fn handle_controls_input(player: &Player, mut data: &[u8]) {
             controls_pos,
             keys: HashSet::new(),
             timeout: CONTROLS_TIMEOUT,
+            hud_cooldown: 0,
+            station_message: false,
         });
     if entry.player_id != player.gameprofile.id {
         return;
@@ -1423,7 +2449,7 @@ pub fn handle_relocate_train(player: &Player, mut data: &[u8]) {
     let Some((gid, e0, e1)) = edge else {
         return;
     };
-    let (n1, n2) = {
+    let (n1, n2, lead, trail) = {
         let mgr = graph::railways()
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -1433,19 +2459,29 @@ pub fn handle_relocate_train(player: &Player, mut data: &[u8]) {
         let (Some(&a), Some(&b)) = (g.nodes_by_loc.get(&e0), g.nodes_by_loc.get(&e1)) else {
             return;
         };
-        (a, b)
+        let wp = target_pos.up().to_centered_f64();
+        let mut lead = TravellingPoint::new(a, b, 0.5, wp);
+        let mut trail = TravellingPoint::new(a, b, 0.5, wp);
+        let half = WHEEL_POINT_SPACING * 0.5;
+        lead.travel(g, half);
+        trail.travel(g, -half);
+        (a, b, lead, trail)
     };
+    let _ = (n1, n2);
     let mut st = store()
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     if let Some(t) = st.trains.get_mut(&train_id) {
         t.graph_id = gid;
         t.derailed = false;
-        let wp = target_pos.to_centered_f64();
+        t.navigation.cancel();
+        t.speed = 0.0;
+        t.target_speed = 0.0;
+        t.sync_dirty = true;
         for c in &mut t.carriages {
             if let Some(ref mut b) = c.bogeys[0] {
-                b.leading = TravellingPoint::new(n1, n2, 0.5, wp);
-                b.trailing = TravellingPoint::new(n1, n2, 0.5, wp);
+                b.leading = lead.clone();
+                b.trailing = trail.clone();
             }
         }
     }
@@ -1489,14 +2525,19 @@ fn extract_controls_facings(
 
 /// Clamps `distance` to the shortest travelable step across every wheel point so
 /// bogeys never collapse together at a dead-end track.
-fn clamp_train_travel(graph: &graph::TrackGraph, carriages: &[Carriage], distance: f64) -> f64 {
+fn clamp_train_travel_with(
+    graph: &graph::TrackGraph,
+    carriages: &[Carriage],
+    distance: f64,
+    selector: &TrackSelector<'_>,
+) -> f64 {
     let mut allowed = distance.abs();
     let sign = distance.signum();
     for carriage in carriages {
         for bogey in carriage.bogeys.iter().flatten() {
             for pt in [&bogey.leading, &bogey.trailing] {
                 let mut probe = pt.clone();
-                let moved = probe.travel(graph, distance);
+                let moved = probe.travel_with(graph, distance, bogey.upside_down, selector);
                 allowed = allowed.min(moved.abs());
             }
         }
@@ -1998,6 +3039,9 @@ pub(super) fn load_trains_nbt(list: &[NbtTag], palette: &DimensionPalette) {
                 occupied_observers_nbt: c.get_list("OccupiedObservers").map(<[NbtTag]>::to_vec),
                 migrating_points_nbt: c.get_list("MigratingPoints").map(<[NbtTag]>::to_vec),
                 schedule: None,
+                navigation: TrainNavigation::default(),
+                manual_steer: SteerDirection::None,
+                sync_dirty: false,
                 sync_ticks: 0,
             },
         );
@@ -2040,7 +3084,7 @@ mod tests {
             passengers_nbt: None,
             entity_positioning_nbt: None,
         };
-        let bytes = carriage.encode_sync_data(true);
+        let bytes = carriage.encode_sync_data(true, 0.0);
         // leading(1) + fallback(0) + 2*(isNull(0)+i32(10)+i32(11)+f32(2.5)) + isNull(1) + f32(0.0)
         // = 2 + 2*13 + 1 + 4 = 33 bytes
         assert_eq!(bytes.len(), 33);
@@ -2149,5 +3193,142 @@ mod tests {
             .and_then(|b| b.get_list("BlockList"))
             .expect("BlockList");
         assert_eq!(blks.len(), 1);
+    }
+
+    #[test]
+    fn travelling_point_rejects_sharp_crossings_and_finds_approachable_station() {
+        let mut g = graph::TrackGraph::new(1);
+        let a = graph::TrackNodeLocation::from_world_pos(
+            Vector3::new(0.5, 64.0, 0.5),
+            "minecraft:overworld",
+        );
+        let b = graph::TrackNodeLocation::from_world_pos(
+            Vector3::new(10.5, 64.0, 0.5),
+            "minecraft:overworld",
+        );
+        let c = graph::TrackNodeLocation::from_world_pos(
+            Vector3::new(25.5, 64.0, 0.5),
+            "minecraft:overworld",
+        );
+        let perp = graph::TrackNodeLocation::from_world_pos(
+            Vector3::new(10.5, 64.0, 10.5),
+            "minecraft:overworld",
+        );
+        let na = g.get_or_add_node(a.clone(), Vector3::new(0.0, 1.0, 0.0));
+        let nb = g.get_or_add_node(b.clone(), Vector3::new(0.0, 1.0, 0.0));
+        let nc = g.get_or_add_node(c.clone(), Vector3::new(0.0, 1.0, 0.0));
+        let np = g.get_or_add_node(perp, Vector3::new(0.0, 1.0, 0.0));
+        g.connect(na, nb, "create:andesite", None);
+        g.connect(nb, nc, "create:andesite", None);
+        // 90-degree crossing at nb must NOT be travelled onto from (na -> nb).
+        g.connect(nb, np, "create:andesite", None);
+
+        assert_eq!(g.valid_next_nodes(na, nb), vec![nc]);
+
+        // Station facing forward (nb -> nc) at offset 5.0 (total 12.0 ahead of lead pos 3.0).
+        let fwd_station = Uuid::new_v4();
+        g.add_point(graph::TrackEdgePoint {
+            id: fwd_station,
+            edge: [b.clone(), c.clone()],
+            position: 5.0,
+            data: graph::EdgePointData::Station {
+                name: "Central".to_owned(),
+                assembling: false,
+                be_pos: BlockPos::new(15, 64, 2),
+                be_dim: "minecraft:overworld".to_owned(),
+                ports: HashMap::new(),
+            },
+        });
+        // Reverse-facing station (nc -> nb) closer than Central must be ignored going forward.
+        let rev_station = Uuid::new_v4();
+        g.add_point(graph::TrackEdgePoint {
+            id: rev_station,
+            edge: [c, b],
+            position: 2.0,
+            data: graph::EdgePointData::Station {
+                name: "WrongWay".to_owned(),
+                assembling: false,
+                be_pos: BlockPos::new(12, 64, -2),
+                be_dim: "minecraft:overworld".to_owned(),
+                ports: HashMap::new(),
+            },
+        });
+
+        let bogey = CarriageBogey {
+            block_id: 0,
+            upside_down: false,
+            bogey_data: NbtCompound::new(),
+            leading: TravellingPoint::new(na, nb, 3.0, Vector3::new(3.5, 65.0, 0.5)),
+            trailing: TravellingPoint::new(na, nb, 1.0, Vector3::new(1.5, 65.0, 0.5)),
+        };
+        let train = Train {
+            id: Uuid::new_v4(),
+            owner: None,
+            graph_id: g.id,
+            carriages: vec![Carriage {
+                bogeys: [Some(bogey), None],
+                bogey_spacing: 0,
+                blocks: Vec::new(),
+                controls_locals: Vec::new(),
+                seats: Vec::new(),
+                assembly_direction: BlockDirection::East,
+                orientation: BlockDirection::South,
+                anchor: BlockPos::new(2, 65, 0),
+                entity_id: None,
+                front_conductor: false,
+                back_conductor: false,
+                stalled: false,
+                passengers_nbt: None,
+                entity_positioning_nbt: None,
+            }],
+            carriage_spacing: Vec::new(),
+            double_ended: false,
+            speed: 0.0,
+            target_speed: 0.0,
+            throttle: 1.0,
+            fuel: 0,
+            name: "Test".to_owned(),
+            icon: "create:traditional".to_owned(),
+            map_color: 0,
+            station_id: None,
+            backwards: false,
+            derailed: false,
+            update_signals: false,
+            speed_before_stall: None,
+            runtime_nbt: None,
+            navigation_nbt: None,
+            signal_blocks_nbt: None,
+            reserved_signal_blocks_nbt: None,
+            occupied_observers_nbt: None,
+            migrating_points_nbt: None,
+            schedule: None,
+            navigation: TrainNavigation::default(),
+            manual_steer: SteerDirection::None,
+            sync_dirty: false,
+            sync_ticks: 0,
+        };
+
+        let found = find_nearest_approachable(&g, &train, &HashMap::new(), true)
+            .expect("should find forward station");
+        assert_eq!(found.station_id, fwd_station);
+        assert_eq!(found.name, "Central");
+        assert!((found.distance - 12.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn bezier_quarter_circle_handle_matches_create() {
+        // 90-degree turn of radius 10: handle = (4/3) * tan(pi/8) * 10 ~= 5.5228475.
+        let bez = graph::BezierConnection {
+            be_positions: [BlockPos::new(0, 64, 0), BlockPos::new(10, 64, 10)],
+            starts: [Vector3::new(0.0, 64.0, 0.0), Vector3::new(10.0, 64.0, 10.0)],
+            axes: [Vector3::new(1.0, 0.0, 0.0), Vector3::new(0.0, 0.0, -1.0)],
+            normals: [Vector3::new(0.0, 1.0, 0.0), Vector3::new(0.0, 1.0, 0.0)],
+            primary: true,
+            has_girder: false,
+            material: "create:andesite".to_owned(),
+            smoothing: None,
+        };
+        let expected = (4.0 / 3.0) * (std::f64::consts::PI / 8.0).tan() * 10.0;
+        assert!((bez.handle_length() - expected).abs() < 1e-4);
     }
 }
