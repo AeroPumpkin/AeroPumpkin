@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use crate::server::Server;
 
 /// Filename used to persist the telemetry identity key across restarts.
-pub const IDENTITY_KEY_PATH: &str = ".pumpkin/identity.key";
+pub const IDENTITY_KEY_PATH: &str = ".aeropumpkin/identity.key";
 
 /// Fallback filename used to persist the telemetry identity key across restarts.
 pub const FALLBACK_IDENTITY_KEY_PATH: &str = "telemetry_key.bin";
@@ -422,7 +422,7 @@ pub fn build_heartbeat_payload(
     };
 
     HeartbeatPayload {
-        server_type: "pumpkin".to_string(),
+        server_type: "aeropumpkin".to_string(),
         server_version: env!("CARGO_PKG_VERSION").to_string(),
         minecraft_version: pumpkin_data::packet::CURRENT_MC_VERSION.to_string(),
         protocol_version: pumpkin_data::packet::CURRENT_MC_VERSION.protocol_version(),
@@ -459,7 +459,7 @@ pub fn start_telemetry_with_config(server: Arc<Server>, config: &TelemetryConfig
         config.endpoint
     );
 
-    let user_agent = format!("Pumpkin-Server/{}", env!("CARGO_PKG_VERSION"));
+    let user_agent = format!("AeroPumpkin-Server/{}", env!("CARGO_PKG_VERSION"));
     let http_client = match pumpkin_auth::client_builder()
         .timeout(Duration::from_secs(10))
         .user_agent(&user_agent)

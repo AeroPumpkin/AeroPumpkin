@@ -91,7 +91,11 @@ pub struct PumpkinConfig {
 
 impl LoadConfiguration for PumpkinConfig {
     fn get_path() -> &'static Path {
-        Path::new("pumpkin.toml")
+        Path::new("aeropumpkin.toml")
+    }
+
+    fn legacy_path() -> Option<&'static Path> {
+        Some(Path::new("pumpkin.toml"))
     }
 
     fn validate(&self) {
@@ -285,7 +289,16 @@ pub trait LoadConfiguration {
             let _ = fs::create_dir(config_dir);
         }
 
-        let path = config_dir.join(Self::get_path());
+        let primary_path = config_dir.join(Self::get_path());
+        let path = if primary_path.exists() {
+            primary_path
+        } else if let Some(legacy) = Self::legacy_path()
+            && config_dir.join(legacy).exists()
+        {
+            config_dir.join(legacy)
+        } else {
+            primary_path
+        };
 
         let config = if path.exists() {
             let file_content = match fs::read_to_string(&path) {
@@ -426,6 +439,12 @@ pub trait LoadConfiguration {
 
     /// Returns the path to the configuration file relative to the config directory.
     fn get_path() -> &'static Path;
+
+    /// Optional legacy configuration filename to read when [`Self::get_path`] does not exist yet.
+    #[must_use]
+    fn legacy_path() -> Option<&'static Path> {
+        None
+    }
 
     /// Validates the configuration after loading or merging.
     fn validate(&self);

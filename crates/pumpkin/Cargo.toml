@@ -1,16 +1,20 @@
 [package]
-name = "pumpkin"
+name = "aeropumpkin"
 version.workspace = true
-description = "Empowering everyone to host fast and efficient Minecraft servers."
+description = "AeroPumpkin - fast Minecraft Java Edition server with modded mechanics."
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 
+[[bin]]
+name = "aeropumpkin"
+path = "src/main.rs"
+
 [package.metadata.tauri-winres]
 # FileDescription is handled as the Program name by Windows!
-FileDescription = "Pumpkin"
-OriginalFilename = "pumpkin.exe"
-LegalCopyright = "Copyright © 2026 Aleksander Medvedev"
+FileDescription = "AeroPumpkin"
+OriginalFilename = "aeropumpkin.exe"
+LegalCopyright = "Copyright © 2026 AeroPumpkin Contributors"
 
 [dependencies]
 pumpkin-core.workspace = true
