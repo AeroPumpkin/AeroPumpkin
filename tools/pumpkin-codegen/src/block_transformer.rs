@@ -1,8 +1,4 @@
-use std::{
-    collections::{BTreeMap, HashSet},
-    fs,
-    path::Path,
-};
+use std::{collections::HashSet, fs, path::Path};
 
 use heck::{ToPascalCase, ToShoutySnakeCase};
 use proc_macro2::TokenStream;
@@ -229,11 +225,21 @@ fn state_provider_to_tokens(provider: &StateProviderJson) -> TokenStream {
     }
 }
 
+#[derive(Deserialize)]
+struct BlocksAsset {
+    blocks: Vec<BlockAssetEntry>,
+}
+
+#[derive(Deserialize)]
+struct BlockAssetEntry {
+    name: String,
+}
+
 pub fn build() -> TokenStream {
-    let blocks_file: BTreeMap<String, serde_json::Value> =
+    let blocks_file: BlocksAsset =
         serde_json::from_str(&fs::read_to_string("../../assets/blocks.json").unwrap())
             .expect("Failed to parse blocks.json");
-    let valid_blocks: HashSet<String> = blocks_file.into_keys().collect();
+    let valid_blocks: HashSet<String> = blocks_file.blocks.into_iter().map(|b| b.name).collect();
 
     let mut dir = Path::new("../../assets/datapack/data/minecraft/block_transformer");
     // 1.21.1 hardcodes these maps in the item classes; assets/vanilla

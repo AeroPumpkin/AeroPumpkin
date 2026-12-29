@@ -16,7 +16,9 @@
        {
         "type": "minecraft:matching_blocks",
         "blocks": [
-         "air"
+         "air",
+         "cave_air",
+         "void_air"
         ],
         "offset": [
          0,
@@ -44,7 +46,9 @@
        {
         "type": "minecraft:matching_blocks",
         "blocks": [
-         "air"
+         "air",
+         "cave_air",
+         "void_air"
         ],
         "offset": [
          0,
@@ -72,7 +76,9 @@
        {
         "type": "minecraft:matching_blocks",
         "blocks": [
-         "air"
+         "air",
+         "cave_air",
+         "void_air"
         ],
         "offset": [
          0,
@@ -100,7 +106,9 @@
        {
         "type": "minecraft:matching_blocks",
         "blocks": [
-         "air"
+         "air",
+         "cave_air",
+         "void_air"
         ],
         "offset": [
          0,
@@ -119,7 +127,10 @@
   },
   "item_damage_per_use": 1,
   "sound": "item.hoe.till",
-  "update_from_neighbors": true
+  "update_from_neighbors": true,
+  "disallowed_faces": [
+   "down"
+  ]
  },
  {
   "block_state_provider": {
