@@ -328,7 +328,8 @@ pub(crate) fn load_dir(dir: &Path, config: &ModsConfig) -> Result<Option<Profile
             } else {
                 let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("");
                 let enabled = config.enabled(&mod_id)
-                    && (stem.is_empty() || stem == mod_id || config.enabled(stem));
+                    && (stem.is_empty() || stem == mod_id || config.enabled(stem))
+                    && parsed.mods.iter().all(|sub| config.enabled(sub));
                 if enabled {
                     mod_dumps.push((mod_id, path, parsed));
                 }
@@ -348,18 +349,48 @@ pub(crate) fn load_dir(dir: &Path, config: &ModsConfig) -> Result<Option<Profile
     }
 
     let mut wasm_mods = Vec::new();
-    for (mod_id, json_path, _) in &mod_dumps {
+    for (mod_id, json_path, dump) in &mod_dumps {
         let stem_wasm = json_path.with_extension("wasm");
         let id_wasm = dir.join(format!("{mod_id}.wasm"));
         if stem_wasm.is_file() {
             wasm_mods.push((mod_id.clone(), stem_wasm));
         } else if id_wasm.is_file() {
             wasm_mods.push((mod_id.clone(), id_wasm));
+        } else {
+            for sub in &dump.mods {
+                let sub_wasm = dir.join(format!("{sub}.wasm"));
+                if sub_wasm.is_file() {
+                    wasm_mods.push((sub.clone(), sub_wasm));
+                    break;
+                }
+            }
+        }
+    }
+
+    let mut extra_namespaces: Vec<String> = Vec::new();
+    for (mod_id, _, dump) in &mod_dumps {
+        if !extra_namespaces.contains(mod_id) {
+            extra_namespaces.push(mod_id.clone());
+        }
+        for sub in &dump.mods {
+            if !extra_namespaces.contains(sub) {
+                extra_namespaces.push(sub.clone());
+            }
         }
     }
 
     let dump = assemble_per_mod_dump(vanilla_dump, mod_dumps)?;
-    build_profile(dump, wasm_mods, true).map(Some)
+    let mut profile = build_profile(dump, wasm_mods, true)?;
+    if !extra_namespaces.is_empty() {
+        let mut all: Vec<String> = profile.namespaces.to_vec();
+        for ns in extra_namespaces {
+            if !all.contains(&ns) {
+                all.push(ns);
+            }
+        }
+        profile.namespaces = all.into_boxed_slice();
+    }
+    Ok(Some(profile))
 }
 
 fn build_profile(
@@ -464,6 +495,9 @@ struct ModDump {
     #[allow(dead_code)]
     #[serde(default)]
     version: Option<String>,
+    /// Bundled Jar-in-Jar sub-mod ids shipped inside this top-level mod jar.
+    #[serde(default)]
+    mods: Vec<String>,
     /// Optional registration order hint written by `pumpkin-registry-dump` so
     /// full modpacks preserve identical numeric IDs across per-mod JSONs.
     #[serde(default, rename = "loadOrder")]
@@ -913,6 +947,12 @@ fn assemble_per_mod_dump(
     };
 
     // 2. Append every enabled mod's registry entries, blocks, items, entities, recipes, configs.
+    // Modded `minecraft:block` entries are collected with their preferred dump ID first
+    // and then packed contiguously from `BlockId::COUNT` sorted by preferred ID, so
+    // bundled jars (e.g. `create-aeronautics.json` containing `simulated`, `aeronautics`,
+    // and `offroad`) preserve exact pack order without leaving gaps.
+    let mut pending_mod_blocks: Vec<(u32, String)> = Vec::new();
+    let mut pending_mod_blocks_seen: HashSet<String> = HashSet::new();
     let mut blocks_raw: Vec<(String, ModBlock)> = Vec::new();
     let mut items_map: HashMap<String, DumpItem> = HashMap::new();
     let mut entities_map: HashMap<String, DumpEntity> = HashMap::new();
@@ -931,6 +971,14 @@ fn assemble_per_mod_dump(
                     ModRegistryEntry::Name(n) => (None, n.clone()),
                     ModRegistryEntry::Indexed(id, n) => (Some(*id), n.clone()),
                 };
+                if reg_name == "minecraft:block" {
+                    if !name.starts_with("minecraft:")
+                        && pending_mod_blocks_seen.insert(name.clone())
+                    {
+                        pending_mod_blocks.push((pref.unwrap_or(u32::MAX), name));
+                    }
+                    continue;
+                }
                 append_entry(
                     &reg_name,
                     reg.sync,
@@ -945,16 +993,9 @@ fn assemble_per_mod_dump(
         }
 
         for (name, blk) in dump.blocks {
-            append_entry(
-                "minecraft:block",
-                true,
-                None,
-                name.clone(),
-                &mut reg_sync,
-                &mut reg_entries,
-                &mut reg_seen,
-                &mut reg_used_ids,
-            );
+            if !name.starts_with("minecraft:") && pending_mod_blocks_seen.insert(name.clone()) {
+                pending_mod_blocks.push((u32::MAX, name.clone()));
+            }
             // If the mod JSON didn't explicitly declare a matching block item, create a
             // standard 64-stack item automatically for hand-authored static blocks.
             if !dump.items.contains_key(&name)
@@ -1050,7 +1091,22 @@ fn assemble_per_mod_dump(
         }
     }
 
-    // 3. Assign sequential BlockStateIds in `minecraft:block` ID order.
+    // 3. Assign contiguous block IDs past `BlockId::COUNT` sorted by preferred dump ID,
+    // then assign sequential BlockStateIds in that exact `minecraft:block` ID order.
+    pending_mod_blocks.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    for (_, name) in pending_mod_blocks {
+        append_entry(
+            "minecraft:block",
+            true,
+            None,
+            name,
+            &mut reg_sync,
+            &mut reg_entries,
+            &mut reg_seen,
+            &mut reg_used_ids,
+        );
+    }
+
     let block_order: HashMap<String, u32> = reg_entries
         .get("minecraft:block")
         .map(|list| list.iter().map(|(id, name)| (name.clone(), *id)).collect())
@@ -3302,5 +3358,126 @@ pub(crate) mod tests {
         assert_eq!(fluids.1[5].1, "create:honey");
         assert_eq!(fluids.1[6].1, "create:flowing_honey");
         assert_eq!(fluids.1[7].1, "minecraft:milk");
+    }
+
+    #[test]
+    fn format5_bundled_jarjar_mods_pack_blocks_in_order_and_honor_submod_disable() {
+        let dir = std::env::temp_dir().join(format!("pumpkin-mods-bundled-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let base_id = u32::from(BlockId::COUNT);
+        let create_json = serde_json::json!({
+            "format": 5,
+            "game": { "version": "1.21.1" },
+            "mod": "create",
+            "name": "Create",
+            "mods": ["create", "ponder", "flywheel"],
+            "loadOrder": 0,
+            "registries": {
+                "minecraft:block": {
+                    "sync": true,
+                    "entries": [[base_id + 1, "create:cogwheel"]]
+                }
+            },
+            "blocks": {
+                "create:cogwheel": {
+                    "defaults": { "solid": true },
+                    "states": [{ "props": {} }]
+                }
+            }
+        });
+        let aero_json = serde_json::json!({
+            "format": 5,
+            "game": { "version": "1.21.1" },
+            "mod": "aeronautics_bundled",
+            "name": "Create Aeronautics",
+            "mods": ["aeronautics_bundled", "aeronautics", "simulated", "offroad"],
+            "loadOrder": 1,
+            "registries": {
+                "minecraft:block": {
+                    "sync": true,
+                    "entries": [
+                        [base_id, "simulated:bearing"],
+                        [base_id + 2, "aeronautics:helm"],
+                        [base_id + 3, "offroad:tire"]
+                    ]
+                }
+            },
+            "blocks": {
+                "simulated:bearing": { "defaults": { "solid": true }, "states": [{ "props": {} }] },
+                "aeronautics:helm": { "defaults": { "solid": true }, "states": [{ "props": {} }] },
+                "offroad:tire": { "defaults": { "solid": true }, "states": [{ "props": {} }] }
+            }
+        });
+        std::fs::write(
+            dir.join("create.json"),
+            serde_json::to_string(&create_json).unwrap(),
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("create-aeronautics.json"),
+            serde_json::to_string(&aero_json).unwrap(),
+        )
+        .unwrap();
+
+        let profile = load_dir(&dir, &ModsConfig::default())
+            .expect("bundled jars should load")
+            .expect("profile present");
+        // All bundled sub-mod IDs are reported in `namespaces`.
+        for expected in ["create", "ponder", "aeronautics", "simulated", "offroad"] {
+            assert!(
+                profile.namespaces.iter().any(|ns| ns == expected),
+                "missing namespace {expected}"
+            );
+        }
+        // Interleaved preferred block IDs pack contiguously in exact original order.
+        assert_eq!(
+            profile.modded.blocks.by_name["simulated:bearing"]
+                .id
+                .as_u16(),
+            BlockId::COUNT
+        );
+        assert_eq!(
+            profile.modded.blocks.by_name["create:cogwheel"].id.as_u16(),
+            BlockId::COUNT + 1
+        );
+        assert_eq!(
+            profile.modded.blocks.by_name["aeronautics:helm"]
+                .id
+                .as_u16(),
+            BlockId::COUNT + 2
+        );
+        assert_eq!(
+            profile.modded.blocks.by_name["offroad:tire"].id.as_u16(),
+            BlockId::COUNT + 3
+        );
+
+        // Disabling a bundled sub-mod id (`aeronautics`) disables the whole bundle cleanly
+        // and packs remaining blocks contiguously.
+        let mut cfg = ModsConfig::default();
+        cfg.mods.insert(
+            "aeronautics".to_owned(),
+            pumpkin_config::mods::ModConfig { enabled: false },
+        );
+        let filtered = load_dir(&dir, &cfg)
+            .expect("filtered bundled load")
+            .expect("create still loaded");
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert!(
+            filtered
+                .modded
+                .blocks
+                .by_name
+                .contains_key("create:cogwheel")
+        );
+        assert!(!filtered.modded.blocks.by_name.contains_key("offroad:tire"));
+        assert_eq!(
+            filtered.modded.blocks.by_name["create:cogwheel"]
+                .id
+                .as_u16(),
+            BlockId::COUNT
+        );
     }
 }

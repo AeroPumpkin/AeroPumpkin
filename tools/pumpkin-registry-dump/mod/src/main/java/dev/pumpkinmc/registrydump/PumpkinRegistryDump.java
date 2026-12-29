@@ -68,6 +68,7 @@ import net.neoforged.fml.config.ModConfig;
 import net.neoforged.fml.config.ModConfigs;
 import net.neoforged.fml.loading.FMLPaths;
 import net.neoforged.neoforgespi.language.IModInfo;
+import net.neoforged.neoforgespi.locating.IModFile;
 import net.neoforged.neoforge.common.NeoForge;
 import net.neoforged.neoforge.event.server.ServerStartedEvent;
 import org.slf4j.Logger;
@@ -124,6 +125,13 @@ public final class PumpkinRegistryDump {
             Path dir = FMLPaths.GAMEDIR.get().resolve(DIR_NAME);
             Files.createDirectories(dir);
             Map<String, JsonObject> perMod = dumpPerMod(event.getServer());
+            try (var existing = Files.list(dir)) {
+                for (Path old : existing.toList()) {
+                    if (old.getFileName().toString().endsWith(".json")) {
+                        Files.deleteIfExists(old);
+                    }
+                }
+            }
             Set<String> usedNames = new HashSet<>();
             for (Map.Entry<String, JsonObject> entry : perMod.entrySet()) {
                 String ns = entry.getKey();
@@ -155,7 +163,10 @@ public final class PumpkinRegistryDump {
     }
 
     private static final class ModBucket {
-        final String namespace;
+        final String modId;
+        final String displayName;
+        final String version;
+        final Set<String> bundledModIds = new java.util.LinkedHashSet<>();
         final Map<String, RegistryBucket> registries = new LinkedHashMap<>();
         final JsonObject blocks = new JsonObject();
         final JsonObject items = new JsonObject();
@@ -165,8 +176,11 @@ public final class PumpkinRegistryDump {
         final JsonArray processing = new JsonArray();
         final JsonArray recipes = new JsonArray();
 
-        ModBucket(String namespace) {
-            this.namespace = namespace;
+        ModBucket(String modId, String displayName, String version) {
+            this.modId = modId;
+            this.displayName = displayName;
+            this.version = version;
+            this.bundledModIds.add(modId);
         }
 
         RegistryBucket registry(String name, boolean sync) {
@@ -174,23 +188,34 @@ public final class PumpkinRegistryDump {
         }
 
         void addTagMember(String kind, String tagId, String member) {
-            tags.computeIfAbsent(kind, ignored -> new LinkedHashMap<>())
-                .computeIfAbsent(tagId, ignored -> new ArrayList<>())
-                .add(member);
+            List<String> list = tags.computeIfAbsent(kind, ignored -> new LinkedHashMap<>())
+                .computeIfAbsent(tagId, ignored -> new ArrayList<>());
+            if (!list.contains(member)) {
+                list.add(member);
+            }
         }
 
-        JsonObject toJson(String version) {
+        JsonObject toJson(String gameVersion) {
             JsonObject out = new JsonObject();
             out.addProperty("format", FORMAT);
             JsonObject game = new JsonObject();
-            game.addProperty("version", version);
+            game.addProperty("version", gameVersion);
             out.add("game", game);
-            out.addProperty("mod", namespace);
-            Optional<? extends ModContainer> container = ModList.get().getModContainerById(namespace);
-            if (container.isPresent()) {
-                IModInfo info = container.get().getModInfo();
-                out.addProperty("name", info.getDisplayName());
-                out.addProperty("version", info.getVersion().toString());
+            out.addProperty("mod", modId);
+            if (!modId.equals("minecraft")) {
+                if (displayName != null && !displayName.isBlank()) {
+                    out.addProperty("name", displayName);
+                }
+                if (version != null && !version.isBlank()) {
+                    out.addProperty("version", version);
+                }
+                if (bundledModIds.size() > 1) {
+                    JsonArray bundled = new JsonArray();
+                    for (String id : bundledModIds) {
+                        bundled.add(id);
+                    }
+                    out.add("mods", bundled);
+                }
             }
 
             JsonObject regs = new JsonObject();
@@ -209,7 +234,7 @@ public final class PumpkinRegistryDump {
             }
             out.add("registries", regs);
 
-            if (!namespace.equals("minecraft")) {
+            if (!modId.equals("minecraft")) {
                 if (blocks.size() > 0) {
                     out.add("blocks", blocks);
                 }
@@ -259,16 +284,64 @@ public final class PumpkinRegistryDump {
 
     private record RegistryEntry(int id, String name) {}
 
-    private static ModBucket bucketOf(Map<String, ModBucket> buckets, String namespace) {
-        return buckets.computeIfAbsent(namespace, ModBucket::new);
+    /**
+     * Maps every loaded mod id (including nested Jar-in-Jar sub-mods such as
+     * `aeronautics`, `simulated`, `offroad` inside `create-aeronautics-bundled`,
+     * `ponder` inside `create`, and `veil` inside `sable`) to the top-level
+     * shipping mod jar's primary `IModInfo`.
+     */
+    private static Map<String, IModInfo> buildRootModMap() {
+        Map<String, IModInfo> map = new LinkedHashMap<>();
+        for (IModInfo info : ModList.get().getMods()) {
+            IModFile file = info.getOwningFile().getFile();
+            IModFile root = file;
+            while (root.getDiscoveryAttributes() != null
+                && root.getDiscoveryAttributes().parent() != null) {
+                root = root.getDiscoveryAttributes().parent();
+            }
+            IModInfo rootInfo = root.getModInfos().isEmpty() ? info : root.getModInfos().get(0);
+            map.put(info.getModId(), rootInfo);
+        }
+        return map;
+    }
+
+    private static String rootIdOf(Map<String, IModInfo> rootMods, String namespace) {
+        if (namespace.equals("minecraft") || namespace.equals("brigadier")) {
+            return "minecraft";
+        }
+        IModInfo root = rootMods.get(namespace);
+        return root != null ? root.getModId() : namespace;
+    }
+
+    private static ModBucket bucketOf(
+        Map<String, ModBucket> buckets,
+        Map<String, IModInfo> rootMods,
+        String namespace
+    ) {
+        String rootId = rootIdOf(rootMods, namespace);
+        ModBucket bucket = buckets.computeIfAbsent(rootId, id -> {
+            IModInfo info = rootMods.get(id);
+            if (info == null) {
+                Optional<? extends ModContainer> container = ModList.get().getModContainerById(id);
+                info = container.map(ModContainer::getModInfo).orElse(null);
+            }
+            String displayName = info != null ? info.getDisplayName() : id;
+            String version = info != null ? info.getVersion().toString() : "";
+            return new ModBucket(id, displayName, version);
+        });
+        if (!namespace.equals("minecraft") && !namespace.equals("brigadier")) {
+            bucket.bundledModIds.add(namespace);
+        }
+        return bucket;
     }
 
     private static Map<String, JsonObject> dumpPerMod(MinecraftServer server) {
         String version = SharedConstants.getCurrentVersion().getId();
+        Map<String, IModInfo> rootMods = buildRootModMap();
         Map<String, ModBucket> buckets = new TreeMap<>();
-        bucketOf(buckets, "minecraft");
+        bucketOf(buckets, rootMods, "minecraft");
 
-        // 1. Built-in registries split by entry namespace, preserving ID order within each mod.
+        // 1. Built-in registries split by top-level shipping mod jar, preserving ID order.
         for (var entry : BuiltInRegistries.REGISTRY.entrySet()) {
             String regName = entry.getKey().location().toString();
             Registry<?> registry = entry.getValue();
@@ -282,13 +355,11 @@ public final class PumpkinRegistryDump {
             sorted.sort(Comparator.comparingInt(RegistryEntry::id));
             for (RegistryEntry item : sorted) {
                 String ns = namespaceOf(item.name);
-                if (ns.equals("brigadier")) {
-                    ns = "minecraft";
-                }
-                if (ns.equals("minecraft") && !sync) {
+                String owner = rootIdOf(rootMods, ns);
+                if (owner.equals("minecraft") && !sync) {
                     continue;
                 }
-                bucketOf(buckets, ns).registry(regName, sync).entries.add(item);
+                bucketOf(buckets, rootMods, ns).registry(regName, sync).entries.add(item);
             }
         }
 
@@ -307,7 +378,7 @@ public final class PumpkinRegistryDump {
             if (maxDamage != null) {
                 item.addProperty("maxDamage", maxDamage);
             }
-            bucketOf(buckets, loc.getNamespace()).items.add(loc.toString(), item);
+            bucketOf(buckets, rootMods, loc.getNamespace()).items.add(loc.toString(), item);
         }
 
         // 3. Non-vanilla entities.
@@ -328,7 +399,7 @@ public final class PumpkinRegistryDump {
             entity.addProperty("fireImmune", type.fireImmune());
             entity.addProperty("summon", type.canSummon());
             entity.addProperty("category", type.getCategory().getName());
-            bucketOf(buckets, loc.getNamespace()).entities.add(loc.toString(), entity);
+            bucketOf(buckets, rootMods, loc.getNamespace()).entities.add(loc.toString(), entity);
         }
 
         // 4. Non-vanilla blocks with block-level default deduplication & auto-detected behaviours.
@@ -411,42 +482,45 @@ public final class PumpkinRegistryDump {
             }
             blockJson.add("states", compactStates);
 
-            bucketOf(buckets, namespaceOf(name)).blocks.add(name, blockJson);
+            bucketOf(buckets, rootMods, namespaceOf(name)).blocks.add(name, blockJson);
         }
 
-        // 5. Tags split by mod namespace (mod tags keep all entries; shared/vanilla tags keep each mod's entries).
-        collectTags(buckets, "block", BuiltInRegistries.BLOCK);
-        collectTags(buckets, "entity_type", BuiltInRegistries.ENTITY_TYPE);
-        collectTags(buckets, "item", BuiltInRegistries.ITEM);
+        // 5. Tags: every modded member belongs to the member's own shipping mod
+        // (so sable.json never references aeronautics/create blocks); vanilla
+        // members in a mod tag stay with the tag's shipping mod (`c:` -> neoforge).
+        collectTags(buckets, rootMods, "block", BuiltInRegistries.BLOCK);
+        collectTags(buckets, rootMods, "entity_type", BuiltInRegistries.ENTITY_TYPE);
+        collectTags(buckets, rootMods, "item", BuiltInRegistries.ITEM);
 
-        // 6. Server config files grouped by mod id.
+        // 6. Server config files grouped by shipping mod jar.
         for (ModConfig config : ModConfigs.getConfigSet(ModConfig.Type.SERVER)) {
             String modId = config.getModId();
             if (modId == null || modId.isEmpty() || modId.equals("minecraft")) {
                 continue;
             }
-            bucketOf(buckets, modId).serverConfigs.add(config.getFileName());
+            bucketOf(buckets, rootMods, modId).serverConfigs.add(config.getFileName());
         }
 
-        // 7. Create processing recipes grouped by recipe namespace.
+        // 7. Create processing recipes grouped by shipping mod jar.
         if (ModList.get().isLoaded("create")) {
-            CreateRecipes.write(server.getRecipeManager(), buckets);
+            CreateRecipes.write(server.getRecipeManager(), buckets, rootMods);
         }
 
-        // 8. Modded / overridden recipes grouped by recipe namespace.
-        collectRecipes(server, buckets);
+        // 8. Modded / overridden recipes grouped by shipping mod jar.
+        collectRecipes(server, buckets, rootMods);
 
         Map<String, JsonObject> out = new LinkedHashMap<>();
-        // Record the dump's block namespace registration order (by block ID) so
-        // full packs preserve identical numeric IDs (keeping forwarded recipe bytes aligned).
+        // Record the dump's block registration order by shipping mod jar so full
+        // packs preserve identical numeric IDs.
         List<String> order = new ArrayList<>();
         List<Map.Entry<ResourceKey<Block>, Block>> blockEntries =
             new ArrayList<>(BuiltInRegistries.BLOCK.entrySet());
         blockEntries.sort(Comparator.comparingInt(e -> BuiltInRegistries.BLOCK.getId(e.getValue())));
         for (Map.Entry<ResourceKey<Block>, Block> held : blockEntries) {
             String ns = held.getKey().location().getNamespace();
-            if (!ns.equals("minecraft") && !order.contains(ns)) {
-                order.add(ns);
+            String owner = rootIdOf(rootMods, ns);
+            if (!owner.equals("minecraft") && !order.contains(owner)) {
+                order.add(owner);
             }
         }
         for (Map.Entry<String, ModBucket> entry : buckets.entrySet()) {
@@ -552,55 +626,58 @@ public final class PumpkinRegistryDump {
         return b;
     }
 
-    private static <T> void collectTags(Map<String, ModBucket> buckets, String kind, Registry<T> registry) {
+    private static <T> void collectTags(
+        Map<String, ModBucket> buckets,
+        Map<String, IModInfo> rootMods,
+        String kind,
+        Registry<T> registry
+    ) {
         registry.getTags().forEach(pair -> {
             ResourceLocation tagLoc = pair.getFirst().location();
             String tagId = tagLoc.toString();
             String tagNs = tagLoc.getNamespace();
-            if (tagNs.equals("minecraft")) {
-                pair.getSecond().stream()
-                    .map(Holder::value)
-                    .map(registry::getKey)
-                    .filter(loc -> loc != null && !loc.getNamespace().equals("minecraft"))
-                    .forEach(loc -> bucketOf(buckets, loc.getNamespace()).addTagMember(kind, tagId, loc.toString()));
-            } else {
-                pair.getSecond().stream()
-                    .map(Holder::value)
-                    .map(registry::getKey)
-                    .filter(loc -> loc != null)
-                    .forEach(loc -> {
-                        String mns = loc.getNamespace();
-                        String owner;
-                        if ((tagNs.equals("c") || tagNs.equals("neoforge") || !ModList.get().isLoaded(tagNs))
-                            && !mns.equals("minecraft")) {
-                            owner = mns;
-                        } else if (tagNs.equals("c") && mns.equals("minecraft")) {
-                            owner = "neoforge";
-                        } else {
-                            owner = tagNs;
-                        }
-                        bucketOf(buckets, owner).addTagMember(kind, tagId, loc.toString());
-                    });
-            }
+            pair.getSecond().stream()
+                .map(Holder::value)
+                .map(registry::getKey)
+                .filter(loc -> loc != null)
+                .forEach(loc -> {
+                    String mns = loc.getNamespace();
+                    if (!mns.equals("minecraft")) {
+                        // Any modded member belongs to the member's own shipping mod,
+                        // so e.g. sable.json never references aeronautics/create blocks.
+                        bucketOf(buckets, rootMods, mns).addTagMember(kind, tagId, loc.toString());
+                    } else if (!tagNs.equals("minecraft")) {
+                        // Vanilla member inside a mod/convention tag belongs to the tag's
+                        // shipping mod (`c:*` convention tags belong to NeoForge).
+                        String owner = tagNs.equals("c") || !ModList.get().isLoaded(tagNs)
+                            ? "neoforge"
+                            : tagNs;
+                        bucketOf(buckets, rootMods, owner).addTagMember(kind, tagId, loc.toString());
+                    }
+                });
         });
     }
 
     /** The first serializer id past vanilla's. */
     private static final int VANILLA_RECIPE_SERIALIZERS = 23;
 
-    private static void collectRecipes(MinecraftServer server, Map<String, ModBucket> buckets) {
+    private static void collectRecipes(
+        MinecraftServer server,
+        Map<String, ModBucket> buckets,
+        Map<String, IModInfo> rootMods
+    ) {
         RecipeManager manager = server.getRecipeManager();
         Registry<RecipeSerializer<?>> serializers = BuiltInRegistries.RECIPE_SERIALIZER;
         RegistryFriendlyByteBuf buffer = new RegistryFriendlyByteBuf(Unpooled.buffer(), server.registryAccess());
         for (RecipeHolder<?> holder : manager.getAllRecipesFor(RecipeType.CRAFTING)) {
-            writeRecipe(holder, serializers, buffer, buckets);
+            writeRecipe(holder, serializers, buffer, buckets, rootMods);
         }
         for (RecipeType<?> type : BuiltInRegistries.RECIPE_TYPE) {
             if (type == RecipeType.CRAFTING) {
                 continue;
             }
             for (RecipeHolder<?> holder : allOf(manager, type)) {
-                writeRecipe(holder, serializers, buffer, buckets);
+                writeRecipe(holder, serializers, buffer, buckets, rootMods);
             }
         }
     }
@@ -615,7 +692,8 @@ public final class PumpkinRegistryDump {
         RecipeHolder<?> holder,
         Registry<RecipeSerializer<?>> serializers,
         RegistryFriendlyByteBuf buffer,
-        Map<String, ModBucket> buckets
+        Map<String, ModBucket> buckets,
+        Map<String, IModInfo> rootMods
     ) {
         Recipe<?> recipe = holder.value();
         RecipeSerializer<?> serializer = recipe.getSerializer();
@@ -647,7 +725,7 @@ public final class PumpkinRegistryDump {
         if (owner.equals("minecraft")) {
             owner = serializerId.getNamespace();
         }
-        bucketOf(buckets, owner).recipes.add(json);
+        bucketOf(buckets, rootMods, owner).recipes.add(json);
     }
 
     private static <T extends Recipe<?>> JsonElement jsonOf(RecipeSerializer<T> serializer, Recipe<?> recipe) {
@@ -665,14 +743,23 @@ public final class PumpkinRegistryDump {
     }
 
     private static final class CreateRecipes {
-        static void write(RecipeManager manager, Map<String, ModBucket> buckets) {
+        static void write(
+            RecipeManager manager,
+            Map<String, ModBucket> buckets,
+            Map<String, IModInfo> rootMods
+        ) {
             for (RecipeType<?> type : BuiltInRegistries.RECIPE_TYPE) {
-                write(manager, type, buckets);
+                write(manager, type, buckets, rootMods);
             }
         }
 
         @SuppressWarnings({"rawtypes", "unchecked"})
-        private static void write(RecipeManager manager, RecipeType<?> type, Map<String, ModBucket> buckets) {
+        private static void write(
+            RecipeManager manager,
+            RecipeType<?> type,
+            Map<String, ModBucket> buckets,
+            Map<String, IModInfo> rootMods
+        ) {
             for (RecipeHolder<?> holder : (Collection<RecipeHolder<?>>) manager.getAllRecipesFor((RecipeType) type)) {
                 if (!(holder.value() instanceof ProcessingRecipe<?, ?> recipe)) {
                     continue;
@@ -703,7 +790,7 @@ public final class PumpkinRegistryDump {
                 if (owner.equals("minecraft")) {
                     owner = "create";
                 }
-                bucketOf(buckets, owner).processing.add(json);
+                bucketOf(buckets, rootMods, owner).processing.add(json);
             }
         }
     }
