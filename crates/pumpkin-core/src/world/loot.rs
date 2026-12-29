@@ -94,6 +94,15 @@ fn check_dynamic_condition(
             }
             true
         }
+        DynamicLootCondition::BlockStateProperty { properties } => {
+            let Some(state) = params.block_state else {
+                return false;
+            };
+            properties.iter().all(|(key, expected)| {
+                pumpkin_data::mods::state_prop(state.id, key)
+                    .is_some_and(|actual| actual == expected)
+            })
+        }
     }
 }
 

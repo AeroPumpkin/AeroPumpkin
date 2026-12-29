@@ -107,7 +107,33 @@ fn parse_entry(val: &Value, pool_entries: &mut Vec<DynamicLootEntry>, empty_weig
                 });
             }
         }
-        "alternatives" | "group" | "sequence" => {
+        "alternatives" => {
+            if let Some(children) = val.get("children").and_then(Value::as_array) {
+                let mut prior_conditions: Vec<DynamicLootCondition> = Vec::new();
+                for child in children {
+                    let start = pool_entries.len();
+                    parse_entry(child, pool_entries, empty_weight);
+                    let child_cond = combine_conditions(
+                        child.get("conditions").map_or(Vec::new(), parse_conditions),
+                    );
+                    if !prior_conditions.is_empty() {
+                        for entry in &mut pool_entries[start..] {
+                            let mut combined = Vec::with_capacity(prior_conditions.len() + 1);
+                            for prev in &prior_conditions {
+                                combined
+                                    .push(DynamicLootCondition::Inverted(Box::new(prev.clone())));
+                            }
+                            if entry.condition != DynamicLootCondition::None {
+                                combined.push(entry.condition.clone());
+                            }
+                            entry.condition = combine_conditions(combined);
+                        }
+                    }
+                    prior_conditions.push(child_cond);
+                }
+            }
+        }
+        "group" | "sequence" => {
             if let Some(children) = val.get("children").and_then(Value::as_array) {
                 for child in children {
                     parse_entry(child, pool_entries, empty_weight);
@@ -263,6 +289,28 @@ fn parse_condition(val: &Value) -> DynamicLootCondition {
             .map_or(DynamicLootCondition::None, |terms| {
                 DynamicLootCondition::AllOf(terms.iter().map(parse_condition).collect())
             }),
+        "block_state_property" => {
+            let mut properties = Vec::new();
+            if let Some(obj) = val.get("properties").and_then(Value::as_object) {
+                for (k, v) in obj {
+                    let val_str = if let Some(s) = v.as_str() {
+                        s.to_string()
+                    } else if let Some(b) = v.as_bool() {
+                        b.to_string()
+                    } else if let Some(i) = v.as_i64() {
+                        i.to_string()
+                    } else {
+                        continue;
+                    };
+                    properties.push((k.clone(), val_str));
+                }
+            }
+            if properties.is_empty() {
+                DynamicLootCondition::None
+            } else {
+                DynamicLootCondition::BlockStateProperty { properties }
+            }
+        }
         "match_tool" => {
             let pred_str = val
                 .get("predicate")
@@ -469,7 +517,10 @@ mod tests {
         );
         assert_eq!(
             pool.entries[1].condition,
-            DynamicLootCondition::SurvivesExplosion
+            DynamicLootCondition::AllOf(vec![
+                DynamicLootCondition::Inverted(Box::new(DynamicLootCondition::SilkTouch)),
+                DynamicLootCondition::SurvivesExplosion,
+            ])
         );
     }
 

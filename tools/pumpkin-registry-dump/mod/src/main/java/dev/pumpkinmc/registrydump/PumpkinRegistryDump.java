@@ -6,6 +6,7 @@ import com.google.gson.JsonArray;
 import com.google.gson.JsonElement;
 import com.google.gson.JsonNull;
 import com.google.gson.JsonObject;
+import com.google.gson.JsonParser;
 import com.google.gson.JsonPrimitive;
 import com.mojang.serialization.JsonOps;
 import com.simibubi.create.content.processing.recipe.ProcessingOutput;
@@ -23,11 +24,13 @@ import net.minecraft.network.RegistryFriendlyByteBuf;
 import net.minecraft.resources.ResourceKey;
 import net.minecraft.resources.ResourceLocation;
 import net.minecraft.server.MinecraftServer;
+import net.minecraft.server.packs.resources.Resource;
 import net.minecraft.sounds.SoundEvent;
 import net.minecraft.world.effect.MobEffectInstance;
 import net.minecraft.world.entity.EntityDimensions;
 import net.minecraft.world.entity.EntityType;
 import net.minecraft.world.food.FoodProperties;
+import net.minecraft.world.item.BlockItem;
 import net.minecraft.world.item.Item;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.item.UseAnim;
@@ -40,6 +43,8 @@ import net.minecraft.world.item.crafting.RecipeType;
 import net.minecraft.world.level.EmptyBlockGetter;
 import net.minecraft.world.level.block.Block;
 import net.minecraft.world.level.block.Blocks;
+import net.minecraft.world.level.block.BushBlock;
+import net.minecraft.world.level.block.CropBlock;
 import net.minecraft.world.level.block.CrossCollisionBlock;
 import net.minecraft.world.level.block.DirectionalBlock;
 import net.minecraft.world.level.block.DoorBlock;
@@ -60,6 +65,7 @@ import net.minecraft.world.level.block.WallBlock;
 import net.minecraft.world.level.block.entity.BlockEntity;
 import net.minecraft.world.level.block.entity.BlockEntityType;
 import net.minecraft.world.level.block.state.BlockState;
+import net.minecraft.world.level.block.state.properties.IntegerProperty;
 import net.minecraft.world.level.block.state.properties.Property;
 import net.minecraft.world.level.material.PushReaction;
 import net.minecraft.world.phys.AABB;
@@ -77,6 +83,7 @@ import net.neoforged.neoforge.event.server.ServerStartedEvent;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import java.io.Reader;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -174,6 +181,7 @@ public final class PumpkinRegistryDump {
         final JsonObject blocks = new JsonObject();
         final JsonObject items = new JsonObject();
         final JsonObject entities = new JsonObject();
+        final JsonObject lootTables = new JsonObject();
         final Map<String, Map<String, List<String>>> tags = new LinkedHashMap<>();
         final JsonArray serverConfigs = new JsonArray();
         final JsonArray processing = new JsonArray();
@@ -246,6 +254,9 @@ public final class PumpkinRegistryDump {
                 }
                 if (entities.size() > 0) {
                     out.add("entities", entities);
+                }
+                if (lootTables.size() > 0) {
+                    out.add("lootTables", lootTables);
                 }
                 if (!tags.isEmpty()) {
                     JsonObject tagObj = new JsonObject();
@@ -443,6 +454,12 @@ public final class PumpkinRegistryDump {
                 }
                 item.add("food", foodJson);
             }
+            if (value instanceof BlockItem blockItem) {
+                ResourceLocation blockLoc = BuiltInRegistries.BLOCK.getKey(blockItem.getBlock());
+                if (blockLoc != null && !blockLoc.equals(loc)) {
+                    item.addProperty("placesBlock", blockLoc.toString());
+                }
+            }
             if (value.hasCraftingRemainingItem(defaultStack)) {
                 ItemStack rem = value.getCraftingRemainingItem(defaultStack);
                 if (!rem.isEmpty()) {
@@ -583,6 +600,9 @@ public final class PumpkinRegistryDump {
         // 8. Modded / overridden recipes grouped by shipping mod jar.
         collectRecipes(server, buckets, rootMods);
 
+        // 9. Modded block loot tables grouped by shipping mod jar.
+        collectBlockLootTables(server, buckets, rootMods);
+
         Map<String, JsonObject> out = new LinkedHashMap<>();
         // Record the dump's block registration order by shipping mod jar so full
         // packs preserve identical numeric IDs.
@@ -668,6 +688,39 @@ public final class PumpkinRegistryDump {
         }
         if (block instanceof DoublePlantBlock) {
             b.addProperty("shape", "tall");
+            return b;
+        }
+        if (block instanceof CropBlock crop) {
+            JsonObject cropJson = new JsonObject();
+            int maxAge = crop.getMaxAge();
+            String ageProp = "age";
+            for (Property<?> prop : def.getProperties()) {
+                if (prop instanceof IntegerProperty intProp) {
+                    int propMax = intProp.getPossibleValues().stream()
+                        .mapToInt(Integer::intValue)
+                        .max()
+                        .orElse(-1);
+                    if (propMax == maxAge) {
+                        ageProp = prop.getName();
+                        if (ageProp.equals("age")) {
+                            break;
+                        }
+                    }
+                }
+            }
+            if (!ageProp.equals("age")) {
+                cropJson.addProperty("ageProperty", ageProp);
+            }
+            if (maxAge != 7) {
+                cropJson.addProperty("maxAge", maxAge);
+            }
+            b.add("crop", cropJson);
+            return b;
+        }
+        if (block instanceof BushBlock) {
+            JsonObject plantJson = new JsonObject();
+            plantJson.addProperty("soil", "bush");
+            b.add("plant", plantJson);
             return b;
         }
         if (block instanceof RotatedPillarBlock && propsByName.containsKey("axis")) {
@@ -800,6 +853,35 @@ public final class PumpkinRegistryDump {
             owner = serializerId.getNamespace();
         }
         bucketOf(buckets, rootMods, owner).recipes.add(json);
+    }
+
+    private static void collectBlockLootTables(
+        MinecraftServer server,
+        Map<String, ModBucket> buckets,
+        Map<String, IModInfo> rootMods
+    ) {
+        Map<ResourceLocation, Resource> resources = server.getResourceManager()
+            .listResources("loot_table/blocks", rl -> rl.getPath().endsWith(".json"));
+        for (Map.Entry<ResourceLocation, Resource> entry : resources.entrySet()) {
+            ResourceLocation loc = entry.getKey();
+            if (loc.getNamespace().equals("minecraft")) {
+                continue;
+            }
+            String path = loc.getPath();
+            if (!path.startsWith("loot_table/") || !path.endsWith(".json")) {
+                continue;
+            }
+            String rel = path.substring("loot_table/".length(), path.length() - ".json".length());
+            String key = loc.getNamespace() + ":" + rel;
+            try (Reader reader = entry.getValue().openAsReader()) {
+                JsonElement parsed = JsonParser.parseReader(reader);
+                if (parsed != null && parsed.isJsonObject()) {
+                    bucketOf(buckets, rootMods, loc.getNamespace()).lootTables.add(key, parsed);
+                }
+            } catch (Exception e) {
+                LOG.warn("could not read block loot table {}", key, e);
+            }
+        }
     }
 
     private static <T extends Recipe<?>> JsonElement jsonOf(RecipeSerializer<T> serializer, Recipe<?> recipe) {

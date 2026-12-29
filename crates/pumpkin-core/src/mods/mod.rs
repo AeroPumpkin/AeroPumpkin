@@ -46,6 +46,11 @@ struct Installed {
     wasm_mods: Box<[(String, PathBuf)]>,
     /// Synced registry snapshots to transmit via `neoforge:frozen_registry`.
     synced_registries: Box<[(String, Vec<(u32, String)>)]>,
+    /// Modded block loot tables (`<ns>:blocks/<path>` -> parsed `DynamicLootTable`).
+    loot_tables: std::collections::HashMap<
+        String,
+        std::sync::Arc<pumpkin_util::loot_table::DynamicLootTable>,
+    >,
     /// Whether clients should receive `neoforge:frozen_registry` remapping.
     sync_registries: bool,
 }
@@ -131,8 +136,18 @@ pub fn install(config: &ModsConfig) {
         static_behaviours: profile.static_behaviours.into_boxed_slice(),
         wasm_mods: profile.wasm_mods.into_boxed_slice(),
         synced_registries: profile.synced_registries.into_boxed_slice(),
+        loot_tables: profile.loot_tables,
         sync_registries: profile.sync_registries,
     });
+}
+
+/// Returns the modded block loot table for `key` (e.g. `"pamhc2crops:blocks/pamagavecrop"`),
+/// if any loaded mod JSON provided one.
+#[must_use]
+pub fn block_loot_table(
+    key: &str,
+) -> Option<std::sync::Arc<pumpkin_util::loot_table::DynamicLootTable>> {
+    INSTALLED.get()?.loot_tables.get(key).cloned()
 }
 
 /// Adds the mods' recipes to `recipes`, after the data packs'.

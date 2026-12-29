@@ -603,10 +603,17 @@ pub fn drop_loot(
 /// What breaking `block` leaves under `params`: what its loot table
 /// gives, and for a mod's block with no table of its own, the block itself.
 pub fn block_drops(world: &World, block: &Block, params: &LootContextParameters) -> Vec<ItemStack> {
-    let key = format!("minecraft:blocks/{}", block.name);
+    let key = if let Some((ns, path)) = block.name.split_once(':') {
+        format!("{ns}:blocks/{path}")
+    } else {
+        format!("minecraft:blocks/{}", block.name)
+    };
+    let table = world.get_loot_table(&key).or_else(|| {
+        crate::mods::block_loot_table(&key).map(crate::world::loot::LootTableHandle::Dynamic)
+    });
     // Vanilla's tables end where the mods' blocks begin: with no table of
     // its own, a mod's block drops itself, as nearly all of them do.
-    world.get_loot_table(&key).map_or_else(
+    table.map_or_else(
         || own_item_drop(block, params.block_state.map(|state| state.id), params),
         |loot_table| {
             let seed: i64 = rand::random();

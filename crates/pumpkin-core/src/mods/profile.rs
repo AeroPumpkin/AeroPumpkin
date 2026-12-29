@@ -4,6 +4,7 @@
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use pumpkin_config::ModsConfig;
 use pumpkin_data::block_properties::{BLOCK_ENTITY_TYPES, COLLISION_SHAPES, NoteblockInstrument};
@@ -31,6 +32,7 @@ use pumpkin_data::sound::Sound;
 use pumpkin_data::{Block, BlockId, BlockState, BlockStateId, Flammable};
 use pumpkin_nbt::compound::NbtCompound;
 use pumpkin_util::HeightMap;
+use pumpkin_util::loot_table::DynamicLootTable;
 use pumpkin_util::math::boundingbox::BoundingBox;
 use pumpkin_util::math::vector3::Vector3;
 use serde::Deserialize;
@@ -69,6 +71,9 @@ struct Dump {
     /// The SERVER config files of the pack, by file name.
     #[serde(default, rename = "serverConfigs")]
     server_configs: Vec<String>,
+    /// Modded block loot tables (`<ns>:blocks/<path>` -> raw vanilla JSON).
+    #[serde(default, rename = "lootTables")]
+    loot_tables: HashMap<String, serde_json::Value>,
 }
 
 #[derive(Deserialize)]
@@ -207,6 +212,8 @@ struct DumpItem {
     #[serde(default)]
     food: Option<DumpFood>,
     #[serde(default)]
+    places_block: Option<String>,
+    #[serde(default)]
     crafting_remainder: Option<String>,
 }
 
@@ -293,6 +300,8 @@ pub(crate) struct Profile {
     /// Synced built-in registries (`name -> [(id, entry_name)]`) to transmit via
     /// `neoforge:frozen_registry` when loading per-mod JSONs.
     pub synced_registries: Vec<(String, Vec<(u32, String)>)>,
+    /// Modded block loot tables (`<ns>:blocks/<path>` -> parsed `DynamicLootTable`).
+    pub loot_tables: HashMap<String, Arc<DynamicLootTable>>,
     /// Whether clients should receive `neoforge:frozen_registry` remapping.
     pub sync_registries: bool,
     /// How many of the dump's blocks have more states than a world can
@@ -476,6 +485,15 @@ fn build_profile(
     } else {
         Vec::new()
     };
+    let loot_tables: HashMap<String, Arc<DynamicLootTable>> = dump
+        .loot_tables
+        .iter()
+        .filter_map(|(key, val)| {
+            let raw = val.to_string();
+            crate::data::datapack::loot_table_loader::parse_loot_table(&raw)
+                .map(|parsed| (key.clone(), Arc::new(parsed)))
+        })
+        .collect();
     let items = items(&dump)?;
     let modded = Modded {
         blocks: blocks(&dump, &block_ids, &types, &fitted_blocks)?,
@@ -502,6 +520,7 @@ fn build_profile(
         static_behaviours,
         wasm_mods,
         synced_registries,
+        loot_tables,
         sync_registries,
         unfitted,
     })
@@ -577,6 +596,8 @@ struct ModDump {
     recipes: Vec<DumpOtherRecipe>,
     #[serde(default, rename = "serverConfigs")]
     server_configs: Vec<String>,
+    #[serde(default, rename = "lootTables")]
+    loot_tables: HashMap<String, serde_json::Value>,
 }
 
 #[derive(Deserialize)]
@@ -1018,6 +1039,7 @@ fn assemble_per_mod_dump(
     let mut processing = Vec::new();
     let mut recipes = Vec::new();
     let mut server_configs = Vec::new();
+    let mut loot_tables: HashMap<String, serde_json::Value> = HashMap::new();
 
     for (_mod_id, _path, dump) in mod_dumps {
         let mut reg_names: Vec<String> = dump.registries.keys().cloned().collect();
@@ -1077,6 +1099,7 @@ fn assemble_per_mod_dump(
                     max_damage: None,
                     fire_resistant: false,
                     food: None,
+                    places_block: None,
                     crafting_remainder: None,
                 });
             }
@@ -1119,6 +1142,7 @@ fn assemble_per_mod_dump(
                         max_damage: None,
                         fire_resistant: false,
                         food: None,
+                        places_block: None,
                         crafting_remainder: None,
                     });
                 }
@@ -1152,6 +1176,9 @@ fn assemble_per_mod_dump(
             if !server_configs.contains(&cfg) {
                 server_configs.push(cfg);
             }
+        }
+        for (key, val) in dump.loot_tables {
+            loot_tables.insert(key, val);
         }
     }
 
@@ -1259,6 +1286,7 @@ fn assemble_per_mod_dump(
         processing,
         recipes,
         server_configs,
+        loot_tables,
     })
 }
 
@@ -1552,7 +1580,7 @@ fn blocks(
         state_blocks.extend(std::iter::repeat_n(BlockId::new_or_air(id), owned.len()));
     }
     let by_name: HashMap<&str, &Block> = built.iter().map(|block| (block.name, *block)).collect();
-    let by_item = block_items(&built, &by_name, &item_ids, fitted);
+    let by_item = block_items(dump, &built, &by_name, &item_ids, fitted);
     Ok(Blocks {
         by_name,
         by_id: built,
@@ -1585,8 +1613,9 @@ fn state_entity_type(state: &DumpState, default_kind: u16, blaze_heater: u16) ->
 }
 
 /// Items mapped to the blocks they place, including items whose name differs
-/// from the block's (`OTHER_NAME_BLOCK_ITEMS`).
+/// from the block's (`placesBlock` from `BlockItem` or `OTHER_NAME_BLOCK_ITEMS`).
 fn block_items(
+    dump: &Dump,
     built: &[&'static Block],
     by_name: &HashMap<&str, &'static Block>,
     item_ids: &HashMap<&str, u32>,
@@ -1597,6 +1626,14 @@ fn block_items(
         .filter(|block| block.item_id != u16::MAX)
         .map(|block| (block.item_id, *block))
         .collect();
+    for (item_name, dumped) in &dump.items {
+        if let Some(block_name) = dumped.places_block.as_deref()
+            && let Some(item_id) = item_ids.get(item_name.as_str()).copied().and_then(&fitted)
+            && let Some(block) = by_name.get(block_name)
+        {
+            by_item.insert(item_id, block);
+        }
+    }
     for (item, block) in OTHER_NAME_BLOCK_ITEMS {
         if let Some(item_id) = item_ids.get(item).copied().and_then(&fitted)
             && let Some(block) = by_name.get(block)
@@ -3713,5 +3750,93 @@ pub(crate) mod tests {
                 .map(|r| r.res_type),
             Some(DamageResistantType::Fire)
         );
+    }
+
+    #[test]
+    fn format5_crop_places_block_behaviour_and_loot_table_load() {
+        let dir = std::env::temp_dir().join(format!("pumpkin-mods-crop-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let crop_mod = serde_json::json!({
+            "format": 5,
+            "game": { "version": "1.21.1" },
+            "mod": "croptest",
+            "name": "Crop Test",
+            "blocks": {
+                "croptest:tomato_crop": {
+                    "properties": { "age": ["0", "1", "2", "3"] },
+                    "behaviour": { "crop": { "maxAge": 3 } }
+                }
+            },
+            "items": {
+                "croptest:tomato_seeds": {
+                    "placesBlock": "croptest:tomato_crop"
+                },
+                "croptest:tomato": {
+                    "food": { "nutrition": 4, "saturation": 2.4 }
+                }
+            },
+            "lootTables": {
+                "croptest:blocks/tomato_crop": {
+                    "type": "minecraft:block",
+                    "pools": [{
+                        "rolls": 1.0,
+                        "entries": [{
+                            "type": "minecraft:alternatives",
+                            "children": [
+                                {
+                                    "type": "minecraft:item",
+                                    "name": "croptest:tomato",
+                                    "conditions": [{
+                                        "condition": "minecraft:block_state_property",
+                                        "block": "croptest:tomato_crop",
+                                        "properties": { "age": "3" }
+                                    }]
+                                },
+                                {
+                                    "type": "minecraft:item",
+                                    "name": "croptest:tomato_seeds"
+                                }
+                            ]
+                        }]
+                    }]
+                }
+            }
+        });
+        std::fs::write(
+            dir.join("crop-test.json"),
+            serde_json::to_string(&crop_mod).unwrap(),
+        )
+        .unwrap();
+
+        let profile = load_dir(&dir, &ModsConfig::default())
+            .expect("crop mod should load")
+            .expect("profile present");
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let seed = profile.modded.items.by_name["croptest:tomato_seeds"];
+        let crop_block = profile.modded.blocks.by_name["croptest:tomato_crop"];
+        assert_eq!(
+            profile.modded.blocks.by_item.get(&seed.id).map(|b| b.id),
+            Some(crop_block.id)
+        );
+        let (_, spec) = profile
+            .static_behaviours
+            .iter()
+            .find(|(name, _)| name == "croptest:tomato_crop")
+            .expect("crop behaviour registered");
+        assert_eq!(spec.crop.as_ref().map(|c| c.max_age), Some(3));
+        let table = profile
+            .loot_tables
+            .get("croptest:blocks/tomato_crop")
+            .expect("loot table parsed");
+        assert_eq!(table.pools.len(), 1);
+        assert_eq!(table.pools[0].entries.len(), 2);
+        // The fallback entry inside `alternatives` must negate the first entry's condition.
+        assert!(matches!(
+            table.pools[0].entries[1].condition,
+            pumpkin_util::loot_table::DynamicLootCondition::Inverted(_)
+        ));
     }
 }

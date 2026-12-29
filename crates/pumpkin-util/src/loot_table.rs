@@ -107,6 +107,9 @@ pub enum DynamicLootCondition {
         raining: Option<bool>,
         thundering: Option<bool>,
     },
+    BlockStateProperty {
+        properties: Vec<(String, String)>,
+    },
 }
 
 impl From<LootCondition> for DynamicLootCondition {

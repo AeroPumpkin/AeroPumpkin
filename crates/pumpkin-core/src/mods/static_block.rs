@@ -12,6 +12,7 @@ use std::sync::atomic::Ordering;
 use pumpkin_data::damage::DamageType;
 use pumpkin_data::entity::EntityType;
 use pumpkin_data::sound::{Sound, SoundCategory};
+use pumpkin_data::tag::{self, Taggable};
 use pumpkin_data::tracked_data::armor_stand;
 use pumpkin_data::{
     Block, BlockDirection, BlockId, BlockState, BlockStateId, FacingExt, HorizontalFacingExt, mods,
@@ -20,14 +21,16 @@ use pumpkin_protocol::java::client::play::Metadata;
 use pumpkin_util::GameMode;
 use pumpkin_util::math::position::BlockPos;
 use pumpkin_util::math::vector3::Vector3;
-use pumpkin_world::world::BlockFlags;
+use pumpkin_world::world::{BlockAccessor, BlockFlags};
+use rand::RngExt;
 use serde::Deserialize;
 
 use crate::block::registry::BlockActionResult;
 use crate::block::{
-    BlockBehaviour, BrokenArgs, CanPlaceAtArgs, CanUpdateAtArgs, GetStateForNeighborUpdateArgs,
-    NormalUseArgs, OnLandedUponArgs, OnNeighborUpdateArgs, OnPlaceArgs, PathComputationType,
-    PlacedArgs, UpdateEntityMovementAfterFallOnArgs, UseWithItemArgs, bounce_entity_after_fall,
+    BlockBehaviour, BonemealArgs, BrokenArgs, CanPlaceAtArgs, CanUpdateAtArgs,
+    GetStateForNeighborUpdateArgs, NormalUseArgs, OnLandedUponArgs, OnNeighborUpdateArgs,
+    OnPlaceArgs, PathComputationType, PlacedArgs, RandomTickArgs,
+    UpdateEntityMovementAfterFallOnArgs, UseWithItemArgs, bounce_entity_after_fall, drop_loot,
     stop_vertical_movement_after_fall,
 };
 use crate::entity::living::LivingEntity;
@@ -75,6 +78,10 @@ pub struct StaticBlockBehaviourSpec {
     pub bounce: Option<f64>,
     /// Fall damage multiplier on landing (`0.0` = no fall damage).
     pub fall_damage_multiplier: Option<f32>,
+    /// Vanilla-like crop growth, farmland survival, and bonemeal rules.
+    pub crop: Option<CropSpec>,
+    /// Vanilla-like bush/garden soil survival rules.
+    pub plant: Option<PlantSpec>,
 }
 
 impl StaticBlockBehaviourSpec {
@@ -92,7 +99,57 @@ impl StaticBlockBehaviourSpec {
             && self.cycle.is_none()
             && self.bounce.is_none()
             && self.fall_damage_multiplier.is_none()
+            && self.crop.is_none()
+            && self.plant.is_none()
     }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct CropSpec {
+    pub age_property: String,
+    pub max_age: u8,
+    pub soil: SoilKind,
+    pub bonemeal_min: u8,
+    pub bonemeal_max: u8,
+    pub right_click_harvest: bool,
+}
+
+impl Default for CropSpec {
+    fn default() -> Self {
+        Self {
+            age_property: "age".to_owned(),
+            max_age: 7,
+            soil: SoilKind::Farmland,
+            bonemeal_min: 2,
+            bonemeal_max: 5,
+            right_click_harvest: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct PlantSpec {
+    pub soil: SoilKind,
+}
+
+impl Default for PlantSpec {
+    fn default() -> Self {
+        Self {
+            soil: SoilKind::Bush,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SoilKind {
+    #[default]
+    Farmland,
+    Dirt,
+    Bush,
+    SoulSand,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
@@ -715,6 +772,44 @@ impl StaticBlockBehaviour {
         world.set_block_state(&pos, next, BlockFlags::NOTIFY_ALL);
         Some(BlockActionResult::Success)
     }
+
+    fn soil_kind(&self) -> Option<SoilKind> {
+        if let Some(crop) = &self.spec.crop {
+            Some(crop.soil)
+        } else {
+            self.spec.plant.as_ref().map(|plant| plant.soil)
+        }
+    }
+
+    fn can_survive_on_soil(&self, accessor: &dyn BlockAccessor, pos: &BlockPos) -> bool {
+        let Some(soil) = self.soil_kind() else {
+            return true;
+        };
+        let below = accessor.get_block(&pos.down());
+        match soil {
+            SoilKind::Farmland => below == &Block::FARMLAND,
+            SoilKind::Dirt => {
+                below == &Block::FARMLAND || below.has_tag(&tag::Block::MINECRAFT_DIRT)
+            }
+            SoilKind::Bush => {
+                below == &Block::FARMLAND
+                    || below.has_tag(&tag::Block::MINECRAFT_DIRT)
+                    || below.has_tag(&tag::Block::MINECRAFT_SAND)
+            }
+            SoilKind::SoulSand => below == &Block::SOUL_SAND,
+        }
+    }
+
+    fn crop_age(crop: &CropSpec, state_id: BlockStateId) -> Option<u8> {
+        mods::state_prop(state_id, &crop.age_property)?
+            .parse::<u8>()
+            .ok()
+    }
+
+    fn set_crop_age(&self, crop: &CropSpec, state_id: BlockStateId, age: u8) -> BlockStateId {
+        let val = age.min(crop.max_age).to_string();
+        Self::set_prop(self.block, state_id, &crop.age_property, &val)
+    }
 }
 
 fn compute_stair_shape(
@@ -771,11 +866,89 @@ fn compute_stair_shape(
 
 impl BlockBehaviour for StaticBlockBehaviour {
     fn can_place_at(&self, args: CanPlaceAtArgs<'_>) -> bool {
+        if !self.can_survive_on_soil(args.block_accessor, args.position) {
+            return false;
+        }
         if self.spec.shape == Some(ShapeMode::Tall) {
             let above = args.block_accessor.get_block_state(&args.position.up());
             return above.is_air() || above.replaceable();
         }
         true
+    }
+
+    fn is_valid_bonemeal_target(&self, args: BonemealArgs<'_>) -> bool {
+        let Some(crop) = &self.spec.crop else {
+            return false;
+        };
+        let state_id = args.world.get_block_state_id(args.position);
+        Self::crop_age(crop, state_id).is_some_and(|age| age < crop.max_age)
+    }
+
+    fn perform_bonemeal(&self, args: BonemealArgs<'_>) {
+        let Some(crop) = &self.spec.crop else {
+            return;
+        };
+        let state_id = args.world.get_block_state_id(args.position);
+        let Some(age) = Self::crop_age(crop, state_id) else {
+            return;
+        };
+        if age >= crop.max_age {
+            return;
+        }
+        let low = crop.bonemeal_min.min(crop.bonemeal_max);
+        let high = crop.bonemeal_min.max(crop.bonemeal_max);
+        let delta = rand::rng().random_range(low..=high);
+        let next = self.set_crop_age(crop, state_id, age.saturating_add(delta));
+        if next != state_id {
+            args.world
+                .set_block_state(args.position, next, BlockFlags::NOTIFY_LISTENERS);
+        }
+    }
+
+    fn random_tick(&self, args: RandomTickArgs<'_>) {
+        let Some(crop) = &self.spec.crop else {
+            return;
+        };
+        let (block, state_id) = args.world.get_block_and_state_id(args.position);
+        let Some(age) = Self::crop_age(crop, state_id) else {
+            return;
+        };
+        if age >= crop.max_age {
+            return;
+        }
+        let moisture = crate::block::blocks::plant::crop::get_available_moisture(
+            args.world,
+            args.position,
+            block,
+        );
+        if rand::rng().random_range(0..=(25.0 / moisture).floor() as i64) == 0 {
+            let new_state_id = self.set_crop_age(crop, state_id, age + 1);
+            if let Some(server) = args.world.server.upgrade() {
+                let mut event = crate::plugin::api::events::block::block_grow::BlockGrowEvent::new(
+                    args.world.clone(),
+                    block,
+                    state_id,
+                    block,
+                    new_state_id,
+                    *args.position,
+                );
+                server.plugin_manager.fire_blocking(&server, &mut event);
+                if event.cancelled {
+                    return;
+                }
+                args.world.set_block_state(
+                    args.position,
+                    event.new_state_id,
+                    BlockFlags::NOTIFY_LISTENERS,
+                );
+            } else {
+                args.world.set_block_state(
+                    args.position,
+                    new_state_id,
+                    BlockFlags::NOTIFY_LISTENERS,
+                );
+            }
+        }
     }
 
     fn can_update_at(&self, args: CanUpdateAtArgs<'_>) -> bool {
@@ -923,6 +1096,9 @@ impl BlockBehaviour for StaticBlockBehaviour {
         &self,
         args: GetStateForNeighborUpdateArgs<'_>,
     ) -> BlockStateId {
+        if self.soil_kind().is_some() && !self.can_survive_on_soil(args.world, args.position) {
+            return Block::AIR.default_state.id;
+        }
         if self.spec.shape == Some(ShapeMode::Tall) {
             let expected_other = match mods::state_prop(args.state_id, "half") {
                 Some("lower") if args.direction == BlockDirection::Up => Some(args.position.up()),
@@ -968,6 +1144,23 @@ impl BlockBehaviour for StaticBlockBehaviour {
     }
 
     fn normal_use(&self, args: NormalUseArgs<'_>) -> BlockActionResult {
+        if let Some(crop) = &self.spec.crop
+            && crop.right_click_harvest
+        {
+            let state = args.world.get_block_state(args.position);
+            if Self::crop_age(crop, state.id) == Some(crop.max_age) {
+                let params = crate::world::loot::LootContextParameters {
+                    block_state: Some(state),
+                    position: Some(args.position.to_f64()),
+                    ..Default::default()
+                };
+                drop_loot(args.world, self.block, args.position, false, &params);
+                let reset = self.set_crop_age(crop, state.id, 0);
+                args.world
+                    .set_block_state(args.position, reset, BlockFlags::NOTIFY_ALL);
+                return BlockActionResult::Success;
+            }
+        }
         let sneaking = args.player.get_entity().sneaking.load(Ordering::Relaxed);
         if let Some(result) = self.try_cycle(args.world, *args.position, sneaking) {
             return result;
