@@ -1021,6 +1021,10 @@ impl Level {
     }
 
     pub async fn write_chunks(&self, chunks_to_write: Vec<(Vector2<i32>, SyncChunk)>) {
+        let chunks_to_write: Vec<_> = chunks_to_write
+            .into_iter()
+            .filter(|(pos, _)| !self.is_void_chunk(*pos))
+            .collect();
         if chunks_to_write.is_empty() {
             return;
         }

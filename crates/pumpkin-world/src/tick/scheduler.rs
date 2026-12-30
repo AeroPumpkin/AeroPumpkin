@@ -62,7 +62,10 @@ impl<'a, T: std::hash::Hash + Eq> ChunkTickScheduler<&'a T> {
         });
 
         if inner.queued_ticks.insert((tick.position, tick.value)) {
-            let index = (offset + tick.delay as usize) % MAX_TICK_DELAY;
+            // `offset` already points at next tick's bucket (`step_tick` advances it
+            // at the start of the current tick), so a `delay`-tick schedule (vanilla
+            // `gameTime + delay`) lands at `offset + delay - 1`.
+            let index = (offset + usize::from(tick.delay.saturating_sub(1))) % MAX_TICK_DELAY;
 
             inner.tick_queue[index].push(OrderedTick {
                 priority: tick.priority,
@@ -135,8 +138,9 @@ impl<'a, T: std::hash::Hash + Eq> ChunkTickScheduler<&'a T> {
 
         for i in 0..MAX_TICK_DELAY {
             let index = (offset + i) % MAX_TICK_DELAY;
+            let delay = (i + 1).min(usize::from(u8::MAX)) as u8;
             res.extend(inner.tick_queue[index].iter().map(|x| ScheduledTick {
-                delay: i as u8,
+                delay,
                 priority: x.priority,
                 position: x.position,
                 value: x.value,
@@ -181,5 +185,64 @@ impl<T> Default for ChunkTickScheduler<T> {
             inner: Mutex::new(None),
             offset: AtomicUsize::new(0),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tick::TickPriority;
+
+    #[test]
+    fn scheduled_tick_fires_after_exact_delay_ticks() {
+        static WATER: u8 = 1;
+        let scheduler = ChunkTickScheduler::default();
+
+        // Tick T: step_tick runs before block/entity scheduling on tick T.
+        assert!(scheduler.step_tick().is_empty());
+        scheduler.schedule_tick(
+            &ScheduledTick {
+                delay: 5,
+                priority: TickPriority::Normal,
+                position: BlockPos::new(0, 0, 0),
+                value: &WATER,
+            },
+            0,
+        );
+
+        // T+1..=T+4 must be empty; T+5 must deliver the tick.
+        for _ in 1..5 {
+            assert!(scheduler.step_tick().is_empty());
+        }
+        let fired = scheduler.step_tick();
+        assert_eq!(fired.len(), 1);
+        assert_eq!(fired[0].position, BlockPos::new(0, 0, 0));
+    }
+
+    #[test]
+    fn to_vec_round_trips_remaining_delay() {
+        static WATER: u8 = 1;
+        let scheduler = ChunkTickScheduler::default();
+        assert!(scheduler.step_tick().is_empty());
+        scheduler.schedule_tick(
+            &ScheduledTick {
+                delay: 5,
+                priority: TickPriority::Normal,
+                position: BlockPos::new(1, 2, 3),
+                value: &WATER,
+            },
+            0,
+        );
+        // Advance 2 ticks -> 3 ticks remaining.
+        assert!(scheduler.step_tick().is_empty());
+        assert!(scheduler.step_tick().is_empty());
+        let saved = scheduler.to_vec();
+        assert_eq!(saved.len(), 1);
+        assert_eq!(saved[0].delay, 3);
+
+        let restored: ChunkTickScheduler<&u8> = saved.into_iter().collect();
+        assert!(restored.step_tick().is_empty());
+        assert!(restored.step_tick().is_empty());
+        assert_eq!(restored.step_tick().len(), 1);
     }
 }

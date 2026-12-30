@@ -218,6 +218,11 @@ pub async fn io_write_work(
         let upgrade_result = run_cpu(move || {
             let mut vec = Vec::with_capacity(data.len());
             for (pos, chunk) in data {
+                // Void-region chunks (Sable sub-level plotyard) are persisted in
+                // `sublevels/*.slvls`, never in main-world `region/*.mca`.
+                if level_for_upgrade.is_void_chunk(pos) {
+                    continue;
+                }
                 match chunk {
                     Chunk::Level(chunk) => vec.push((pos, chunk)),
                     Chunk::Proto(chunk) => {
@@ -236,10 +241,11 @@ pub async fn io_write_work(
         .await;
         let upgrade_failed = match upgrade_result {
             Ok(vec) => {
-                if let Err(e) = level
-                    .chunk_saver
-                    .save_chunks(&level.level_folder, vec)
-                    .await
+                if !vec.is_empty()
+                    && let Err(e) = level
+                        .chunk_saver
+                        .save_chunks(&level.level_folder, vec)
+                        .await
                 {
                     error!("Failed to save chunks: {:?}", e);
                 }

@@ -154,10 +154,13 @@ pub trait FlowingFluid: Send + Sync {
         block_pos: &BlockPos,
         props: &FlowingFluidProperties,
     ) {
+        let current_state = world.get_block_state(block_pos);
         let below_pos = block_pos.down();
         let below_state = world.get_block_state(&below_pos);
         let below_block = Block::from_state_id(below_state.id);
-        let is_hole = physics::can_be_replaced(below_state, below_block, fluid);
+        let is_hole =
+            physics::can_pass_through_wall(current_state, below_state, BlockDirection::Down)
+                && physics::can_be_replaced(below_state, below_block, fluid);
 
         // Try to flow down first
         if is_hole {
@@ -219,7 +222,8 @@ pub trait FlowingFluid: Send + Sync {
         fluid: &'static Fluid,
         block_pos: &BlockPos,
     ) -> Option<FlowingFluidProperties> {
-        let current_state_id = world.get_block_state_id(block_pos);
+        let current_state = world.get_block_state(block_pos);
+        let current_state_id = current_state.id;
         // Sources never change
         if let Some(current_props) = FlowingFluidProperties::from_state_id(current_state_id, fluid)
             && current_props.level == Level::L8
@@ -238,7 +242,12 @@ pub trait FlowingFluid: Send + Sync {
             BlockDirection::East,
         ] {
             let neighbor_pos = block_pos.offset(direction.to_offset());
-            let neighbor_state_id = world.get_block_state_id(&neighbor_pos);
+            let neighbor_state = world.get_block_state(&neighbor_pos);
+            if !physics::can_pass_through_wall(neighbor_state, current_state, direction.opposite())
+            {
+                continue;
+            }
+            let neighbor_state_id = neighbor_state.id;
             let Some(neighbor_props) = self.get_effective_props(fluid, neighbor_state_id) else {
                 continue;
             };
@@ -435,8 +444,8 @@ pub trait FlowingFluid: Send + Sync {
             .get_effective_props(fluid, below_state_id)
             .is_some_and(|p| p.level == Level::L8 && p.falling == Falling::False);
 
-        // Convert to source if below is solid or a source of same fluid
-        below_is_same_source || below_state.is_solid_block()
+        // Convert to source if below is solid (vanilla `isSolid`, true for glass) or a source of same fluid
+        below_is_same_source || below_state.is_solid()
     }
 
     /// Spreads fluid to a target position with the given state.

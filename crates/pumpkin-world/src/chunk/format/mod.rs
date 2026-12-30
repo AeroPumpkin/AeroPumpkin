@@ -219,7 +219,9 @@ where
     let x = nbt.get_int("x")?;
     let y = nbt.get_int("y")?;
     let z = nbt.get_int("z")?;
-    let delay = nbt.get_int("t")? as u8;
+    // Vanilla `SavedTick` stores `triggerTick - gameTime`, which is <= 0 for
+    // overdue ticks saved in an unloaded chunk; clamp instead of wrapping via `as u8`.
+    let delay = nbt.get_int("t")?.clamp(0, i32::from(u8::MAX)) as u8;
     let priority = TickPriority::try_from(nbt.get_int("p")?).ok()?;
     let res_loc_str = nbt.get_string("i")?;
     let res_loc = ResourceLocation::from_str(res_loc_str).ok()?;
@@ -1344,5 +1346,24 @@ mod tests {
                 .unwrap()
                 .id
         );
+    }
+
+    #[test]
+    fn parse_scheduled_tick_clamps_overdue_and_large_delays() {
+        let mut overdue = NbtCompound::new();
+        overdue.put_int("x", 10);
+        overdue.put_int("y", 64);
+        overdue.put_int("z", 20);
+        overdue.put_int("t", -15);
+        overdue.put_int("p", 0);
+        overdue.put_string("i", "minecraft:water".to_string());
+        let parsed = parse_scheduled_tick::<&'static Fluid>(&overdue).expect("parses overdue tick");
+        assert_eq!(parsed.delay, 0);
+
+        let mut large = overdue.clone();
+        large.put_int("t", 1000);
+        let parsed_large =
+            parse_scheduled_tick::<&'static Fluid>(&large).expect("parses large delay tick");
+        assert_eq!(parsed_large.delay, u8::MAX);
     }
 }
