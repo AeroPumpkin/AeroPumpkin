@@ -937,6 +937,16 @@ impl BeltBlockEntity {
         if inventory.flush() {
             notify = true;
         }
+        if length > 0 {
+            let max_pos = length as f32 + 0.5;
+            let before_len = inventory.items.len();
+            inventory
+                .items
+                .retain(|item| item.belt_position >= -0.5 && item.belt_position <= max_pos);
+            if inventory.items.len() != before_len {
+                notify = true;
+            }
+        }
         let speed = self.speed();
         if speed != 0.0 {
             let direction_aware = self.direction_aware_speed(world);
@@ -1006,9 +1016,9 @@ impl BeltBlockEntity {
             let diff = in_front.belt_position - current.belt_position;
             no_movement = diff.abs() <= SPACING;
             movement = if positive {
-                movement.min(diff - SPACING)
+                movement.min(diff - SPACING).max(0.0)
             } else {
-                movement.max(diff + SPACING)
+                movement.max(diff + SPACING).min(0.0)
             };
         }
         let mut diff_to_end = if positive {
@@ -1897,7 +1907,7 @@ impl BeltBlockEntity {
     fn try_inserting_from_side(
         &self,
         world: &Arc<World>,
-        transported: &mut TransportedItemStack,
+        transported: &TransportedItemStack,
         side: BlockDirection,
         simulate: bool,
     ) -> ItemStack {
@@ -1917,17 +1927,20 @@ impl BeltBlockEntity {
         if simulate {
             return ItemStack::EMPTY.clone();
         }
+        // `TransportedItemStack.copy()` so handing off from another belt never
+        // overwrites the source belt's `currentItem` / `lazyClientItem` position.
+        let mut copy = transported.clone();
         let direction_aware = self.direction_aware_speed(world);
-        transported.belt_position = (segment as f32) + 0.5 - direction_aware.signum() / 16.0;
+        copy.belt_position = (segment as f32) + 0.5 - direction_aware.signum() / 16.0;
         let movement_facing = self.movement_facing(world);
         if side.to_axis() != Axis::Y {
-            self.place_from_the_side(world, transported, side, movement_facing);
+            self.place_from_the_side(world, &mut copy, side, movement_facing);
         }
-        transported.prev_side_offset = transported.side_offset;
-        transported.inserted_at = segment;
-        transported.inserted_from = side;
-        transported.prev_belt_position = transported.belt_position;
-        inventory.to_insert.push(transported.clone());
+        copy.prev_side_offset = copy.side_offset;
+        copy.inserted_at = segment;
+        copy.inserted_from = side;
+        copy.prev_belt_position = copy.belt_position;
+        inventory.to_insert.push(copy);
         drop(inventory);
         controller.send_data(world);
         ItemStack::EMPTY.clone()
@@ -2602,7 +2615,7 @@ pub(in crate::mods::create) fn is_occupied(
 fn handle_insertion(
     entity: &Arc<dyn BlockEntity>,
     world: &Arc<World>,
-    transported: &mut TransportedItemStack,
+    transported: &TransportedItemStack,
     side: BlockDirection,
     simulate: bool,
 ) -> ItemStack {
@@ -2666,7 +2679,7 @@ pub(in crate::mods::create) fn handle_insertion_stack(
     handle_insertion(
         entity,
         world,
-        &mut TransportedItemStack::new(stack.clone()),
+        &TransportedItemStack::new(stack.clone()),
         side,
         simulate,
     )
@@ -3312,5 +3325,21 @@ mod tests {
         );
         assert_eq!(*read_back.lock_casing(), Casing::Brass);
         assert_eq!(*read_back.lock_color(), Some("red"));
+    }
+
+    #[test]
+    fn belt_inventory_nbt_preserves_order_and_positions() {
+        let mut inventory = BeltInventory {
+            movement_positive: true,
+            ..BeltInventory::default()
+        };
+        for pos in [0.4375, 10.75, 5.25] {
+            let mut item = TransportedItemStack::new(ItemStack::new(1, &Item::COBBLESTONE));
+            item.belt_position = pos;
+            inventory.to_insert.push(item);
+        }
+        assert!(inventory.flush());
+        let positions: Vec<f32> = inventory.items.iter().map(|i| i.belt_position).collect();
+        assert_eq!(positions, vec![10.75, 5.25, 0.4375]);
     }
 }

@@ -483,7 +483,7 @@ fn optimise_cobble_gen(world: &Arc<World>, breaking_pos: BlockPos, state_id: Blo
         };
         for stack in block_drops(world, block, &params) {
             let remainder = if let Some(target) = &direct {
-                super::belt::insert_from_side(target, world, &stack, BlockDirection::Down)
+                super::belt::insert_from_side(target, world, &stack, BlockDirection::Up)
             } else if let Some(h) = &handler {
                 crate::mods::create::logistics::inventory::insert_stacked(h.as_ref(), &stack, false)
             } else {

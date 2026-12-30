@@ -1308,6 +1308,7 @@ pub struct SlidingDoorBlockEntity {
     /// Animation value in `0.0..=1.0`, matching `LerpedFloat` with speed 0.15.
     animation: Mutex<f32>,
     initialized: std::sync::atomic::AtomicBool,
+    defer_update: std::sync::atomic::AtomicBool,
 }
 
 impl SlidingDoorBlockEntity {
@@ -1317,7 +1318,13 @@ impl SlidingDoorBlockEntity {
             position,
             animation: Mutex::new(0.0),
             initialized: std::sync::atomic::AtomicBool::new(false),
+            defer_update: std::sync::atomic::AtomicBool::new(false),
         }
+    }
+
+    pub fn defer_update(&self) {
+        self.defer_update
+            .store(true, std::sync::atomic::Ordering::Relaxed);
     }
 }
 
@@ -1328,6 +1335,13 @@ impl BlockEntity for SlidingDoorBlockEntity {
         if !is_sliding_door(block) {
             return;
         }
+        if self
+            .defer_update
+            .swap(false, std::sync::atomic::Ordering::Relaxed)
+        {
+            update_sliding_door_redstone(world, &self.position, block);
+        }
+        let state = world.get_block_state_id(&self.position);
         let open = flag(state, "open");
         let target = if open { 1.0f32 } else { 0.0f32 };
         let mut anim = self
@@ -1340,9 +1354,15 @@ impl BlockEntity for SlidingDoorBlockEntity {
         {
             // `SlidingDoorBlockEntity`: start animation at the door's saved `open` state.
             *anim = target;
+            if !open
+                && !flag(state, "visible")
+                && let Some(next) = set_flag(block, state, "visible", true)
+            {
+                drop(anim);
+                world.set_block_state(&self.position, next, BlockFlags::NOTIFY_ALL);
+            }
             return;
         }
-        let was_settled = (*anim - target).abs() < 1e-4;
         if *anim < target {
             *anim = (*anim + 0.15).min(target);
         } else if *anim > target {
@@ -1351,16 +1371,16 @@ impl BlockEntity for SlidingDoorBlockEntity {
         let settled = (*anim - target).abs() < 1e-4;
         drop(anim);
         if !open
-            && !was_settled
             && settled
             && !flag(state, "visible")
             && let Some(next) = set_flag(block, state, "visible", true)
         {
             world.set_block_state(&self.position, next, BlockFlags::NOTIFY_ALL);
+            let shown = world.shown_position(&self.position);
             world.play_sound_fine(
                 Sound::BlockIronDoorClose,
                 SoundCategory::Blocks,
-                &self.position.to_centered_f64(),
+                &shown,
                 0.5,
                 1.0,
             );
@@ -1419,7 +1439,19 @@ fn is_sliding_door(block: &Block) -> bool {
     )
 }
 
-fn sliding_door_hinge(
+fn is_any_door(block: &Block) -> bool {
+    is_sliding_door(block)
+        || matches!(
+            block.name,
+            "copycats:copycat_door"
+                | "copycats:copycat_iron_door"
+                | "copycats:copycat_sliding_door"
+                | "copycats:copycat_folding_door"
+        )
+        || block.name.ends_with("_door")
+}
+
+pub(crate) fn sliding_door_hinge(
     world: &World,
     pos: &BlockPos,
     facing: BlockDirection,
@@ -1429,8 +1461,8 @@ fn sliding_door_hinge(
     let right_pos = pos.offset(facing.rotate_clockwise().to_offset());
     let (lb, ls) = world.get_block_and_state(&left_pos);
     let (rb, rs) = world.get_block_and_state(&right_pos);
-    let has_left = is_sliding_door(lb) && mods::state_prop(ls.id, "half") == Some("lower");
-    let has_right = is_sliding_door(rb) && mods::state_prop(rs.id, "half") == Some("lower");
+    let has_left = is_any_door(lb) && mods::state_prop(ls.id, "half") == Some("lower");
+    let has_right = is_any_door(rb) && mods::state_prop(rs.id, "half") == Some("lower");
     let score = -i32::from(ls.is_full_cube())
         - i32::from(world.get_block_state(&left_pos.up()).is_full_cube())
         + i32::from(rs.is_full_cube())
@@ -1455,7 +1487,7 @@ fn sliding_door_hinge(
     }
 }
 
-fn sliding_door_partner(
+pub(crate) fn sliding_door_partner(
     world: &World,
     pos: &BlockPos,
     block: &Block,
@@ -1477,12 +1509,13 @@ fn sliding_door_partner(
     .then_some((other_pos, other_state.id))
 }
 
-fn set_sliding_door_open(
+pub(crate) fn set_sliding_door_open(
     world: &Arc<World>,
     pos: &BlockPos,
     block: &Block,
     open: bool,
     powered: Option<bool>,
+    play_sound: bool,
 ) {
     let state = world.get_block_state_id(pos);
     if Block::from_state_id(state) != block {
@@ -1509,17 +1542,57 @@ fn set_sliding_door_open(
         let next = set_props(block, s, &updates);
         world.set_block_state(&half_pos, next, BlockFlags::NOTIFY_LISTENERS);
     }
-    world.play_sound_fine(
-        if open {
-            Sound::BlockIronDoorOpen
-        } else {
-            Sound::BlockIronDoorClose
-        },
-        SoundCategory::Blocks,
-        &lower_pos.to_centered_f64(),
-        1.0,
-        0.95,
-    );
+    if play_sound {
+        let shown = world.shown_position(&lower_pos);
+        world.play_sound_fine(
+            if open {
+                Sound::BlockIronDoorOpen
+            } else {
+                Sound::BlockIronDoorClose
+            },
+            SoundCategory::Blocks,
+            &shown,
+            1.0,
+            0.95,
+        );
+    }
+}
+
+fn update_sliding_door_redstone(world: &Arc<World>, pos: &BlockPos, block: &Block) {
+    let state = world.get_block_state_id(pos);
+    if Block::from_state_id(state) != block {
+        return;
+    }
+    let lower_pos = if mods::state_prop(state, "half") == Some("upper") {
+        pos.down()
+    } else {
+        *pos
+    };
+    if let Some(be) = world.get_block_entity(&lower_pos)
+        && let Some(door_be) = be.as_any().downcast_ref::<SlidingDoorBlockEntity>()
+        && door_be
+            .defer_update
+            .load(std::sync::atomic::Ordering::Relaxed)
+    {
+        return;
+    }
+    let upper_pos = lower_pos.up();
+    let mut powered = block_receives_redstone_power(world, &lower_pos)
+        || block_receives_redstone_power(world, &upper_pos);
+    let lower_state = world.get_block_state_id(&lower_pos);
+    let partner = sliding_door_partner(world, &lower_pos, block, lower_state);
+    if let Some((other_lower, _)) = partner {
+        powered |= block_receives_redstone_power(world, &other_lower)
+            || block_receives_redstone_power(world, &other_lower.up());
+    }
+    if powered == flag(lower_state, "powered") {
+        return;
+    }
+    let sound = powered != flag(lower_state, "open");
+    set_sliding_door_open(world, &lower_pos, block, powered, Some(powered), sound);
+    if let Some((other_lower, _)) = partner {
+        set_sliding_door_open(world, &other_lower, block, powered, Some(powered), false);
+    }
 }
 
 impl BlockBehaviour for SlidingDoorBlock {
@@ -1560,8 +1633,13 @@ impl BlockBehaviour for SlidingDoorBlock {
             return;
         }
         if args.world.get_block_entity(args.position).is_none() {
-            args.world
-                .add_block_entity(Arc::new(SlidingDoorBlockEntity::new(*args.position)));
+            let be = Arc::new(SlidingDoorBlockEntity::new(*args.position));
+            be.defer_update();
+            args.world.add_block_entity(be);
+        } else if let Some(be) = args.world.get_block_entity(args.position)
+            && let Some(door_be) = be.as_any().downcast_ref::<SlidingDoorBlockEntity>()
+        {
+            door_be.defer_update();
         }
         let upper = set_props(args.block, args.state_id, &[("half", "upper")]);
         args.world.set_block_state(
@@ -1575,11 +1653,18 @@ impl BlockBehaviour for SlidingDoorBlock {
         let state = args.world.get_block_state_id(args.position);
         let new_open = !flag(state, "open");
         let partner = sliding_door_partner(args.world, args.position, args.block, state);
-        set_sliding_door_open(args.world, args.position, args.block, new_open, None);
+        set_sliding_door_open(
+            args.world,
+            args.position,
+            args.block,
+            new_open,
+            None,
+            new_open,
+        );
         if let Some((other_pos, other_state)) = partner
             && flag(other_state, "open") != new_open
         {
-            set_sliding_door_open(args.world, &other_pos, args.block, new_open, None);
+            set_sliding_door_open(args.world, &other_pos, args.block, new_open, None, false);
         }
         BlockActionResult::Success
     }
@@ -1592,33 +1677,7 @@ impl BlockBehaviour for SlidingDoorBlock {
     }
 
     fn on_neighbor_update(&self, args: OnNeighborUpdateArgs<'_>) {
-        let state = args.world.get_block_state_id(args.position);
-        let lower_pos = if mods::state_prop(state, "half") == Some("upper") {
-            args.position.down()
-        } else {
-            *args.position
-        };
-        let upper_pos = lower_pos.up();
-        let mut powered = block_receives_redstone_power(args.world, &lower_pos)
-            || block_receives_redstone_power(args.world, &upper_pos);
-        let partner = sliding_door_partner(
-            args.world,
-            &lower_pos,
-            args.block,
-            world_state(args.world, &lower_pos),
-        );
-        if let Some((other_lower, _)) = partner {
-            powered |= block_receives_redstone_power(args.world, &other_lower)
-                || block_receives_redstone_power(args.world, &other_lower.up());
-        }
-        let lower_state = args.world.get_block_state_id(&lower_pos);
-        if powered == flag(lower_state, "powered") {
-            return;
-        }
-        set_sliding_door_open(args.world, &lower_pos, args.block, powered, Some(powered));
-        if let Some((other_lower, _)) = partner {
-            set_sliding_door_open(args.world, &other_lower, args.block, powered, Some(powered));
-        }
+        update_sliding_door_redstone(args.world, args.position, args.block);
     }
 
     fn get_state_for_neighbor_update(
@@ -1634,8 +1693,9 @@ impl BlockBehaviour for SlidingDoorBlock {
             {
                 return Block::AIR.default_state.id;
             }
-            let vis = bool_str(flag(args.neighbor_state_id, "visible"));
-            return set_prop(args.block, args.state_id, "visible", vis).unwrap_or(args.state_id);
+            let own_half = if is_lower { "lower" } else { "upper" };
+            return set_prop(args.block, args.neighbor_state_id, "half", own_half)
+                .unwrap_or(args.state_id);
         }
         args.state_id
     }
@@ -1672,10 +1732,6 @@ impl BlockBehaviour for SlidingDoorBlock {
             );
         }
     }
-}
-
-fn world_state(world: &World, pos: &BlockPos) -> BlockStateId {
-    world.get_block_state_id(pos)
 }
 
 // ---------------------------------------------------------------------------

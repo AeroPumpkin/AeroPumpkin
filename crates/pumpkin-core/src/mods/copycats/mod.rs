@@ -9,6 +9,7 @@
 
 use std::any::Any;
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use pumpkin_data::block_properties::Axis;
@@ -38,6 +39,7 @@ use crate::mods::create::contraption::axis_name;
 use crate::mods::create::contraption::entity::{block_state_to_nbt, nbt_to_block_state};
 use crate::mods::create::decoration::{
     bool_str, direction_name, facing_of, flag, set_flag, set_prop, set_props,
+    set_sliding_door_open, sliding_door_hinge, sliding_door_partner,
 };
 use crate::mods::create::kinetics::{self, KineticCell, KineticData, KineticEntity};
 use crate::mods::create::wrench;
@@ -98,12 +100,16 @@ const MULTISTATE_BLOCKS: &[&str] = &[
     "copycats:copycat_slab",
 ];
 
-const DOOR_BLOCKS: &[&str] = &[
-    "copycats:copycat_door",
-    "copycats:copycat_iron_door",
+const HINGED_DOOR_BLOCKS: &[&str] = &["copycats:copycat_door", "copycats:copycat_iron_door"];
+
+const SLIDING_DOOR_BLOCKS: &[&str] = &[
     "copycats:copycat_sliding_door",
     "copycats:copycat_folding_door",
 ];
+
+fn is_copycat_door_name(name: &str) -> bool {
+    HINGED_DOOR_BLOCKS.contains(&name) || SLIDING_DOOR_BLOCKS.contains(&name)
+}
 
 const KINETIC_BLOCKS: &[&str] = &[
     "copycats:copycat_shaft",
@@ -129,11 +135,19 @@ fn is_custom_material(state: BlockStateId) -> bool {
         && name != "minecraft:air"
 }
 
-fn is_paintable_material(mat_block: &Block) -> bool {
-    !mat_block.name.starts_with("create:copycat_")
-        && !mat_block.name.starts_with("copycats:")
-        && !mods::block_has_tag(mat_block, "create:copycat_deny")
-        && (mat_block.default_state.is_full_cube() || mat_block.default_state.is_solid())
+fn is_paintable_material_for(block_name: &str, mat_block: &Block) -> bool {
+    if mat_block.name.starts_with("create:copycat_")
+        || mat_block.name.starts_with("copycats:")
+        || mods::block_has_tag(mat_block, "create:copycat_deny")
+    {
+        return false;
+    }
+    if HINGED_DOOR_BLOCKS.contains(&block_name)
+        && (mat_block.name.ends_with("_door") || mods::block_has_tag(mat_block, "minecraft:doors"))
+    {
+        return true;
+    }
+    mat_block.default_state.is_full_cube() || mat_block.default_state.is_solid()
 }
 
 // ---------------------------------------------------------------------------
@@ -260,6 +274,199 @@ impl BlockEntity for CopycatsBlockEntity {
 
     fn from_nbt(nbt: &NbtCompound, position: BlockPos) -> Self {
         Self::read(BE_COPYCAT, nbt, position)
+    }
+
+    fn chunk_data_nbt(&self) -> Option<NbtCompound> {
+        let mut nbt = NbtCompound::new();
+        self.write_nbt(&mut nbt);
+        Some(nbt)
+    }
+
+    fn on_block_replaced(self: Arc<Self>, world: &Arc<World>, position: &BlockPos) {
+        let consumed = self
+            .data
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .consumed
+            .clone();
+        if !consumed.is_empty() {
+            world.drop_stack_at(position.to_centered_f64(), Vector3::default(), consumed);
+        }
+    }
+
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Sliding/Folding Door Copycat BlockEntity (`copycats:copycat_sliding_door`).
+// Mirrors `CopycatSlidingDoorBlockEntity extends SlidingDoorBlockEntity`.
+// ---------------------------------------------------------------------------
+
+pub struct CopycatSlidingDoorBlockEntity {
+    position: BlockPos,
+    data: Mutex<SingleMaterial>,
+    animation: Mutex<f32>,
+    initialized: AtomicBool,
+    defer_update: AtomicBool,
+}
+
+impl CopycatSlidingDoorBlockEntity {
+    #[must_use]
+    pub fn new(position: BlockPos) -> Self {
+        Self {
+            position,
+            data: Mutex::new(SingleMaterial::default()),
+            animation: Mutex::new(0.0),
+            initialized: AtomicBool::new(false),
+            defer_update: AtomicBool::new(false),
+        }
+    }
+
+    #[must_use]
+    pub fn read(nbt: &NbtCompound, position: BlockPos) -> Self {
+        let be = Self::new(position);
+        let mut d = be
+            .data
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        d.enable_ct = nbt.get_bool("EnableCT").unwrap_or(true);
+        if let Some(mat) = nbt.get_compound("Material")
+            && let Some(state) = nbt_to_block_state(mat)
+        {
+            d.material = state;
+            if let Some(item) = nbt.get_compound("Item")
+                && let Some(stack) = ItemStack::read_item_stack(item)
+            {
+                d.consumed = stack;
+            }
+        }
+        drop(d);
+        be
+    }
+
+    fn defer_update(&self) {
+        self.defer_update.store(true, Ordering::Relaxed);
+    }
+
+    fn has_custom_material(&self) -> bool {
+        is_custom_material(
+            self.data
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .material,
+        )
+    }
+
+    fn clear_material(&self, world: &Arc<World>) -> ItemStack {
+        let mut d = self
+            .data
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let prev = std::mem::replace(&mut d.consumed, ItemStack::EMPTY.clone());
+        d.material = default_material();
+        drop(d);
+        self.sync(world);
+        prev
+    }
+
+    fn set_material(&self, world: &Arc<World>, mat: BlockStateId, item: ItemStack) {
+        let mut d = self
+            .data
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        d.material = mat;
+        d.consumed = item;
+        drop(d);
+        self.sync(world);
+    }
+
+    fn sync(&self, world: &Arc<World>) {
+        if let Some(be) = world.get_block_entity(&self.position) {
+            world.update_block_entity(&be);
+        }
+    }
+}
+
+impl BlockEntity for CopycatSlidingDoorBlockEntity {
+    fn resource_location(&self) -> &'static str {
+        BE_SLIDING_DOOR
+    }
+
+    fn get_position(&self) -> BlockPos {
+        self.position
+    }
+
+    fn tick(&self, world: &Arc<World>) {
+        let state = world.get_block_state_id(&self.position);
+        let block = Block::from_state_id(state);
+        if !SLIDING_DOOR_BLOCKS.contains(&block.name) {
+            return;
+        }
+        if self.defer_update.swap(false, Ordering::Relaxed) {
+            update_copycat_sliding_door_redstone(world, &self.position, block);
+        }
+        let state = world.get_block_state_id(&self.position);
+        let open = flag(state, "open");
+        let target = if open { 1.0f32 } else { 0.0f32 };
+        let mut anim = self
+            .animation
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !self.initialized.swap(true, Ordering::Relaxed) {
+            *anim = target;
+            if !open
+                && !flag(state, "visible")
+                && let Some(next) = set_flag(block, state, "visible", true)
+            {
+                drop(anim);
+                world.set_block_state(&self.position, next, BlockFlags::NOTIFY_ALL);
+            }
+            return;
+        }
+        if *anim < target {
+            *anim = (*anim + 0.15).min(target);
+        } else if *anim > target {
+            *anim = (*anim - 0.15).max(target);
+        }
+        let settled = (*anim - target).abs() < 1e-4;
+        drop(anim);
+        if !open
+            && settled
+            && !flag(state, "visible")
+            && let Some(next) = set_flag(block, state, "visible", true)
+        {
+            world.set_block_state(&self.position, next, BlockFlags::NOTIFY_ALL);
+            let shown = world.shown_position(&self.position);
+            world.play_sound_fine(
+                Sound::BlockIronDoorClose,
+                SoundCategory::Blocks,
+                &shown,
+                0.5,
+                1.0,
+            );
+        }
+    }
+
+    fn write_nbt(&self, nbt: &mut NbtCompound) {
+        let d = self
+            .data
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut item = NbtCompound::new();
+        if !d.consumed.is_empty() {
+            d.consumed.write_item_stack(&mut item);
+        }
+        nbt.put_compound("Item", item);
+        nbt.put_bool("EnableCT", d.enable_ct);
+        if let NbtTag::Compound(mat) = block_state_to_nbt(d.material) {
+            nbt.put_compound("Material", mat);
+        }
+    }
+
+    fn from_nbt(nbt: &NbtCompound, position: BlockPos) -> Self {
+        Self::read(nbt, position)
     }
 
     fn chunk_data_nbt(&self) -> Option<NbtCompound> {
@@ -846,6 +1053,18 @@ fn handle_copycat_paint_or_wrench(args: &mut UseWithItemArgs<'_>) -> Option<Bloc
                 }
                 return Some(BlockActionResult::SuccessServer);
             }
+            if let Some(door) = be.as_any().downcast_ref::<CopycatSlidingDoorBlockEntity>()
+                && door.has_custom_material()
+            {
+                let consumed = door.clear_material(world);
+                if args.player.gamemode.load() != GameMode::Creative && !consumed.is_empty() {
+                    offer_or_drop_stack(args.player.as_ref(), consumed);
+                }
+                if args.player.get_entity().is_sneaking() {
+                    return Some(wrench::use_on(args));
+                }
+                return Some(BlockActionResult::SuccessServer);
+            }
             if let Some(kin) = be.as_any().downcast_ref::<CopycatKineticBlockEntity>()
                 && kin.has_custom_material()
             {
@@ -894,7 +1113,7 @@ fn handle_copycat_paint_or_wrench(args: &mut UseWithItemArgs<'_>) -> Option<Bloc
     }
 
     let mat_block = Block::from_item_id(args.item_stack.item.id)?;
-    if !is_paintable_material(mat_block) {
+    if !is_paintable_material_for(block_name, mat_block) {
         return None;
     }
     let be = world.get_block_entity(pos)?;
@@ -906,21 +1125,13 @@ fn handle_copycat_paint_or_wrench(args: &mut UseWithItemArgs<'_>) -> Option<Bloc
             false
         } else {
             single.set_material(world, mat_state, one);
-            // Copycats doors paint both halves together.
-            if DOOR_BLOCKS.contains(&block_name) {
-                let other_pos = if mods::state_prop(state, "half") == Some("upper") {
-                    pos.down()
-                } else {
-                    pos.up()
-                };
-                if world.get_block(&other_pos).id == args.block.id
-                    && let Some(other_be) = world.get_block_entity(&other_pos)
-                    && let Some(other_single) =
-                        other_be.as_any().downcast_ref::<CopycatsBlockEntity>()
-                {
-                    other_single.set_material(world, mat_state, ItemStack::EMPTY.clone());
-                }
-            }
+            true
+        }
+    } else if let Some(door) = be.as_any().downcast_ref::<CopycatSlidingDoorBlockEntity>() {
+        if door.has_custom_material() {
+            false
+        } else {
+            door.set_material(world, mat_state, one);
             true
         }
     } else if let Some(kin) = be.as_any().downcast_ref::<CopycatKineticBlockEntity>() {
@@ -1399,7 +1610,7 @@ impl BlockMetadata for CopycatsBlock {
                 + PIPE_BLOCKS.len(),
         );
         for &n in SINGLE_BLOCKS {
-            if !DOOR_BLOCKS.contains(&n) {
+            if !is_copycat_door_name(n) {
                 names.push(n);
             }
         }
@@ -1547,10 +1758,23 @@ impl BlockBehaviour for CopycatsBlock {
 }
 
 // ---------------------------------------------------------------------------
-// Copycat doors (`copycat_door`, `copycat_iron_door`, `copycat_sliding_door`, `copycat_folding_door`).
+// Copycat doors (`copycat_door`, `copycat_iron_door`) and
+// Copycat sliding/folding doors (`copycat_sliding_door`, `copycat_folding_door`).
 // ---------------------------------------------------------------------------
 
-fn set_door_open(
+fn toggle_door_ct(world: &Arc<World>, pos: &BlockPos, block: &Block, state: BlockStateId) -> bool {
+    let next_ct = !flag(state, "ct");
+    let Some(next) = set_flag(block, state, "ct", next_ct) else {
+        return false;
+    };
+    world.set_block_state(pos, next, BlockFlags::NOTIFY_ALL);
+    if let Some(be) = world.get_block_entity(pos) {
+        world.update_block_entity(&be);
+    }
+    true
+}
+
+fn set_hinged_door_open(
     world: &Arc<World>,
     lower_pos: &BlockPos,
     block: &Block,
@@ -1563,20 +1787,31 @@ fn set_door_open(
         props.push(("powered", bool_str(p)));
     }
     let next_lower = set_props(block, lower_state, &props);
-    world.set_block_state(lower_pos, next_lower, BlockFlags::NOTIFY_ALL);
+    world.set_block_state(lower_pos, next_lower, BlockFlags::NOTIFY_LISTENERS);
     let upper_pos = lower_pos.up();
     if world.get_block(&upper_pos).id == block.id {
         let upper_state = world.get_block_state_id(&upper_pos);
         let next_upper = set_props(block, upper_state, &props);
-        world.set_block_state(&upper_pos, next_upper, BlockFlags::NOTIFY_ALL);
+        world.set_block_state(&upper_pos, next_upper, BlockFlags::NOTIFY_LISTENERS);
     }
+}
+
+fn mirror_door_half(
+    block: &Block,
+    own_state: BlockStateId,
+    neighbor_state: BlockStateId,
+    is_lower: bool,
+) -> BlockStateId {
+    let own_half = if is_lower { "lower" } else { "upper" };
+    let own_ct = bool_str(flag(own_state, "ct"));
+    set_props(block, neighbor_state, &[("half", own_half), ("ct", own_ct)])
 }
 
 pub struct CopycatDoorBlock;
 
 impl BlockMetadata for CopycatDoorBlock {
     fn ids() -> Box<[BlockId]> {
-        crate::mods::ported_blocks(MOD_ID, DOOR_BLOCKS)
+        crate::mods::ported_blocks(MOD_ID, HINGED_DOOR_BLOCKS)
     }
 }
 
@@ -1592,24 +1827,24 @@ impl BlockBehaviour for CopycatDoorBlock {
             .get_entity()
             .get_horizontal_facing()
             .to_block_direction();
+        let hinge = sliding_door_hinge(
+            args.world,
+            args.position,
+            facing,
+            args.use_item_on.cursor_pos,
+        );
         let powered = block_receives_redstone_power(args.world, args.position)
             || block_receives_redstone_power(args.world, &args.position.up());
-        let cursor = args.use_item_on.cursor_pos;
-        let right = match facing {
-            BlockDirection::North => cursor.x > 0.5,
-            BlockDirection::South => cursor.x < 0.5,
-            BlockDirection::East => cursor.z > 0.5,
-            _ => cursor.z < 0.5,
-        };
         set_props(
             args.block,
             args.block.default_state.id,
             &[
                 ("facing", direction_name(facing)),
                 ("half", "lower"),
-                ("hinge", if right { "right" } else { "left" }),
+                ("hinge", hinge),
                 ("open", bool_str(powered)),
                 ("powered", bool_str(powered)),
+                ("ct", "true"),
             ],
         )
     }
@@ -1621,18 +1856,26 @@ impl BlockBehaviour for CopycatDoorBlock {
             if args.world.get_block_state(&upper_pos).replaceable() {
                 let upper = set_prop(args.block, args.state_id, "half", "upper")
                     .unwrap_or(args.block.default_state.id);
-                args.world
-                    .set_block_state(&upper_pos, upper, BlockFlags::NOTIFY_ALL);
+                args.world.set_block_state(
+                    &upper_pos,
+                    upper,
+                    BlockFlags::NOTIFY_ALL | BlockFlags::SKIP_BLOCK_ADDED_CALLBACK,
+                );
                 ensure_block_entity(args.world, &upper_pos, args.block.name);
             }
         }
     }
 
     fn normal_use(&self, args: NormalUseArgs<'_>) -> BlockActionResult {
+        let state = args.world.get_block_state_id(args.position);
+        if args.player.get_entity().is_sneaking()
+            && toggle_door_ct(args.world, args.position, args.block, state)
+        {
+            return BlockActionResult::Success;
+        }
         if args.block.name == "copycats:copycat_iron_door" {
             return BlockActionResult::Pass;
         }
-        let state = args.world.get_block_state_id(args.position);
         let lower_pos = if mods::state_prop(state, "half") == Some("upper") {
             args.position.down()
         } else {
@@ -1643,7 +1886,7 @@ impl BlockBehaviour for CopycatDoorBlock {
         }
         let lower_state = args.world.get_block_state_id(&lower_pos);
         let open = !flag(lower_state, "open");
-        set_door_open(args.world, &lower_pos, args.block, open, None);
+        set_hinged_door_open(args.world, &lower_pos, args.block, open, None);
         let shown = args.world.shown_position(&lower_pos);
         args.world.play_sound_fine(
             if open {
@@ -1682,7 +1925,7 @@ impl BlockBehaviour for CopycatDoorBlock {
         if powered == flag(lower_state, "powered") {
             return;
         }
-        set_door_open(args.world, &lower_pos, args.block, powered, Some(powered));
+        set_hinged_door_open(args.world, &lower_pos, args.block, powered, Some(powered));
     }
 
     fn get_state_for_neighbor_update(
@@ -1698,6 +1941,194 @@ impl BlockBehaviour for CopycatDoorBlock {
             {
                 return Block::AIR.default_state.id;
             }
+            return mirror_door_half(args.block, args.state_id, args.neighbor_state_id, is_lower);
+        }
+        args.state_id
+    }
+
+    fn broken(&self, args: BrokenArgs<'_>) {
+        let other_pos = if mods::state_prop(args.state.id, "half") == Some("upper") {
+            args.position.down()
+        } else {
+            args.position.up()
+        };
+        if args.world.get_block(&other_pos).id == args.block.id {
+            args.world.break_block(
+                &other_pos,
+                Some(args.player),
+                BlockFlags::SKIP_DROPS | BlockFlags::NOTIFY_ALL,
+            );
+        }
+    }
+
+    fn on_state_replaced(&self, args: OnStateReplacedArgs<'_>) {
+        if args.moved {
+            return;
+        }
+        let other_pos = if mods::state_prop(args.old_state_id, "half") == Some("upper") {
+            args.position.down()
+        } else {
+            args.position.up()
+        };
+        if args.world.get_block(&other_pos).id == args.block.id {
+            args.world.break_block(
+                &other_pos,
+                None,
+                BlockFlags::SKIP_DROPS | BlockFlags::NOTIFY_ALL,
+            );
+        }
+    }
+}
+
+fn update_copycat_sliding_door_redstone(world: &Arc<World>, pos: &BlockPos, block: &Block) {
+    let state = world.get_block_state_id(pos);
+    if Block::from_state_id(state).id != block.id {
+        return;
+    }
+    let lower_pos = if mods::state_prop(state, "half") == Some("upper") {
+        pos.down()
+    } else {
+        *pos
+    };
+    if let Some(be) = world.get_block_entity(&lower_pos)
+        && let Some(door_be) = be.as_any().downcast_ref::<CopycatSlidingDoorBlockEntity>()
+        && door_be.defer_update.load(Ordering::Relaxed)
+    {
+        return;
+    }
+    let upper_pos = lower_pos.up();
+    let mut powered = block_receives_redstone_power(world, &lower_pos)
+        || block_receives_redstone_power(world, &upper_pos);
+    let lower_state = world.get_block_state_id(&lower_pos);
+    let partner = sliding_door_partner(world, &lower_pos, block, lower_state);
+    if let Some((other_lower, _)) = partner {
+        powered |= block_receives_redstone_power(world, &other_lower)
+            || block_receives_redstone_power(world, &other_lower.up());
+    }
+    if powered == flag(lower_state, "powered") {
+        return;
+    }
+    let sound = powered != flag(lower_state, "open");
+    set_sliding_door_open(world, &lower_pos, block, powered, Some(powered), sound);
+    if let Some((other_lower, _)) = partner {
+        set_sliding_door_open(world, &other_lower, block, powered, Some(powered), false);
+    }
+}
+
+/// Copycats+'s `CopycatSlidingDoorBlock` (`copycat_sliding_door` and `copycat_folding_door`).
+pub struct CopycatSlidingDoorBlock;
+
+impl BlockMetadata for CopycatSlidingDoorBlock {
+    fn ids() -> Box<[BlockId]> {
+        crate::mods::ported_blocks(MOD_ID, SLIDING_DOOR_BLOCKS)
+    }
+}
+
+impl BlockBehaviour for CopycatSlidingDoorBlock {
+    fn can_place_at(&self, args: CanPlaceAtArgs<'_>) -> bool {
+        let above = args.position.up();
+        args.block_accessor.get_block_state(&above).replaceable()
+    }
+
+    fn on_place(&self, args: OnPlaceArgs<'_>) -> BlockStateId {
+        let facing = args
+            .player
+            .get_entity()
+            .get_horizontal_facing()
+            .to_block_direction();
+        let hinge = sliding_door_hinge(
+            args.world,
+            args.position,
+            facing,
+            args.use_item_on.cursor_pos,
+        );
+        set_props(
+            args.block,
+            args.block.default_state.id,
+            &[
+                ("facing", direction_name(facing)),
+                ("half", "lower"),
+                ("hinge", hinge),
+                ("open", "false"),
+                ("powered", "false"),
+                ("visible", "true"),
+                ("ct", "true"),
+            ],
+        )
+    }
+
+    fn placed(&self, args: PlacedArgs<'_>) {
+        ensure_block_entity(args.world, args.position, args.block.name);
+        if let Some(be) = args.world.get_block_entity(args.position)
+            && let Some(door_be) = be.as_any().downcast_ref::<CopycatSlidingDoorBlockEntity>()
+        {
+            door_be.defer_update();
+        }
+        if mods::state_prop(args.state_id, "half") == Some("lower") {
+            let upper_pos = args.position.up();
+            if args.world.get_block_state(&upper_pos).replaceable() {
+                let upper = set_prop(args.block, args.state_id, "half", "upper")
+                    .unwrap_or(args.block.default_state.id);
+                args.world.set_block_state(
+                    &upper_pos,
+                    upper,
+                    BlockFlags::NOTIFY_ALL | BlockFlags::SKIP_BLOCK_ADDED_CALLBACK,
+                );
+                ensure_block_entity(args.world, &upper_pos, args.block.name);
+            }
+        }
+    }
+
+    fn normal_use(&self, args: NormalUseArgs<'_>) -> BlockActionResult {
+        let state = args.world.get_block_state_id(args.position);
+        if args.player.get_entity().is_sneaking()
+            && toggle_door_ct(args.world, args.position, args.block, state)
+        {
+            return BlockActionResult::Success;
+        }
+        let new_open = !flag(state, "open");
+        let partner = sliding_door_partner(args.world, args.position, args.block, state);
+        set_sliding_door_open(
+            args.world,
+            args.position,
+            args.block,
+            new_open,
+            None,
+            new_open,
+        );
+        if let Some((other_pos, other_state)) = partner
+            && flag(other_state, "open") != new_open
+        {
+            set_sliding_door_open(args.world, &other_pos, args.block, new_open, None, false);
+        }
+        BlockActionResult::Success
+    }
+
+    fn use_with_item(&self, mut args: UseWithItemArgs<'_>) -> BlockActionResult {
+        if let Some(res) = handle_copycat_paint_or_wrench(&mut args) {
+            return res;
+        }
+        BlockActionResult::PassToDefaultBlockAction
+    }
+
+    fn on_neighbor_update(&self, args: OnNeighborUpdateArgs<'_>) {
+        update_copycat_sliding_door_redstone(args.world, args.position, args.block);
+    }
+
+    fn get_state_for_neighbor_update(
+        &self,
+        args: GetStateForNeighborUpdateArgs<'_>,
+    ) -> BlockStateId {
+        let is_lower = mods::state_prop(args.state_id, "half") == Some("lower");
+        if args.direction.to_axis() == Axis::Y && is_lower == (args.direction == BlockDirection::Up)
+        {
+            if Block::from_state_id(args.neighbor_state_id).id != args.block.id
+                || mods::state_prop(args.neighbor_state_id, "half")
+                    == mods::state_prop(args.state_id, "half")
+            {
+                return Block::AIR.default_state.id;
+            }
+            return mirror_door_half(args.block, args.state_id, args.neighbor_state_id, is_lower);
         }
         args.state_id
     }
@@ -1830,6 +2261,7 @@ pub fn register_blocks(blocks: &mut crate::block::registry::BlockRegistry) {
     }
     blocks.register(CopycatsBlock);
     blocks.register(CopycatDoorBlock);
+    blocks.register(CopycatSlidingDoorBlock);
 }
 
 pub fn register_items(items: &mut crate::item::registry::ItemRegistry) {
@@ -1844,10 +2276,7 @@ pub fn register_items(items: &mut crate::item::registry::ItemRegistry) {
 pub(crate) fn create_block_entity(kind: &str, position: BlockPos) -> Option<Arc<dyn BlockEntity>> {
     match kind {
         BE_COPYCAT => Some(Arc::new(CopycatsBlockEntity::new(BE_COPYCAT, position))),
-        BE_SLIDING_DOOR => Some(Arc::new(CopycatsBlockEntity::new(
-            BE_SLIDING_DOOR,
-            position,
-        ))),
+        BE_SLIDING_DOOR => Some(Arc::new(CopycatSlidingDoorBlockEntity::new(position))),
         BE_FLUID_PIPE => Some(Arc::new(CopycatsBlockEntity::new(BE_FLUID_PIPE, position))),
         BE_GLASS_FLUID_PIPE => Some(Arc::new(CopycatsBlockEntity::new(
             BE_GLASS_FLUID_PIPE,
@@ -1873,11 +2302,7 @@ pub(crate) fn block_entity_from_nbt(
         BE_COPYCAT => Some(Arc::new(CopycatsBlockEntity::read(
             BE_COPYCAT, nbt, position,
         ))),
-        BE_SLIDING_DOOR => Some(Arc::new(CopycatsBlockEntity::read(
-            BE_SLIDING_DOOR,
-            nbt,
-            position,
-        ))),
+        BE_SLIDING_DOOR => Some(Arc::new(CopycatSlidingDoorBlockEntity::read(nbt, position))),
         BE_FLUID_PIPE => Some(Arc::new(CopycatsBlockEntity::read(
             BE_FLUID_PIPE,
             nbt,
