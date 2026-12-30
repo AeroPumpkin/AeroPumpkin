@@ -1000,6 +1000,8 @@ fn is_pipe_like(block: &Block) -> bool {
             | MECHANICAL_PUMP
             | SMART_FLUID_PIPE
             | FLUID_VALVE
+            | "copycats:copycat_fluid_pipe"
+            | "copycats:copycat_glass_fluid_pipe"
     )
 }
 
@@ -1007,8 +1009,10 @@ fn is_pipe_like(block: &Block) -> bool {
 #[must_use]
 pub fn pipe_open_towards(block: &Block, state: BlockStateId, side: BlockDirection) -> bool {
     match block.name {
-        FLUID_PIPE | ENCASED_FLUID_PIPE => flag(state, direction_name(side)),
-        GLASS_FLUID_PIPE => {
+        FLUID_PIPE | ENCASED_FLUID_PIPE | "copycats:copycat_fluid_pipe" => {
+            flag(state, direction_name(side))
+        }
+        GLASS_FLUID_PIPE | "copycats:copycat_glass_fluid_pipe" => {
             mods::state_prop(state, "axis")
                 == Some(crate::mods::create::contraption::axis_name(side.to_axis()))
         }

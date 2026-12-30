@@ -61,7 +61,12 @@ pub(crate) fn set_flag(
     set_prop(block, state, name, if value { "true" } else { "false" })
 }
 
-fn set_prop(block: &Block, state: BlockStateId, name: &str, way: &str) -> Option<BlockStateId> {
+pub(crate) fn set_prop(
+    block: &Block,
+    state: BlockStateId,
+    name: &str,
+    way: &str,
+) -> Option<BlockStateId> {
     let props: Vec<(&str, &str)> = mods::state_props(state)
         .iter()
         .map(|(k, v)| (*k, if *k == name { way } else { *v }))
@@ -2063,19 +2068,20 @@ impl BlockBehaviour for CopycatBlock {
             return BlockActionResult::PassToDefaultBlockAction;
         };
         if mat_block.name.starts_with("create:copycat_")
-            || !mat_block.default_state.is_full_cube()
+            || mat_block.name.starts_with("copycats:")
+            || !(mat_block.default_state.is_full_cube() || mat_block.default_state.is_solid())
             || mods::block_has_tag(mat_block, "create:copycat_deny")
         {
-            return BlockActionResult::PassToDefaultBlockAction;
+            return BlockActionResult::Pass;
         }
         let Some(entity) = args.world.get_block_entity(args.position) else {
-            return BlockActionResult::PassToDefaultBlockAction;
+            return BlockActionResult::Pass;
         };
         let Some(copycat) = entity.as_any().downcast_ref::<CopycatBlockEntity>() else {
-            return BlockActionResult::PassToDefaultBlockAction;
+            return BlockActionResult::Pass;
         };
         if copycat.has_custom_material() {
-            return BlockActionResult::PassToDefaultBlockAction;
+            return BlockActionResult::Pass;
         }
         *copycat
             .material
@@ -2089,10 +2095,11 @@ impl BlockBehaviour for CopycatBlock {
         if args.player.gamemode.load() != GameMode::Creative {
             args.item_stack.decrement(1);
         }
+        let shown = args.world.shown_position(args.position);
         args.world.play_sound_fine(
             Sound::BlockStonePlace,
             SoundCategory::Blocks,
-            &args.position.to_centered_f64(),
+            &shown,
             1.0,
             0.75,
         );

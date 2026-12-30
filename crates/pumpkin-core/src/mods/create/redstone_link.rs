@@ -1212,6 +1212,9 @@ impl BlockBehaviour for LecternControllerBlock {
     }
 
     fn on_state_replaced(&self, args: OnStateReplacedArgs<'_>) {
+        if args.moved {
+            return;
+        }
         let new_block = Block::from_state_id(args.world.get_block_state_id(args.position));
         if new_block.id != args.block.id
             && let Some(be) = lectern_at(args.world, args.position)

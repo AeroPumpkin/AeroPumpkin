@@ -1717,14 +1717,28 @@ impl World {
             entity.tick(entity.as_ref(), server_ref);
 
             let entity_inner = entity.get_entity();
-            let entity_pos = entity_inner.pos.load();
-            let entity_bb = entity_inner.bounding_box.load();
+            let raw_pos = entity_inner.pos.load();
+            let raw_bb = entity_inner.bounding_box.load();
+            let (entity_pos, entity_bb, effective_chunk) =
+                if self.has_sublevels.load(Ordering::Relaxed)
+                    && sublevel::SubLevelManager::is_plot_chunk(*entity_chunk)
+                    && let Some(shown) = self.lock_sublevels().parked_to_world(raw_pos)
+                {
+                    let delta = shown - raw_pos;
+                    (
+                        shown,
+                        BoundingBox::new(raw_bb.min + delta, raw_bb.max + delta),
+                        BlockPos::floored_v(shown).chunk_position(),
+                    )
+                } else {
+                    (raw_pos, raw_bb, *entity_chunk)
+                };
 
             for (player, player_pos, player_bb, player_chunk) in &players_cache {
                 if player.living_entity.health.load() > 0.0
                     && !player.is_spectator()
-                    && (player_chunk.x - entity_chunk.x).abs() <= 1
-                    && (player_chunk.y - entity_chunk.y).abs() <= 1
+                    && (player_chunk.x - effective_chunk.x).abs() <= 1
+                    && (player_chunk.y - effective_chunk.y).abs() <= 1
                     && (player_pos.x - entity_pos.x).abs() < 5.0
                     && (player_pos.y - entity_pos.y).abs() < 5.0
                     && (player_pos.z - entity_pos.z).abs() < 5.0
@@ -2538,6 +2552,10 @@ impl World {
             if collided {
                 positions.push((collisions.len(), pos));
             }
+        }
+
+        if self.has_sublevels.load(Ordering::Relaxed) {
+            collisions.extend(self.sublevel_block_collisions(bounding_box));
         }
 
         (collisions, positions)
@@ -5685,6 +5703,20 @@ impl World {
         if stack.is_empty() {
             return None;
         }
+
+        // Items dropped from blocks/machines inside a Sable sub-level plot must
+        // spawn in world space where the sub-level is displayed so players can
+        // collect them and they collide with the sub-level deck.
+        let position = if self.has_sublevels.load(Ordering::Relaxed)
+            && sublevel::SubLevelManager::is_plot_chunk(
+                BlockPos::floored_v(position).chunk_position(),
+            )
+            && let Some(shown) = self.lock_sublevels().parked_to_world(position)
+        {
+            shown
+        } else {
+            position
+        };
 
         // A package item dropped in the world is a box, not a dropped item
         // (`PackageItem.hasCustomEntity` and `createEntity`).

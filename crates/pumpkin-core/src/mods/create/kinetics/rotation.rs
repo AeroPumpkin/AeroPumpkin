@@ -156,10 +156,15 @@ pub fn rotation(block: &Block, state: BlockStateId) -> Option<Rotation> {
         // Create Crafts & Additions' rotor & terminals (`RotatedPillarKineticBlock`).
         | "createaddition:rotor"
         | "createaddition:motor_terminal"
-        | "createaddition:generator_terminal" => (Shafts::AlongAxis, Cog::None),
+        | "createaddition:generator_terminal"
+        | "copycats:copycat_shaft" => (Shafts::AlongAxis, Cog::None),
         // The `AugerCogBlock` on it is a small cogwheel.
-        "create:cogwheel" | "simulated:auger_cog" => (Shafts::AlongAxis, Cog::Small),
-        "create:large_cogwheel" => (Shafts::AlongAxis, Cog::Large),
+        "create:cogwheel" | "simulated:auger_cog" | "copycats:copycat_cogwheel" => {
+            (Shafts::AlongAxis, Cog::Small)
+        }
+        "create:large_cogwheel" | "copycats:copycat_large_cogwheel" => {
+            (Shafts::AlongAxis, Cog::Large)
+        }
         "create:andesite_encased_cogwheel" | "create:brass_encased_cogwheel" => {
             (Shafts::EncasedCog, Cog::Small)
         }

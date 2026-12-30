@@ -6,6 +6,7 @@
 //! mods run; each port lives in its own module here.
 
 pub mod aeronautics;
+pub mod copycats;
 pub mod create;
 pub mod create_enchantment_industry;
 pub mod createaddition;
@@ -265,6 +266,7 @@ pub fn register_blocks(blocks: &mut crate::block::registry::BlockRegistry) {
     dndecor::register_blocks(blocks);
     create_enchantment_industry::register_blocks(blocks);
     createaddition::register_blocks(blocks);
+    copycats::register_blocks(blocks);
     blocks.register(aeronautics::levitite::LevititeBlendBlock);
     blocks.register(sails::SailBlock);
     blocks.register(sails::SailFrameBlock);
@@ -280,6 +282,7 @@ pub fn register_items(items: &mut crate::item::registry::ItemRegistry) {
     dndecor::register_items(items);
     create_enchantment_industry::register_items(items);
     createaddition::register_items(items);
+    copycats::register_items(items);
 }
 
 /// Whether `stack` holds the item `name` (`namespace:path`) the profile
@@ -363,6 +366,11 @@ pub(crate) fn create_block_entity(
             .then(|| createaddition::create_block_entity(kind, position))
             .flatten()
     })
+    .or_else(|| {
+        active("copycats")
+            .then(|| copycats::create_block_entity(kind, position))
+            .flatten()
+    })
 }
 
 /// The same from the NBT a chunk or a move kept of it.
@@ -404,6 +412,11 @@ pub(crate) fn block_entity_from_nbt(
             .then(|| createaddition::block_entity_from_nbt(kind, nbt, position))
             .flatten()
     })
+    .or_else(|| {
+        active("copycats")
+            .then(|| copycats::block_entity_from_nbt(kind, nbt, position))
+            .flatten()
+    })
 }
 
 /// What gives an entity of a mod's type its behaviour (`EntityType.create`),
@@ -431,9 +444,9 @@ pub(crate) fn entity_constructor(
         create::contraption::seat::SEAT if active("create") => Some(|entity| {
             create::contraption::seat::SeatEntity::from_entity(entity) as EntityBaseRef
         }),
-        interiors::BIG_SEAT if active("interiors") => Some(|entity| {
-            interiors::BigSeatEntity::from_entity(entity) as EntityBaseRef
-        }),
+        interiors::BIG_SEAT if active("interiors") => {
+            Some(|entity| interiors::BigSeatEntity::from_entity(entity) as EntityBaseRef)
+        }
         create::trains::train::CARRIAGE_CONTRAPTION_ENTITY if active("create") => Some(|entity| {
             create::trains::train::CarriageContraptionEntity::from_entity(entity) as EntityBaseRef
         }),

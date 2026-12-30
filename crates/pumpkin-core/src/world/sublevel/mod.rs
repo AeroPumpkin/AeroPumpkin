@@ -557,10 +557,19 @@ struct Turn {
 }
 
 impl Turn {
-    /// The turn a turned pose is closest to. A body turned level by the
-    /// assembler is placed about up.
-    fn of_pose([_qx, qy, _qz, qw]: [f32; 4]) -> Self {
-        let yaw = 2.0 * qy.atan2(qw);
+    /// The turn a turned pose is closest to. Projects the rotated horizontal
+    /// basis onto the XZ plane so yaw remains well-defined even when the
+    /// sub-level is rolled upside down or pitched.
+    fn of_pose([qx, qy, qz, qw]: [f32; 4]) -> Self {
+        let fx = 1.0 - 2.0 * (qy * qy + qz * qz);
+        let fz = 2.0 * (qx * qz - qw * qy);
+        let yaw = if fx * fx + fz * fz > 1.0e-4 {
+            (-fz).atan2(fx)
+        } else {
+            let zx = 2.0 * (qx * qz + qw * qy);
+            let zz = 1.0 - 2.0 * (qx * qx + qy * qy);
+            zx.atan2(zz)
+        };
         let turns = (yaw / std::f32::consts::FRAC_PI_2).round().rem_euclid(4.0) as u8;
         Self {
             axis: Axis::Y,
@@ -632,9 +641,13 @@ impl Turn {
 /// Where within its block the pivot comes to rest once the sub-level is
 /// turned by `turn`, given where it sat at assembly: the pivot's offset from
 /// its anchor, turned with it, as a fraction of a block per axis.
-fn pivot_place(from_anchor: [f64; 3], turn: Turn) -> [f32; 3] {
+fn pivot_place_f64(from_anchor: [f64; 3], turn: Turn) -> [f64; 3] {
     let turned = placed(from_anchor, turn);
-    std::array::from_fn(|axis| (turned[axis] as f32).rem_euclid(1.0))
+    std::array::from_fn(|axis| turned[axis].rem_euclid(1.0))
+}
+
+fn pivot_place(from_anchor: [f64; 3], turn: Turn) -> [f32; 3] {
+    pivot_place_f64(from_anchor, turn).map(|v| v as f32)
 }
 
 /// Where the pivot of a sub-level at `position` is written back to the world
@@ -642,10 +655,8 @@ fn pivot_place(from_anchor: [f64; 3], turn: Turn) -> [f32; 3] {
 /// where the body rests. Within the alignment's tolerance of a block boundary
 /// the live pose rounds a block off.
 fn placed_pivot(position: [f64; 3], from_anchor: Vector3<f64>, turn: Turn) -> [f64; 3] {
-    let place = pivot_place([from_anchor.x, from_anchor.y, from_anchor.z], turn);
-    std::array::from_fn(|axis| {
-        (position[axis] - f64::from(place[axis])).round() + f64::from(place[axis])
-    })
+    let place = pivot_place_f64([from_anchor.x, from_anchor.y, from_anchor.z], turn);
+    std::array::from_fn(|axis| (position[axis] - place[axis]).round() + place[axis])
 }
 
 /// The world axis a turn is about, read off its unit vector; `None` for a
@@ -701,27 +712,42 @@ const fn chunk_in_plot(chunk: Vector2<i32>, plot: Vector2<i32>) -> bool {
         && (chunk.y >> PLOT_LOG_SIZE) == (PLOTYARD_ORIGIN + plot.y)
 }
 
-/// Maps a glue entity's parked AABB back into world space using the same
-/// quarter-turn and pivot translation as the blocks it holds.
+/// Exact integer world block position where parked block `(bx, by, bz)` lands.
+fn unparked_block_pos(block: [i32; 3], pivot: [f64; 3], pose: [f64; 3], turn: Turn) -> [i32; 3] {
+    let place = placed_block(
+        [
+            f64::from(block[0]) - pivot[0],
+            f64::from(block[1]) - pivot[1],
+            f64::from(block[2]) - pivot[2],
+        ],
+        turn,
+    );
+    std::array::from_fn(|axis| (pose[axis] + place[axis] + 1.0e-6).floor() as i32)
+}
+
+/// Maps a glue entity's parked AABB back into world space using the exact same
+/// block-cell mapping as the blocks it holds, so glue can never drift off its
+/// blocks regardless of pivot fraction or orientation.
 fn unparked_glue_bounds(bounds: [f64; 6], pivot: [f64; 3], pose: [f64; 3], turn: Turn) -> [f64; 6] {
-    let lands = |corner: [f64; 3]| {
-        let local = [
-            corner[0] - pivot[0],
-            corner[1] - pivot[1],
-            corner[2] - pivot[2],
-        ];
-        let turned = placed(local, turn);
-        std::array::from_fn::<f64, 3, _>(|axis| (pose[axis] + turned[axis]).round())
-    };
-    let from = lands([bounds[0], bounds[1], bounds[2]]);
-    let to = lands([bounds[3], bounds[4], bounds[5]]);
+    let min_b = [
+        bounds[0].round() as i32,
+        bounds[1].round() as i32,
+        bounds[2].round() as i32,
+    ];
+    let max_b = [
+        (bounds[3].round() as i32 - 1).max(min_b[0]),
+        (bounds[4].round() as i32 - 1).max(min_b[1]),
+        (bounds[5].round() as i32 - 1).max(min_b[2]),
+    ];
+    let a = unparked_block_pos(min_b, pivot, pose, turn);
+    let b = unparked_block_pos(max_b, pivot, pose, turn);
     [
-        from[0].min(to[0]),
-        from[1].min(to[1]),
-        from[2].min(to[2]),
-        from[0].max(to[0]),
-        from[1].max(to[1]),
-        from[2].max(to[2]),
+        f64::from(a[0].min(b[0])),
+        f64::from(a[1].min(b[1])),
+        f64::from(a[2].min(b[2])),
+        f64::from(a[0].max(b[0]) + 1),
+        f64::from(a[1].max(b[1]) + 1),
+        f64::from(a[2].max(b[2]) + 1),
     ]
 }
 
@@ -1315,13 +1341,12 @@ impl SubLevelManager {
         Some(Turn::of_pose(self.pose_of(id)?.orientation))
     }
 
-    /// Lets a turn on sub-level `id` go for its disassembly, which places it
-    /// at `turn` from here on.
+    /// Locks the quarter turn sub-level `id` will be placed at during disassembly
+    /// and releases any bearing spin holding it.
     fn settle_placement(&mut self, id: u32, turn: Turn) {
-        if self.physics.spin_of(id).is_none() {
-            return;
+        if self.physics.spin_of(id).is_some() {
+            self.physics.let_go_id(id);
         }
-        self.physics.let_go_id(id);
         if let Some(level) = self.levels.iter_mut().find(|level| level.id == id) {
             level.turn = Some(turn);
         }
@@ -5117,6 +5142,7 @@ impl World {
         include: Option<&FxHashSet<BlockPos>>,
     ) {
         let flags = BlockFlags::NOTIFY_ALL
+            | BlockFlags::MOVED
             | BlockFlags::SKIP_DROPS
             | BlockFlags::FORCE_STATE
             | BlockFlags::SKIP_BLOCK_ENTITY_REPLACED_CALLBACK;
@@ -5136,7 +5162,8 @@ impl World {
     }
 
     /// Restores a block entity at a new position: the copied NBT keeps its
-    /// contents, only the coordinates change.
+    /// contents, only the coordinates change. Broadcasts the restored BE data
+    /// to nearby players so painted copycats and other BEs render immediately.
     fn restore_block_entity_at(&self, block_entity: &Arc<dyn BlockEntity>, position: BlockPos) {
         let mut nbt = NbtCompound::new();
         block_entity.write_internal(&mut nbt);
@@ -5146,6 +5173,7 @@ impl World {
         if let Some(restored) = block_entity_from_nbt(&nbt) {
             self.add_block_entity(Arc::clone(&restored));
             self.add_block_entity_nbt(position, &nbt);
+            self.update_block_entity(&restored);
             crate::mods::create::kinetics::reset(self, &position);
             self.spring_moved(&restored, &position);
             self.swivel_moved(&restored, &position);
@@ -5459,8 +5487,8 @@ impl World {
                             .read()
                             .unwrap_or_else(std::sync::PoisonError::into_inner);
                         let first_sec = ((y_min - chunk_min_y).div_euclid(16)).max(0) as usize;
-                        let last_sec = ((y_max - chunk_min_y).div_euclid(16))
-                            .min(sections.len() as i32 - 1);
+                        let last_sec =
+                            ((y_max - chunk_min_y).div_euclid(16)).min(sections.len() as i32 - 1);
                         if last_sec < 0 {
                             return out;
                         }
@@ -5830,9 +5858,12 @@ impl World {
             &self, bounds,
         );
 
-        // A parked block lands where the client renders it: turned by the
-        // quarter turn and moved by the pose.
-        let flags = BlockFlags::NOTIFY_ALL | BlockFlags::SKIP_DROPS;
+        // Pass 1: place all blocks with `UPDATE_KNOWN_SHAPE` so wall-mounted
+        // blocks (redstone links, throttle levers, doors, buttons) never detach
+        // before their supporting neighbor is placed, and restore all BEs.
+        let flags =
+            BlockFlags::NOTIFY_LISTENERS | BlockFlags::UPDATE_KNOWN_SHAPE | BlockFlags::SKIP_DROPS;
+        let mut placed_positions: Vec<BlockPos> = Vec::new();
         for bx in bounds[0]..=bounds[3] {
             for by in bounds[1]..=bounds[4] {
                 for bz in bounds[2]..=bounds[5] {
@@ -5841,19 +5872,8 @@ impl World {
                     if state == Block::AIR.default_state.id {
                         continue;
                     }
-                    let place = placed_block(
-                        [
-                            f64::from(bx) - pivot[0],
-                            f64::from(by) - pivot[1],
-                            f64::from(bz) - pivot[2],
-                        ],
-                        turn,
-                    );
-                    let world_pos = BlockPos(Vector3::new(
-                        (pose[0] + place[0]).floor() as i32,
-                        (pose[1] + place[1]).floor() as i32,
-                        (pose[2] + place[2]).floor() as i32,
-                    ));
+                    let [wx, wy, wz] = unparked_block_pos([bx, by, bz], pivot, pose, turn);
+                    let world_pos = BlockPos(Vector3::new(wx, wy, wz));
                     let state = pumpkin_data::BlockState::from_id(state);
                     let state =
                         placed_state(pumpkin_data::Block::from_state_id(state.id), state, turn);
@@ -5861,8 +5881,13 @@ impl World {
                     if let Some(block_entity) = self.get_block_entity(&parked) {
                         self.restore_block_entity_at(&block_entity, world_pos);
                     }
+                    placed_positions.push(world_pos);
                 }
             }
+        }
+        // Pass 2: notify neighbors once the entire structure is in place.
+        for world_pos in &placed_positions {
+            self.update_neighbors(world_pos, None);
         }
 
         self.unpark_glue(bounds, pivot, pose, turn);
@@ -5876,7 +5901,8 @@ impl World {
                     self.set_block_state(
                         &parked,
                         Block::AIR.default_state.id,
-                        BlockFlags::SKIP_BLOCK_ADDED_CALLBACK
+                        BlockFlags::MOVED
+                            | BlockFlags::SKIP_BLOCK_ADDED_CALLBACK
                             | BlockFlags::UPDATE_KNOWN_SHAPE
                             | BlockFlags::SKIP_DROPS
                             | BlockFlags::SKIP_BLOCK_ENTITY_REPLACED_CALLBACK,
@@ -5891,6 +5917,158 @@ impl World {
         if self.remove_sublevel(id) {
             info!("sublevel {id} disassembled");
         }
+    }
+
+    /// World-space collision boxes contributed by active Sable sub-levels
+    /// intersecting `world_bb`, so dropped items and entities rest on sub-level
+    /// decks instead of falling through them.
+    pub(crate) fn sublevel_block_collisions(
+        &self,
+        world_bb: pumpkin_util::math::boundingbox::BoundingBox,
+    ) -> Vec<pumpkin_util::math::boundingbox::BoundingBox> {
+        use pumpkin_util::math::boundingbox::BoundingBox;
+
+        if !self
+            .has_sublevels
+            .load(std::sync::atomic::Ordering::Relaxed)
+        {
+            return Vec::new();
+        }
+        // Entities already inside the plotyard collide directly with plot blocks.
+        let bb_chunk = BlockPos::floored_v(world_bb.min).chunk_position();
+        if SubLevelManager::is_plot_chunk(bb_chunk) {
+            return Vec::new();
+        }
+
+        let candidates: Vec<([i32; 6], sable::Pose, Vector3<f64>)> = {
+            let manager = self.lock_sublevels();
+            manager
+                .levels
+                .iter()
+                .filter(|level| level.ready)
+                .filter_map(|level| {
+                    let pose = level.last_pose;
+                    let [x0, y0, z0, x1, y1, z1] = level.bounds;
+                    let mut wmin = [f64::INFINITY; 3];
+                    let mut wmax = [f64::NEG_INFINITY; 3];
+                    for corner in 0..8 {
+                        let p = Vector3::new(
+                            f64::from(if corner & 1 == 0 { x0 } else { x1 + 1 }),
+                            f64::from(if corner & 2 == 0 { y0 } else { y1 + 1 }),
+                            f64::from(if corner & 4 == 0 { z0 } else { z1 + 1 }),
+                        );
+                        let w = place(&pose, level.pivot, p);
+                        wmin[0] = wmin[0].min(w.x);
+                        wmin[1] = wmin[1].min(w.y);
+                        wmin[2] = wmin[2].min(w.z);
+                        wmax[0] = wmax[0].max(w.x);
+                        wmax[1] = wmax[1].max(w.y);
+                        wmax[2] = wmax[2].max(w.z);
+                    }
+                    let level_bb = BoundingBox::new(
+                        Vector3::new(wmin[0], wmin[1], wmin[2]),
+                        Vector3::new(wmax[0], wmax[1], wmax[2]),
+                    );
+                    level_bb
+                        .intersects(&world_bb)
+                        .then_some((level.bounds, pose, level.pivot))
+                })
+                .collect()
+        };
+
+        let mut out = Vec::new();
+        for (bounds, pose, pivot) in candidates {
+            let [qx, qy, qz, qw] = pose.orientation;
+            let inv_q = [-qx, -qy, -qz, qw];
+            let pose_pos = Vector3::new(pose.position[0], pose.position[1], pose.position[2]);
+            let mut lmin = [f64::INFINITY; 3];
+            let mut lmax = [f64::NEG_INFINITY; 3];
+            for corner in 0..8 {
+                let c = Vector3::new(
+                    if corner & 1 == 0 {
+                        world_bb.min.x
+                    } else {
+                        world_bb.max.x
+                    },
+                    if corner & 2 == 0 {
+                        world_bb.min.y
+                    } else {
+                        world_bb.max.y
+                    },
+                    if corner & 4 == 0 {
+                        world_bb.min.z
+                    } else {
+                        world_bb.max.z
+                    },
+                );
+                let lp = pivot + rotate(inv_q, c - pose_pos);
+                lmin[0] = lmin[0].min(lp.x);
+                lmin[1] = lmin[1].min(lp.y);
+                lmin[2] = lmin[2].min(lp.z);
+                lmax[0] = lmax[0].max(lp.x);
+                lmax[1] = lmax[1].max(lp.y);
+                lmax[2] = lmax[2].max(lp.z);
+            }
+            let min_x = (lmin[0].floor() as i32).max(bounds[0]);
+            let min_y = ((lmin[1] - 0.50001).floor() as i32).max(bounds[1]);
+            let min_z = (lmin[2].floor() as i32).max(bounds[2]);
+            let max_x = (lmax[0].floor() as i32).min(bounds[3]);
+            let max_y = (lmax[1].floor() as i32).min(bounds[4]);
+            let max_z = (lmax[2].floor() as i32).min(bounds[5]);
+            if min_x > max_x || min_y > max_y || min_z > max_z {
+                continue;
+            }
+            for bx in min_x..=max_x {
+                for by in min_y..=max_y {
+                    for bz in min_z..=max_z {
+                        let pos = BlockPos(Vector3::new(bx, by, bz));
+                        let state = self.get_block_state(&pos);
+                        if state.is_air() {
+                            continue;
+                        }
+                        for shape in state.get_block_collision_shapes_at(&pos) {
+                            let local_box = shape.at_pos(pos);
+                            let mut smin = [f64::INFINITY; 3];
+                            let mut smax = [f64::NEG_INFINITY; 3];
+                            for corner in 0..8 {
+                                let p = Vector3::new(
+                                    if corner & 1 == 0 {
+                                        local_box.min.x
+                                    } else {
+                                        local_box.max.x
+                                    },
+                                    if corner & 2 == 0 {
+                                        local_box.min.y
+                                    } else {
+                                        local_box.max.y
+                                    },
+                                    if corner & 4 == 0 {
+                                        local_box.min.z
+                                    } else {
+                                        local_box.max.z
+                                    },
+                                );
+                                let w = place(&pose, pivot, p);
+                                smin[0] = smin[0].min(w.x);
+                                smin[1] = smin[1].min(w.y);
+                                smin[2] = smin[2].min(w.z);
+                                smax[0] = smax[0].max(w.x);
+                                smax[1] = smax[1].max(w.y);
+                                smax[2] = smax[2].max(w.z);
+                            }
+                            let world_shape = BoundingBox::new(
+                                Vector3::new(smin[0], smin[1], smin[2]),
+                                Vector3::new(smax[0], smax[1], smax[2]),
+                            );
+                            if world_shape.intersects(&world_bb) {
+                                out.push(world_shape);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        out
     }
 
     /// Whether `player` tracks the sub-level whose plot contains `chunk`.
@@ -6671,6 +6849,66 @@ mod tests {
                         "pivot={pivot:?} axis={axis:?} turns={turns}"
                     );
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn turn_of_pose_and_fractional_pivot_glue_have_zero_drift() {
+        // 180-degree roll around X (upside down) with 90-degree yaw around Y.
+        let s = std::f32::consts::FRAC_1_SQRT_2;
+        let rolled_90 = [s, 0.0, -s, 0.0];
+        assert_eq!(
+            Turn::of_pose(rolled_90),
+            Turn {
+                axis: Axis::Y,
+                turns: 1
+            }
+        );
+
+        // Non-half-integer pivot loaded from disk must still keep glue wrapped
+        // around the exact blocks placed by `unparked_block_pos`.
+        let from_anchor = Vector3::new(0.37, 0.61, 0.83);
+        let pivot = [100_032.37, 64.61, 200_016.83];
+        let min_block = [100_030, 63, 200_015];
+        let max_block = [100_034, 66, 200_019];
+        let glue = [
+            f64::from(min_block[0]),
+            f64::from(min_block[1]),
+            f64::from(min_block[2]),
+            f64::from(max_block[0] + 1),
+            f64::from(max_block[1] + 1),
+            f64::from(max_block[2] + 1),
+        ];
+        for axis in [Axis::X, Axis::Y, Axis::Z] {
+            for turns in 0..4u8 {
+                let turn = Turn { axis, turns };
+                let pose = placed_pivot([12.14, -57.88, 99.42], from_anchor, turn);
+                let mut exp_min = [i32::MAX; 3];
+                let mut exp_max = [i32::MIN; 3];
+                for x in min_block[0]..=max_block[0] {
+                    for y in min_block[1]..=max_block[1] {
+                        for z in min_block[2]..=max_block[2] {
+                            let w = unparked_block_pos([x, y, z], pivot, pose, turn);
+                            for a in 0..3 {
+                                exp_min[a] = exp_min[a].min(w[a]);
+                                exp_max[a] = exp_max[a].max(w[a] + 1);
+                            }
+                        }
+                    }
+                }
+                assert_eq!(
+                    unparked_glue_bounds(glue, pivot, pose, turn),
+                    [
+                        f64::from(exp_min[0]),
+                        f64::from(exp_min[1]),
+                        f64::from(exp_min[2]),
+                        f64::from(exp_max[0]),
+                        f64::from(exp_max[1]),
+                        f64::from(exp_max[2]),
+                    ],
+                    "axis={axis:?} turns={turns}"
+                );
             }
         }
     }
