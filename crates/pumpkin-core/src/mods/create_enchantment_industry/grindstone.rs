@@ -39,7 +39,7 @@ use crate::mods::simulated::directional_axis::{direction_name, facing};
 use crate::world::World;
 
 const GRINDSTONE_STRESS_IMPACT: f32 = 4.0;
-const DRAIN_FLUID_CAPACITY: i32 = 1000;
+const DRAIN_FLUID_CAPACITY: i32 = 5000;
 const DRAIN_SLOTS: usize = 4;
 
 fn grinding_recipe(item: &pumpkin_data::item::Item) -> Option<&'static mods::ProcessingRecipe> {

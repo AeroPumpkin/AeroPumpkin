@@ -11,7 +11,8 @@ use std::collections::{HashSet, VecDeque};
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use pumpkin_data::block_properties::Axis;
+use pumpkin_data::block_properties::{Axis, BeeNestLikeProperties};
+use pumpkin_data::fluid::Fluid;
 use pumpkin_data::item_stack::ItemStack;
 use pumpkin_data::{
     Block, BlockDirection, BlockId, BlockStateId, FacingExt, HorizontalFacingExt, mods,
@@ -19,6 +20,7 @@ use pumpkin_data::{
 use pumpkin_nbt::compound::NbtCompound;
 use pumpkin_nbt::tag::NbtTag;
 use pumpkin_util::math::position::BlockPos;
+use pumpkin_world::tick::TickPriority;
 use pumpkin_world::world::BlockFlags;
 
 use super::{
@@ -534,8 +536,8 @@ impl PumpBlockEntity {
         let flow_rate = ((speed / 2.0) as i32).max(1);
 
         // Discover upstream sources (pull side) and downstream targets (push side).
-        let (sources, in_pipes) = discover_endpoints(world, self.position, facing.opposite());
-        let (targets, out_pipes) = discover_endpoints(world, self.position, facing);
+        let (sources, in_pipes) = discover_endpoints(world, self.position, facing.opposite(), true);
+        let (targets, out_pipes) = discover_endpoints(world, self.position, facing, false);
         if sources.is_empty() || targets.is_empty() {
             return;
         }
@@ -675,12 +677,25 @@ enum Endpoint {
 
 type PipeTrace = (BlockPos, Option<BlockDirection>, Option<BlockDirection>);
 
+/// `VanillaFluidTargets.canProvideFluidWithoutCapability`: cauldrons and
+/// beehives/bee nests connect to pipes and act as open-ended fluid sources.
+fn is_vanilla_fluid_target(block: &Block) -> bool {
+    block.id == Block::CAULDRON.id
+        || block.id == Block::WATER_CAULDRON.id
+        || block.id == Block::LAVA_CAULDRON.id
+        || block.id == Block::BEEHIVE.id
+        || block.id == Block::BEE_NEST.id
+}
+
 /// BFS through connected open pipes from `pump_pos` along `start_dir` up to
 /// `MAX_PUMP_RANGE`, returning discovered fluid endpoints and traversed pipes.
+/// Respects one-way pump pressure direction so a pump never pulls backward
+/// through another pump pushing out of a shared manifold.
 fn discover_endpoints(
     world: &Arc<World>,
     pump_pos: BlockPos,
     start_dir: BlockDirection,
+    pulling: bool,
 ) -> (Vec<Endpoint>, Vec<PipeTrace>) {
     let mut endpoints = Vec::new();
     let mut pipes = Vec::new();
@@ -702,6 +717,18 @@ fn discover_endpoints(
             if !pipe_open_towards(block, state.id, entered_from) {
                 continue;
             }
+            if block.name == MECHANICAL_PUMP
+                && let Some(other_facing) = crate::mods::create::decoration::facing_of(state.id)
+            {
+                let aligned = if pulling {
+                    other_facing == entered_from
+                } else {
+                    other_facing == entered_from.opposite()
+                };
+                if !aligned {
+                    continue;
+                }
+            }
             if !visited.insert(pos) {
                 continue;
             }
@@ -722,13 +749,7 @@ fn discover_endpoints(
         // Open end facing air, liquid, cauldron, or beehive!
         if state.replaceable()
             || source_fluid_at(world, &pos).is_some()
-            || matches!(
-                block.id,
-                id if id == Block::WATER_CAULDRON.id
-                    || id == Block::LAVA_CAULDRON.id
-                    || id == Block::BEEHIVE.id
-                    || id == Block::BEE_NEST.id
-            )
+            || is_vanilla_fluid_target(block)
         {
             endpoints.push(Endpoint::OpenEnd(pos));
         }
@@ -799,7 +820,16 @@ fn drain_open_end(
     drop(buf);
 
     let (block, state) = world.get_block_and_state(&pos);
-    let pulled = if block.id == Block::LAVA_CAULDRON.id {
+    let pulled = if (block.id == Block::BEEHIVE.id || block.id == Block::BEE_NEST.id)
+        && BeeNestLikeProperties::from_state_id(state.id).honey_level >= 5
+    {
+        if !simulate {
+            let mut props = BeeNestLikeProperties::from_state_id(state.id);
+            props.honey_level = 0;
+            world.set_block_state(&pos, props.to_state_id(block), BlockFlags::NOTIFY_ALL);
+        }
+        FluidStack::new("create:honey", 250)
+    } else if block.id == Block::LAVA_CAULDRON.id {
         if !simulate {
             world.set_block_state(
                 &pos,
@@ -1015,7 +1045,7 @@ fn can_connect_pipe(world: &World, pos: &BlockPos, side: BlockDirection) -> bool
         return pipe_open_towards(block, state.id, side.opposite())
             || (block.name == FLUID_VALVE && valve_pipe_axis(state.id) == Some(side.to_axis()));
     }
-    has_fluid_handler_at(world, &neighbor, side.opposite())
+    is_vanilla_fluid_target(block) || has_fluid_handler_at(world, &neighbor, side.opposite())
 }
 
 fn direction_index(direction: BlockDirection) -> usize {
@@ -1110,12 +1140,19 @@ impl BlockBehaviour for FluidPipeBlock {
         }
     }
 
-    /// `updateShape`: the side away from the changed neighbour keeps what it
-    /// had, the rest connects anew.
+    /// `updateShape`: keeps waterlogged fluid flowing and updates pipe connections.
     fn get_state_for_neighbor_update(
         &self,
         args: GetStateForNeighborUpdateArgs<'_>,
     ) -> BlockStateId {
+        if args.state_id.is_waterlogged() {
+            args.world.schedule_fluid_tick(
+                &Fluid::WATER,
+                *args.position,
+                Fluid::WATER.flow.tick_delay,
+                TickPriority::Normal,
+            );
+        }
         update_pipe_state(
             args.world,
             args.block,
@@ -1271,6 +1308,21 @@ impl BlockBehaviour for GlassFluidPipeBlock {
         }
     }
 
+    fn get_state_for_neighbor_update(
+        &self,
+        args: GetStateForNeighborUpdateArgs<'_>,
+    ) -> BlockStateId {
+        if args.state_id.is_waterlogged() {
+            args.world.schedule_fluid_tick(
+                &Fluid::WATER,
+                *args.position,
+                Fluid::WATER.flow.tick_delay,
+                TickPriority::Normal,
+            );
+        }
+        args.state_id
+    }
+
     fn use_with_item(&self, args: UseWithItemArgs<'_>) -> BlockActionResult {
         if wrench::is_wrench(args.item_stack) {
             if args.player.get_entity().is_sneaking() {
@@ -1380,6 +1432,22 @@ impl BlockBehaviour for MechanicalPumpBlock {
                 .add_block_entity(Arc::new(PumpBlockEntity::new(*args.position)));
         }
         kinetics::reset(args.world, args.position);
+    }
+
+    /// `PumpBlock.updateShape`: keeps water flowing out of waterlogged pumps.
+    fn get_state_for_neighbor_update(
+        &self,
+        args: GetStateForNeighborUpdateArgs<'_>,
+    ) -> BlockStateId {
+        if args.state_id.is_waterlogged() {
+            args.world.schedule_fluid_tick(
+                &Fluid::WATER,
+                *args.position,
+                Fluid::WATER.flow.tick_delay,
+                TickPriority::Normal,
+            );
+        }
+        args.state_id
     }
 
     fn on_neighbor_update(&self, args: OnNeighborUpdateArgs<'_>) {

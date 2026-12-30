@@ -453,9 +453,15 @@ pub(crate) fn hit_sound(block: &Block) -> Sound {
 /// drill or turns lava into obsidian, and feed the drops directly below.
 fn optimise_cobble_gen(world: &Arc<World>, breaking_pos: BlockPos, state_id: BlockStateId) -> bool {
     let below = breaking_pos.down();
-    let Some(handler) = crate::mods::create::logistics::inventory::handler_at(world, &below) else {
-        return false;
+    let direct = super::belt::direct_input_at(world, &below);
+    let handler = if direct.is_none() {
+        crate::mods::create::logistics::inventory::handler_at(world, &below)
+    } else {
+        None
     };
+    if direct.is_none() && handler.is_none() {
+        return false;
+    }
     let (block, state) = world.get_block_and_state(&breaking_pos);
     let Some(expected_id) = cobble_gen_output(world, breaking_pos) else {
         return false;
@@ -476,14 +482,18 @@ fn optimise_cobble_gen(world: &Arc<World>, breaking_pos: BlockPos, state_id: Blo
             ..Default::default()
         };
         for stack in block_drops(world, block, &params) {
-            let remainder = crate::mods::create::logistics::inventory::insert_stacked(
-                handler.as_ref(),
-                &stack,
-                false,
-            );
+            let remainder = if let Some(target) = &direct {
+                super::belt::insert_from_side(target, world, &stack, BlockDirection::Down)
+            } else if let Some(h) = &handler {
+                crate::mods::create::logistics::inventory::insert_stacked(h.as_ref(), &stack, false)
+            } else {
+                stack
+            };
             if !remainder.is_empty() {
+                // Drop onto the collector surface below instead of inside the solid
+                // regenerated cobblestone block (which ejects items upward into drills).
                 world.drop_stack_at(
-                    breaking_pos.to_centered_f64(),
+                    below.to_centered_f64() + Vector3::new(0.0, 0.35, 0.0),
                     Vector3::new(0.0, 0.0, 0.0),
                     remainder,
                 );

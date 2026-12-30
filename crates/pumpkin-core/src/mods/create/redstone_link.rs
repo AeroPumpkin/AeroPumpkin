@@ -166,11 +166,10 @@ fn with_network<R>(world: &World, f: impl FnOnce(&mut DimensionNetwork) -> R) ->
     f(&mut guard)
 }
 
-fn within_range(a: BlockPos, b: BlockPos) -> bool {
-    let dx = f64::from(a.0.x - b.0.x);
-    let dy = f64::from(a.0.y - b.0.y);
-    let dz = f64::from(a.0.z - b.0.z);
-    dx * dx + dy * dy + dz * dz <= LINK_RANGE_SQ
+fn within_range(world: &World, a: BlockPos, b: BlockPos) -> bool {
+    let pa = world.shown_position(&a);
+    let pb = world.shown_position(&b);
+    pa.squared_distance_to_vec(&pb) <= LINK_RANGE_SQ
 }
 
 fn register_link(world: &World, freq: FrequencyPair, pos: BlockPos, transmitter: bool) {
@@ -248,7 +247,7 @@ pub fn update_network(world: &Arc<World>, freq: FrequencyPair) {
         }
         let mut power = 0i32;
         for &(tx_pos, tx_power) in &live_tx {
-            if tx_power > power && within_range(tx_pos, rx_pos) {
+            if tx_power > power && within_range(world, tx_pos, rx_pos) {
                 power = tx_power.min(15);
                 if power >= 15 {
                     break;
@@ -1096,7 +1095,7 @@ impl LecternControllerBlockEntity {
     fn drop_controller(&self, world: &Arc<World>) {
         let stack = self.make_controller_stack();
         if !stack.is_empty() {
-            let at = self.position.to_centered_f64() + Vector3::new(0.0, 0.5, 0.0);
+            let at = world.shown_position(&self.position) + Vector3::new(0.0, 0.5, 0.0);
             world.drop_stack_at(at, Vector3::default(), stack);
         }
     }
@@ -1126,12 +1125,9 @@ impl BlockEntity for LecternControllerBlockEntity {
         let Some(uid) = user else {
             return;
         };
+        let shown = world.shown_position(&self.position);
         let still_valid = world.get_player_by_uuid(uid).is_some_and(|p| {
-            let dist_sq = p
-                .get_entity()
-                .pos
-                .load()
-                .squared_distance_to_vec(&self.position.to_centered_f64());
+            let dist_sq = p.get_entity().pos.load().squared_distance_to_vec(&shown);
             dist_sq <= 64.0
         });
         if !still_valid {

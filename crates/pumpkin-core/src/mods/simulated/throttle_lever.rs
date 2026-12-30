@@ -15,7 +15,6 @@ use pumpkin_data::sound::{Sound, SoundCategory};
 use pumpkin_data::{Block, BlockDirection, BlockId, BlockStateId};
 use pumpkin_nbt::compound::NbtCompound;
 use pumpkin_util::math::position::BlockPos;
-use pumpkin_util::math::vector3::Vector3;
 use pumpkin_world::world::BlockFlags;
 
 use crate::block::entities::BlockEntity;
@@ -237,10 +236,11 @@ impl ThrottleLeverBlockEntity {
         data.signal = if inverted(state) { 15 - signal } else { signal };
         data.change_timer = SET_CHANGE_TIMER;
         drop(data);
+        let shown = world.shown_position(&self.position);
         world.play_sound_fine(
             Sound::BlockLeverClick,
             SoundCategory::Blocks,
-            &self.position.to_centered_f64(),
+            &shown,
             0.2,
             0.25 + (f32::from(signal.clamp(0, 15) as u8) + 5.0) / 15.0 * 0.5,
         );
@@ -346,7 +346,7 @@ pub fn set_signal(player: &Arc<Player>, data: &[u8]) {
     if !world.level.is_chunk_loaded(&position.chunk_position()) {
         return;
     }
-    let centre = position.0.to_f64() + Vector3::new(0.5, 0.5, 0.5);
+    let centre = world.shown_position(&position);
     let reach = player.block_interaction_range() + HOLD_REACH_BUFFER;
     if player.eye_position().squared_distance_to_vec(&centre) >= reach * reach {
         return;
