@@ -2102,7 +2102,15 @@ fn processing_extras(
             fluid_results: Vec::new(),
         };
     }
-    if !matches!(kind, "create:mixing" | "create:compacting") {
+    if !matches!(
+        kind,
+        "create:mixing"
+            | "create:compacting"
+            | "create:filling"
+            | "create:emptying"
+            | "create_enchantment_industry:grinding"
+            | "createaddition:liquid_burning"
+    ) {
         return ProcessingExtras {
             heat: HeatCondition::None,
             has_fluids: false,
@@ -2172,10 +2180,7 @@ fn read_fluid_ingredient(
                         "create_enchantment_industry:experience",
                         "create_enchantment_industry:flowing_experience",
                     ],
-                    "c:plantoil" => &[
-                        "createaddition:seed_oil",
-                        "createaddition:flowing_seed_oil",
-                    ],
+                    "c:plantoil" => &["createaddition:seed_oil", "createaddition:flowing_seed_oil"],
                     "c:biofuel" => &[
                         "createaddition:bioethanol",
                         "createaddition:flowing_bioethanol",
@@ -3878,5 +3883,24 @@ pub(crate) mod tests {
             table.pools[0].entries[1].condition,
             pumpkin_util::loot_table::DynamicLootCondition::Inverted(_)
         ));
+    }
+
+    #[test]
+    fn cei_grinding_recipe_decodes_experience_fluid_result() {
+        // Real dumped bytes for `create_enchantment_industry:grinding/experience_nugget`.
+        let raw = base64::Engine::decode(
+            &base64::engine::general_purpose::STANDARD,
+            b"AQEBmg8AAAAAAQMxAAAAAA==",
+        )
+        .unwrap();
+        let mut fluid_names = HashMap::new();
+        fluid_names.insert(49, "create_enchantment_industry:experience");
+
+        let (fluid_ings, fluid_outs) =
+            decode_processing_fluids(&raw, &fluid_names).expect("CEI grinding bytes decode");
+        assert!(fluid_ings.is_empty());
+        assert_eq!(fluid_outs.len(), 1);
+        assert_eq!(fluid_outs[0].id, "create_enchantment_industry:experience");
+        assert_eq!(fluid_outs[0].amount, 3);
     }
 }

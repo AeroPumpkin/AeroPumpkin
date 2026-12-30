@@ -42,11 +42,21 @@ const GRINDSTONE_STRESS_IMPACT: f32 = 4.0;
 const DRAIN_FLUID_CAPACITY: i32 = 1000;
 const DRAIN_SLOTS: usize = 4;
 
-fn polish_or_grind_recipe(
-    item: &pumpkin_data::item::Item,
-) -> Option<&'static mods::ProcessingRecipe> {
+fn grinding_recipe(item: &pumpkin_data::item::Item) -> Option<&'static mods::ProcessingRecipe> {
     mods::processing_recipe("create_enchantment_industry:grinding", item)
-        .or_else(|| mods::processing_recipe("create:sandpaper_polishing", item))
+}
+
+fn polishing_recipe(item: &pumpkin_data::item::Item) -> Option<&'static mods::ProcessingRecipe> {
+    mods::processing_recipe("create:sandpaper_polishing", item)
+}
+
+/// Returns the `GrindstoneDrainBlockEntity` at `pos`, if any.
+#[must_use]
+pub fn grindstone_drain_at(
+    world: &World,
+    pos: &BlockPos,
+) -> Option<Arc<GrindstoneDrainBlockEntity>> {
+    inventory::downcast_block_entity(&world.get_block_entity(pos)?)
 }
 
 // ---------------------------------------------------------------------------
@@ -97,18 +107,21 @@ impl BlockBehaviour for MechanicalGrindstoneBlock {
         if wrench::is_wrench(args.item_stack) {
             return wrench::use_on(&args);
         }
-        if args.player.get_entity().is_sneaking() || args.item_stack.is_empty() {
+        if args.item_stack.is_empty() {
             return BlockActionResult::PassToDefaultBlockAction;
+        }
+        if args.player.get_entity().is_sneaking() {
+            return BlockActionResult::Pass;
         }
         let speed = kinetics::at(args.world, args.position)
             .and_then(|e| kinetics::speed(&e))
             .unwrap_or(0.0)
             .abs();
         if speed < 30.0 {
-            return BlockActionResult::PassToDefaultBlockAction;
+            return BlockActionResult::Pass;
         }
-        // 1. Sandpaper polishing / grinding recipe.
-        if let Some(recipe) = polish_or_grind_recipe(args.item_stack.item)
+        // 1. Sandpaper polishing recipe (`MechanicalGrindstoneBlock.useItemOn`).
+        if let Some(recipe) = polishing_recipe(args.item_stack.item)
             && let Some((first_stack, _)) = recipe.results.first()
         {
             args.item_stack.decrement(1);
@@ -132,7 +145,7 @@ impl BlockBehaviour for MechanicalGrindstoneBlock {
             );
             return BlockActionResult::Success;
         }
-        BlockActionResult::PassToDefaultBlockAction
+        BlockActionResult::Pass
     }
 }
 
@@ -317,25 +330,88 @@ impl GrindstoneDrainBlockEntity {
         }
     }
 
-    pub fn try_insert_stack(&self, world: &Arc<World>, stack: ItemStack) -> ItemStack {
-        if stack.is_empty() || !self.inventory.stack_in_slot(0).is_empty() {
-            return stack;
+    fn all_slots_empty(&self) -> bool {
+        (0..DRAIN_SLOTS).all(|s| self.inventory.stack_in_slot(s).is_empty())
+    }
+
+    /// True when no item is currently being processed or awaiting export.
+    #[must_use]
+    pub fn can_accept_item(&self) -> bool {
+        if !self.all_slots_empty() {
+            return false;
         }
-        let space = self.tank.space();
-        if item_disenchant_xp(&stack) > space {
-            return stack;
-        }
-        self.inventory.set_stack(0, stack);
-        let mut proc = self
+        let proc = self
             .processing
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        proc.remaining_time = 50.0;
-        proc.recipe_duration = 50.0;
-        proc.applied_recipe = false;
-        drop(proc);
-        self.sync(world);
-        ItemStack::EMPTY.clone()
+        proc.remaining_time < 0.0
+    }
+
+    fn required_fluid_space(stack: &ItemStack) -> i32 {
+        let disenchant_xp = item_disenchant_xp(stack);
+        let recipe_fluid = grinding_recipe(stack.item)
+            .and_then(|r| r.fluid_results.first())
+            .map_or(0, |f| f.amount);
+        disenchant_xp.max(recipe_fluid)
+    }
+
+    /// `GrindstoneDrainBlockEntity.getProcessDuration`.
+    fn process_duration(stack: &ItemStack) -> f32 {
+        let size_mod = (i32::from(stack.item_count) / 5).max(1) as f32;
+        if let Some(recipe) = grinding_recipe(stack.item) {
+            return (recipe.time as f32) * size_mod;
+        }
+        if polishing_recipe(stack.item).is_some() || disenchant_item(stack).is_some() {
+            return 50.0 * size_mod;
+        }
+        10.0
+    }
+
+    fn insert_single(&self, stack: &ItemStack, simulate: bool) -> ItemStack {
+        if stack.is_empty() || !self.can_accept_item() {
+            return stack.clone();
+        }
+        if Self::required_fluid_space(stack) > self.tank.space() {
+            return stack.clone();
+        }
+        let single = stack.copy_with_count(1);
+        if !simulate {
+            let duration = Self::process_duration(&single);
+            self.inventory.set_stack(0, single);
+            let mut proc = self
+                .processing
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            proc.remaining_time = duration;
+            proc.recipe_duration = duration;
+            proc.applied_recipe = false;
+            drop(proc);
+            self.changed.store(true, Ordering::Relaxed);
+        }
+        if stack.item_count > 1 {
+            stack.copy_with_count(stack.item_count - 1)
+        } else {
+            ItemStack::EMPTY.clone()
+        }
+    }
+
+    /// `DirectBeltInputBehaviour.handleInsertion` for belts and chutes.
+    pub fn insert_direct(
+        &self,
+        world: &Arc<World>,
+        stack: &ItemStack,
+        simulate: bool,
+    ) -> ItemStack {
+        let rem = self.insert_single(stack, simulate);
+        if !simulate && rem.item_count != stack.item_count {
+            self.changed.store(false, Ordering::Relaxed);
+            self.sync(world);
+        }
+        rem
+    }
+
+    pub fn try_insert_stack(&self, world: &Arc<World>, stack: ItemStack) -> ItemStack {
+        self.insert_direct(world, &stack, false)
     }
 
     fn apply_recipe(&self) {
@@ -343,14 +419,20 @@ impl GrindstoneDrainBlockEntity {
         if input.is_empty() {
             return;
         }
-        if let Some(recipe) = polish_or_grind_recipe(input.item) {
-            // Check fluid ingredient / fluid output if any.
-            if let Some(fluid_out) = recipe.fluid_results.first() {
+        // 1. CEI Grinding recipe (with fluid ingredient drain or fluid result fill).
+        if let Some(recipe) = grinding_recipe(input.item) {
+            if let Some(fluid_ing) = recipe.fluid_ingredients.first() {
+                let current = self.tank.fluid();
+                if !current.matches_ingredient(fluid_ing) {
+                    return;
+                }
+                let _ = self.tank.drain(fluid_ing.amount, false);
+            } else if let Some(fluid_out) = recipe.fluid_results.first() {
                 let fs = FluidStack::new(fluid_out.id, fluid_out.amount);
                 if self.tank.fill(&fs, true) < fs.amount {
                     return;
                 }
-                self.tank.fill(&fs, false);
+                let _ = self.tank.fill(&fs, false);
             }
             for s in 0..DRAIN_SLOTS {
                 self.inventory.set_stack(s, ItemStack::EMPTY.clone());
@@ -360,10 +442,21 @@ impl GrindstoneDrainBlockEntity {
             }
             return;
         }
+        // 2. Create Sandpaper Polishing recipe.
+        if let Some(recipe) = polishing_recipe(input.item)
+            && let Some((res_stack, _)) = recipe.results.first()
+        {
+            for s in 0..DRAIN_SLOTS {
+                self.inventory.set_stack(s, ItemStack::EMPTY.clone());
+            }
+            self.inventory.set_stack(1, res_stack.clone());
+            return;
+        }
+        // 3. Vanilla grindstone disenchanting -> liquid XP.
         if let Some((out, xp)) = disenchant_item(&input) {
             let fs = FluidStack::new(EXPERIENCE_FLUID, xp);
             if self.tank.fill(&fs, true) >= fs.amount {
-                self.tank.fill(&fs, false);
+                let _ = self.tank.fill(&fs, false);
                 for s in 0..DRAIN_SLOTS {
                     self.inventory.set_stack(s, ItemStack::EMPTY.clone());
                 }
@@ -447,9 +540,11 @@ impl BlockEntity for GrindstoneDrainBlockEntity {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             if proc.remaining_time < 0.0 {
-                if !self.inventory.stack_in_slot(0).is_empty() && !proc.applied_recipe {
-                    proc.remaining_time = 50.0;
-                    proc.recipe_duration = 50.0;
+                let input = self.inventory.stack_in_slot(0);
+                if !input.is_empty() && !proc.applied_recipe {
+                    let duration = Self::process_duration(&input);
+                    proc.remaining_time = duration;
+                    proc.recipe_duration = duration;
                 } else {
                     return;
                 }
@@ -461,8 +556,7 @@ impl BlockEntity for GrindstoneDrainBlockEntity {
                 proc.recipe_duration = 20.0;
                 proc.remaining_time = 20.0;
             } else if proc.remaining_time <= 0.0 {
-                proc.remaining_time = -1.0;
-                proc.applied_recipe = false;
+                proc.remaining_time = 0.0;
                 should_export = true;
             }
         }
@@ -472,6 +566,42 @@ impl BlockEntity for GrindstoneDrainBlockEntity {
         }
         if should_export {
             let out_dir = self.output_side(world);
+            let output_pos = self.position.offset(out_dir.to_offset());
+            if let Some(target) =
+                crate::mods::create::kinetics::belt::direct_input_at(world, &output_pos)
+            {
+                let mut moved = false;
+                if crate::mods::create::kinetics::belt::can_insert_from_side(
+                    &target, world, out_dir,
+                ) {
+                    for slot in 0..DRAIN_SLOTS {
+                        let stack = self.inventory.stack_in_slot(slot);
+                        if stack.is_empty() {
+                            continue;
+                        }
+                        let rem = crate::mods::create::kinetics::belt::insert_from_side(
+                            &target, world, &stack, out_dir,
+                        );
+                        if !ItemStack::are_equal(&rem, &stack) {
+                            self.inventory.set_stack(slot, rem);
+                            moved = true;
+                        }
+                    }
+                }
+                if self.all_slots_empty() {
+                    let mut proc = self
+                        .processing
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    proc.remaining_time = -1.0;
+                    proc.applied_recipe = false;
+                    moved = true;
+                }
+                if moved {
+                    self.sync(world);
+                }
+                return;
+            }
             let out_pos = self.position.to_centered_f64().add(&Vector3::new(
                 f64::from(out_dir.to_offset().x) * 0.5,
                 0.5,
@@ -488,6 +618,14 @@ impl BlockEntity for GrindstoneDrainBlockEntity {
                     self.inventory.set_stack(slot, ItemStack::EMPTY.clone());
                     world.drop_stack_at(out_pos, out_vel, stack);
                 }
+            }
+            {
+                let mut proc = self
+                    .processing
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                proc.remaining_time = -1.0;
+                proc.applied_recipe = false;
             }
             self.sync(world);
         }
@@ -548,24 +686,10 @@ impl ItemHandler for GrindstoneDrainBlockEntity {
     }
 
     fn insert(&self, slot: usize, stack: &ItemStack, simulate: bool) -> ItemStack {
-        if slot != 0 || stack.is_empty() || !self.inventory.stack_in_slot(0).is_empty() {
+        if slot != 0 {
             return stack.clone();
         }
-        let space = self.tank.space();
-        if item_disenchant_xp(stack) > space {
-            return stack.clone();
-        }
-        if !simulate {
-            self.inventory.set_stack(0, stack.clone());
-            let mut proc = self
-                .processing
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            proc.remaining_time = 50.0;
-            proc.recipe_duration = 50.0;
-            proc.applied_recipe = false;
-        }
-        ItemStack::EMPTY.clone()
+        self.insert_single(stack, simulate)
     }
 
     fn extract(&self, slot: usize, amount: u8, simulate: bool) -> ItemStack {
@@ -576,7 +700,11 @@ impl ItemHandler for GrindstoneDrainBlockEntity {
     }
 
     fn slot_limit(&self, slot: usize) -> u8 {
-        self.inventory.slot_limit(slot)
+        if slot == 0 {
+            1
+        } else {
+            self.inventory.slot_limit(slot)
+        }
     }
 
     fn is_item_valid(&self, slot: usize, _stack: &ItemStack) -> bool {
@@ -632,10 +760,13 @@ impl BlockBehaviour for GrindstoneDrainBlock {
         if wrench::is_wrench(args.item_stack) {
             return wrench::use_on(&args);
         }
+        if args.item_stack.is_empty() {
+            return BlockActionResult::PassToDefaultBlockAction;
+        }
         if *args.hit.face == BlockDirection::Up {
             return MechanicalGrindstoneBlock.use_with_item(args);
         }
-        BlockActionResult::PassToDefaultBlockAction
+        BlockActionResult::Pass
     }
 
     fn update_entity_movement_after_fall_on(&self, args: UpdateEntityMovementAfterFallOnArgs<'_>) {
@@ -709,7 +840,7 @@ impl ItemBehaviour for MechanicalGrindStoneItem {
             &[("facing", direction_name(facing_dir))],
         );
         world.set_block_state(&location, next, BlockFlags::NOTIFY_ALL);
-        if world.get_block_entity(&location).is_none() {
+        if grindstone_drain_at(&world, &location).is_none() {
             world.add_block_entity(Arc::new(GrindstoneDrainBlockEntity::new(location)));
         }
         kinetics::reset(&world, &location);

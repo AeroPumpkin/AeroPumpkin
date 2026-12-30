@@ -497,8 +497,11 @@ impl BlockBehaviour for ItemDrainBlock {
         if wrench::is_wrench(args.item_stack) {
             return wrench::use_on(&args);
         }
-        let Some(drain) = drain_at(args.world, args.position) else {
+        if args.item_stack.is_empty() {
             return BlockActionResult::PassToDefaultBlockAction;
+        }
+        let Some(drain) = drain_at(args.world, args.position) else {
+            return BlockActionResult::Pass;
         };
         if let Some((fluid, empty_container)) = fluid_from_item(args.item_stack)
             && drain.tank.fill(&fluid, true) >= fluid.amount
@@ -523,7 +526,9 @@ impl BlockBehaviour for ItemDrainBlock {
             args.world.update_neighbors(args.position, None);
             return BlockActionResult::Success;
         }
-        BlockActionResult::PassToDefaultBlockAction
+        // Only empty hands fall through to `normal_use` item extraction;
+        // non-empty items (e.g. `MechanicalGrindStoneItem`) continue to item use.
+        BlockActionResult::Pass
     }
 
     fn get_comparator_output(&self, args: GetComparatorOutputArgs<'_>) -> Option<u8> {

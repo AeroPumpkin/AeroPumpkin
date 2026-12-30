@@ -1327,21 +1327,51 @@ impl BlockMetadata for MechanicalPumpBlock {
 }
 
 impl BlockBehaviour for MechanicalPumpBlock {
+    /// `PumpBlock.getStateForPlacement`: starts from `DirectionalKineticBlock`
+    /// plus waterlogging, then snaps to the nearest connectable pipe or fluid
+    /// handler when not sneaking and not already on the same axis.
     fn on_place(&self, args: OnPlaceArgs<'_>) -> BlockStateId {
-        let looking = args.player.get_entity().get_facing().to_block_direction();
-        let facing = if args.player.get_entity().is_sneaking() {
-            looking
-        } else {
-            looking.opposite()
-        };
-        set_props(
+        let base = kinetics::blocks::directional_kinetic_on(&args);
+        let to_place = set_props(
             args.block,
-            args.block.default_state.id,
-            &[
-                ("facing", direction_name(facing)),
-                ("waterlogged", bool_str(args.replacing.water_source())),
-            ],
-        )
+            base,
+            &[("waterlogged", bool_str(args.replacing.water_source()))],
+        );
+        let entity = args.player.get_entity();
+        let sneaking = entity.is_sneaking();
+        let nearest = entity.get_entity_facing_order()[0].to_block_direction();
+        let target_dir = if sneaking {
+            nearest
+        } else {
+            nearest.opposite()
+        };
+        let tn = target_dir.to_offset();
+        let mut best_connected: Option<BlockDirection> = None;
+        let mut best_distance = f64::MAX;
+
+        for d in BlockDirection::all() {
+            if !can_connect_pipe(args.world, args.position, d) {
+                continue;
+            }
+            let dn = d.to_offset();
+            let dx = f64::from(dn.x - tn.x);
+            let dy = f64::from(dn.y - tn.y);
+            let dz = f64::from(dn.z - tn.z);
+            let distance = (dx * dx + dy * dy + dz * dz).sqrt();
+            if distance > best_distance {
+                continue;
+            }
+            best_distance = distance;
+            best_connected = Some(d);
+        }
+
+        if let Some(best) = best_connected
+            && best.to_axis() != target_dir.to_axis()
+            && !sneaking
+        {
+            return set_props(args.block, to_place, &[("facing", direction_name(best))]);
+        }
+        to_place
     }
 
     fn placed(&self, args: PlacedArgs<'_>) {

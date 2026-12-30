@@ -716,7 +716,11 @@ impl BeltBlockEntity {
         Self::read_with_kind(BELT, nbt, position)
     }
 
-    pub(crate) fn read_with_kind(kind: &'static str, nbt: &NbtCompound, position: BlockPos) -> Self {
+    pub(crate) fn read_with_kind(
+        kind: &'static str,
+        nbt: &NbtCompound,
+        position: BlockPos,
+    ) -> Self {
         let belt = Self::new_with_kind(kind, position);
         *belt.lock_chain() = Chain {
             controller: if nbt.get_bool("IsController").unwrap_or(false) {
@@ -2511,6 +2515,12 @@ pub fn direct_input_at(world: &Arc<World>, position: &BlockPos) -> Option<Arc<dy
             crate::mods::create::fluids::processing::drain_at(world, position)
                 .map(|drain| drain as Arc<dyn BlockEntity>)
         })
+        .or_else(|| {
+            crate::mods::create_enchantment_industry::grindstone::grindstone_drain_at(
+                world, position,
+            )
+            .map(|gd| gd as Arc<dyn BlockEntity>)
+        })
 }
 
 /// `canInsertFromSide` of the input at `entity`.
@@ -2552,6 +2562,12 @@ pub fn can_insert_from_side(
     ) {
         return drain.can_accept_item();
     }
+    if let Some(gd) = entity
+        .as_any()
+        .downcast_ref::<crate::mods::create_enchantment_industry::grindstone::GrindstoneDrainBlockEntity>(
+    ) {
+        return gd.can_accept_item();
+    }
     let Some(belt) = as_belt(entity) else {
         return false;
     };
@@ -2569,6 +2585,12 @@ pub(in crate::mods::create) fn is_occupied(
 ) -> bool {
     if let Some(depot) = depot::as_depot(entity) {
         return depot.is_occupied();
+    }
+    if let Some(gd) = entity
+        .as_any()
+        .downcast_ref::<crate::mods::create_enchantment_industry::grindstone::GrindstoneDrainBlockEntity>(
+    ) {
+        return !gd.can_accept_item();
     }
     if let Some(belt) = as_belt(entity) {
         return belt.is_segment_occupied(world, side);
@@ -2619,6 +2641,12 @@ fn handle_insertion(
         .downcast_ref::<crate::mods::create::fluids::processing::ItemDrainBlockEntity>(
     ) {
         return drain.insert_direct(world, &transported.stack, side.opposite(), simulate);
+    }
+    if let Some(gd) = entity
+        .as_any()
+        .downcast_ref::<crate::mods::create_enchantment_industry::grindstone::GrindstoneDrainBlockEntity>(
+    ) {
+        return gd.insert_direct(world, &transported.stack, simulate);
     }
     match as_belt(entity) {
         Some(belt) => belt.try_inserting_from_side(world, transported, side, simulate),
@@ -2692,7 +2720,10 @@ pub struct BeltBlock;
 impl BlockMetadata for BeltBlock {
     fn ids() -> Box<[BlockId]> {
         let mut ids = crate::mods::ported_blocks("create", &["create:belt"]).into_vec();
-        ids.extend(crate::mods::ported_blocks("dndecor", &[crate::mods::dndecor::BELT]));
+        ids.extend(crate::mods::ported_blocks(
+            "dndecor",
+            &[crate::mods::dndecor::BELT],
+        ));
         ids.into_boxed_slice()
     }
 }
