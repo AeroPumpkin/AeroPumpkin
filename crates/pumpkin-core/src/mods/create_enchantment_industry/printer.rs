@@ -25,7 +25,7 @@ use crate::block::{
     PathComputationType, UseWithItemArgs,
 };
 use crate::mods::create::decoration::{horizontal_facing, set_props};
-use crate::mods::create::fluids::{FluidHandler, FluidStack, FluidTank};
+use crate::mods::create::fluids::{self, FluidHandler, FluidStack, FluidTank};
 use crate::mods::create::logistics::inventory;
 use crate::mods::create::wrench;
 use crate::mods::glue::play_named_sound;
@@ -109,7 +109,9 @@ impl PrinterBlockEntity {
 
     pub fn read(nbt: &NbtCompound, position: BlockPos) -> Self {
         let be = Self::new(position);
-        if let Some(tank_nbt) = nbt.get_compound("TankContent") {
+        if nbt.get_list("Tanks").is_some() {
+            fluids::read_tank_list(nbt, "Tanks", std::slice::from_ref(be.tank.as_ref()));
+        } else if let Some(tank_nbt) = nbt.get_compound("TankContent") {
             be.tank.read_nbt(tank_nbt);
         }
         if let Some(tpl_nbt) = nbt.get_compound("Template") {
@@ -267,7 +269,7 @@ impl BlockEntity for PrinterBlockEntity {
     }
 
     fn write_nbt(&self, nbt: &mut NbtCompound) {
-        nbt.put_compound("TankContent", self.tank.write_nbt());
+        fluids::write_tank_list(nbt, "Tanks", std::slice::from_ref(self.tank.as_ref()));
         let tpl = self
             .template
             .lock()

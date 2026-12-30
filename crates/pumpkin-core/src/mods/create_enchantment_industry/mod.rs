@@ -278,6 +278,7 @@ pub fn register_blocks(blocks: &mut crate::block::registry::BlockRegistry) {
 
 pub fn register_items(items: &mut crate::item::registry::ItemRegistry) {
     items.register(SuperExperienceNuggetItem);
+    items.register(grindstone::MechanicalGrindStoneItem);
 }
 
 pub(crate) fn create_block_entity(kind: &str, position: BlockPos) -> Option<Arc<dyn BlockEntity>> {

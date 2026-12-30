@@ -7,11 +7,13 @@ use std::sync::{Arc, Mutex};
 
 use pumpkin_data::item_stack::ItemStack;
 use pumpkin_data::sound::{Sound, SoundCategory};
-use pumpkin_data::{BlockDirection, BlockId, BlockStateId, mods};
+use pumpkin_data::{Block, BlockDirection, BlockId, BlockStateId, mods};
 use pumpkin_inventory::screen_handler::offer_or_drop_stack;
 use pumpkin_nbt::compound::NbtCompound;
+use pumpkin_util::GameMode;
 use pumpkin_util::math::position::BlockPos;
 use pumpkin_util::math::vector3::Vector3;
+use pumpkin_world::world::BlockFlags;
 
 use super::{
     EXPERIENCE_FLUID, GRINDSTONE_DRAIN, MECHANICAL_GRINDSTONE, MOD_ID, adjust_player_xp,
@@ -20,14 +22,16 @@ use super::{
 use crate::block::entities::BlockEntity;
 use crate::block::registry::BlockActionResult;
 use crate::block::{
-    BlockBehaviour, BlockMetadata, OnPlaceArgs, PlacedArgs, UpdateEntityMovementAfterFallOnArgs,
-    UseWithItemArgs,
+    BlockBehaviour, BlockMetadata, NormalUseArgs, OnPlaceArgs, PlacedArgs,
+    UpdateEntityMovementAfterFallOnArgs, UseWithItemArgs,
 };
 use crate::entity::EntityBase;
 use crate::entity::item::ItemEntity;
+use crate::entity::player::Player;
+use crate::item::{ItemBehaviour, ItemMetadata};
 use crate::mods::create::contraption::axis_name;
 use crate::mods::create::decoration::{horizontal_facing, set_props};
-use crate::mods::create::fluids::{FluidHandler, FluidStack, FluidTank};
+use crate::mods::create::fluids::{self, FluidHandler, FluidStack, FluidTank};
 use crate::mods::create::kinetics::{self, KineticCell, KineticData, KineticEntity};
 use crate::mods::create::logistics::inventory::{self, ItemHandler, SlotBuffer};
 use crate::mods::create::wrench;
@@ -70,6 +74,23 @@ impl BlockBehaviour for MechanicalGrindstoneBlock {
 
     fn placed(&self, args: PlacedArgs<'_>) {
         kinetics::reset(args.world, args.position);
+    }
+
+    fn normal_use(&self, args: NormalUseArgs<'_>) -> BlockActionResult {
+        let below = args.position.down();
+        let Some(be) = args.world.get_block_entity(&below) else {
+            return BlockActionResult::Pass;
+        };
+        let Some(drain) = inventory::downcast_block_entity::<GrindstoneDrainBlockEntity>(&be)
+        else {
+            return BlockActionResult::Pass;
+        };
+        let extracted = drain.take_input(args.world);
+        if extracted.is_empty() {
+            return BlockActionResult::Pass;
+        }
+        offer_or_drop_stack(args.player.as_ref(), extracted);
+        BlockActionResult::Success
     }
 
     fn use_with_item(&self, args: UseWithItemArgs<'_>) -> BlockActionResult {
@@ -215,7 +236,9 @@ impl GrindstoneDrainBlockEntity {
         *be.kinetic
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = kinetics::read_nbt(nbt);
-        if let Some(tank_nbt) = nbt.get_compound("TankContent") {
+        if nbt.get_list("Tanks").is_some() {
+            fluids::read_tank_list(nbt, "Tanks", std::slice::from_ref(be.tank.as_ref()));
+        } else if let Some(tank_nbt) = nbt.get_compound("TankContent") {
             be.tank.read_nbt(tank_nbt);
         }
         if let Some(inv_nbt) = nbt.get_compound("Inventory") {
@@ -349,6 +372,25 @@ impl GrindstoneDrainBlockEntity {
         }
     }
 
+    pub fn take_input(&self, world: &Arc<World>) -> ItemStack {
+        let stack = self.inventory.stack_in_slot(0);
+        if stack.is_empty() {
+            return ItemStack::EMPTY.clone();
+        }
+        for s in 0..DRAIN_SLOTS {
+            self.inventory.set_stack(s, ItemStack::EMPTY.clone());
+        }
+        let mut proc = self
+            .processing
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        proc.remaining_time = -1.0;
+        proc.applied_recipe = false;
+        drop(proc);
+        self.sync(world);
+        stack
+    }
+
     fn sync(&self, world: &Arc<World>) {
         if let Some(be) = world.get_block_entity(&self.position) {
             world.update_block_entity(&be);
@@ -457,7 +499,7 @@ impl BlockEntity for GrindstoneDrainBlockEntity {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         kinetics::write_nbt(&data, nbt);
-        nbt.put_compound("TankContent", self.tank.write_nbt());
+        fluids::write_tank_list(nbt, "Tanks", std::slice::from_ref(self.tank.as_ref()));
         let mut inv = NbtCompound::new();
         self.inventory.write(&mut inv);
         let proc = self
@@ -561,7 +603,29 @@ impl BlockBehaviour for GrindstoneDrainBlock {
     }
 
     fn placed(&self, args: PlacedArgs<'_>) {
+        if args.world.get_block_entity(args.position).is_none() {
+            args.world
+                .add_block_entity(Arc::new(GrindstoneDrainBlockEntity::new(*args.position)));
+        }
         kinetics::reset(args.world, args.position);
+    }
+
+    fn normal_use(&self, args: NormalUseArgs<'_>) -> BlockActionResult {
+        if *args.hit.face == BlockDirection::Up {
+            let Some(be) = args.world.get_block_entity(args.position) else {
+                return BlockActionResult::Pass;
+            };
+            let Some(drain) = inventory::downcast_block_entity::<GrindstoneDrainBlockEntity>(&be)
+            else {
+                return BlockActionResult::Pass;
+            };
+            let extracted = drain.take_input(args.world);
+            if !extracted.is_empty() {
+                offer_or_drop_stack(args.player.as_ref(), extracted);
+                return BlockActionResult::Success;
+            }
+        }
+        BlockActionResult::Pass
     }
 
     fn use_with_item(&self, args: UseWithItemArgs<'_>) -> BlockActionResult {
@@ -603,5 +667,64 @@ impl BlockBehaviour for GrindstoneDrainBlock {
         } else {
             item_ent.set_item_stack(rem);
         }
+    }
+}
+
+/// `MechanicalGrindStoneItem`: right-clicking a `create:item_drain` replaces it
+/// in place with `create_enchantment_industry:grindstone_drain` facing opposite
+/// the player.
+pub struct MechanicalGrindStoneItem;
+
+impl ItemMetadata for MechanicalGrindStoneItem {
+    fn ids() -> Box<[u16]> {
+        crate::mods::ported_items(MOD_ID, &[MECHANICAL_GRINDSTONE])
+    }
+}
+
+impl ItemBehaviour for MechanicalGrindStoneItem {
+    fn use_on_block(
+        &self,
+        item: &mut ItemStack,
+        player: &Player,
+        location: BlockPos,
+        _face: BlockDirection,
+        _cursor_pos: Vector3<f32>,
+        block: &Block,
+        _server: &crate::server::Server,
+    ) -> BlockActionResult {
+        if block.name != crate::mods::create::fluids::processing::ITEM_DRAIN {
+            return BlockActionResult::Pass;
+        }
+        let world = player.world();
+        if !player.may_build() || world.is_in_spawn_protection(player, &location) {
+            return BlockActionResult::Fail;
+        }
+        let Some(drain_block) = Block::from_registry_key(GRINDSTONE_DRAIN) else {
+            return BlockActionResult::Pass;
+        };
+        let facing_dir = horizontal_facing(player).opposite();
+        let next = set_props(
+            drain_block,
+            drain_block.default_state.id,
+            &[("facing", direction_name(facing_dir))],
+        );
+        world.set_block_state(&location, next, BlockFlags::NOTIFY_ALL);
+        if world.get_block_entity(&location).is_none() {
+            world.add_block_entity(Arc::new(GrindstoneDrainBlockEntity::new(location)));
+        }
+        kinetics::reset(&world, &location);
+        if player.gamemode.load() != GameMode::Creative {
+            item.decrement(1);
+        }
+        world.play_sound(
+            Sound::BlockCopperPlace,
+            SoundCategory::Blocks,
+            &location.to_centered_f64(),
+        );
+        BlockActionResult::Success
+    }
+
+    fn as_any(&self) -> &dyn Any {
+        self
     }
 }
