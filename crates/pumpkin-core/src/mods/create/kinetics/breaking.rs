@@ -222,10 +222,10 @@ impl BreakingBlockEntity {
         let at = self.position.to_centered_f64();
         world.play_sound_fine(hit_sound(block), SoundCategory::Blocks, &at, 0.25, 1.0);
         if progress >= 10 {
-            self.on_block_broken(world, state.id, breaking_pos);
+            let regenerated = self.on_block_broken(world, state.id, breaking_pos);
             let mut breaking = self.lock_breaking();
             breaking.destroy_progress = 0;
-            breaking.ticks_until_next_progress = -1;
+            breaking.ticks_until_next_progress = if regenerated { 1 } else { -1 };
             world.set_block_destroy_stage(breaker_id, breaking_pos, -1);
         } else {
             self.lock_breaking().ticks_until_next_progress = (hardness / break_speed) as i32;
@@ -233,9 +233,19 @@ impl BreakingBlockEntity {
         }
     }
 
-    /// `onBlockBroken`: the block's drops fall where it stood, and a saw
-    /// takes the tree it stood in with it.
-    fn on_block_broken(&self, world: &Arc<World>, state: BlockStateId, breaking_pos: BlockPos) {
+    /// `onBlockBroken`: for drills over a cobble-gen with a collector below,
+    /// mirrors Create's `DrillBlockEntity.optimiseCobbleGen` by keeping the
+    /// regenerated block in place and feeding its drops directly below;
+    /// otherwise breaks the block normally. Returns whether it regenerated.
+    fn on_block_broken(
+        &self,
+        world: &Arc<World>,
+        state: BlockStateId,
+        breaking_pos: BlockPos,
+    ) -> bool {
+        if matches!(self.tool, Tool::Drill) && optimise_cobble_gen(world, breaking_pos, state) {
+            return true;
+        }
         destroy_block_as(world, breaking_pos, 1.0, &mut |stack| {
             let mut random = rand::rng();
             let center = breaking_pos.to_centered_f64();
@@ -249,6 +259,7 @@ impl BreakingBlockEntity {
         if matches!(self.tool, Tool::Saw(_)) {
             super::saw::cut_tree(world, self.position, breaking_pos, state);
         }
+        false
     }
 
     fn clear_stage(&self, world: &Arc<World>, at: BlockPos) {
@@ -432,6 +443,101 @@ pub(crate) fn hit_sound(block: &Block) -> Sound {
     } else {
         Sound::BlockStoneHit
     }
+}
+
+/// `DrillBlockEntity.optimiseCobbleGen` + `CobbleGenOptimisation.determineOutput`.
+///
+/// When a drill breaks a block that would immediately reform from surrounding
+/// fluids (e.g. waterlogged drill + lava cobble gen) above a chute, millstone,
+/// belt, depot, or hopper, keep the block in place so water never escapes the
+/// drill or turns lava into obsidian, and feed the drops directly below.
+fn optimise_cobble_gen(world: &Arc<World>, breaking_pos: BlockPos, state_id: BlockStateId) -> bool {
+    let below = breaking_pos.down();
+    let Some(handler) = crate::mods::create::logistics::inventory::handler_at(world, &below) else {
+        return false;
+    };
+    let (block, state) = world.get_block_and_state(&breaking_pos);
+    let Some(expected_id) = cobble_gen_output(world, breaking_pos) else {
+        return false;
+    };
+    if block.id != expected_id {
+        return false;
+    }
+
+    world.destroyed_block_effect(&breaking_pos, state_id, state_id, None);
+    if matches!(
+        world.get_game_rule(&GameRule::BlockDrops),
+        GameRuleValue::Bool(true)
+    ) {
+        let params = LootContextParameters {
+            block_state: Some(state),
+            position: Some(breaking_pos.to_f64()),
+            killed_by_player: Some(false),
+            ..Default::default()
+        };
+        for stack in block_drops(world, block, &params) {
+            let remainder = crate::mods::create::logistics::inventory::insert_stacked(
+                handler.as_ref(),
+                &stack,
+                false,
+            );
+            if !remainder.is_empty() {
+                world.drop_stack_at(
+                    breaking_pos.to_centered_f64(),
+                    Vector3::new(0.0, 0.0, 0.0),
+                    remainder,
+                );
+            }
+        }
+    }
+    true
+}
+
+/// Determines the block ID that adjacent fluids would reform at `pos`.
+fn cobble_gen_output(world: &World, pos: BlockPos) -> Option<pumpkin_data::BlockId> {
+    let mut has_lava = false;
+    let mut has_water = false;
+    let mut has_honey = false;
+    let mut has_chocolate = false;
+    let mut has_blue_ice = false;
+
+    for dir in [
+        BlockDirection::Up,
+        BlockDirection::North,
+        BlockDirection::South,
+        BlockDirection::East,
+        BlockDirection::West,
+    ] {
+        let neighbor = pos.offset(dir.to_offset());
+        if world.get_block(&neighbor).id == Block::BLUE_ICE.id {
+            has_blue_ice = true;
+        }
+        if let Some((fluid_id, _)) = crate::mods::create::fluids::fluid_state_at(world, &neighbor) {
+            match fluid_id {
+                "minecraft:lava" => has_lava = true,
+                "minecraft:water" => has_water = true,
+                "create:honey" => has_honey = true,
+                "create:chocolate" => has_chocolate = true,
+                _ => {}
+            }
+        }
+    }
+    if !has_lava {
+        return None;
+    }
+    if has_blue_ice && world.get_block(&pos.down()).id == Block::SOUL_SOIL.id {
+        return Some(Block::BASALT.id);
+    }
+    if has_water {
+        return Some(Block::COBBLESTONE.id);
+    }
+    if has_honey {
+        return Block::from_registry_key("create:limestone").map(|b| b.id);
+    }
+    if has_chocolate {
+        return Block::from_registry_key("create:scoria").map(|b| b.id);
+    }
+    None
 }
 
 /// `BlockHelper.destroyBlockAs` by nobody with nothing: the block's

@@ -537,6 +537,34 @@ pub fn source_fluid_at(world: &World, pos: &BlockPos) -> Option<&'static str> {
     None
 }
 
+/// Maps any fluid block (source, flowing, or waterlogged) to `(fluid_id, is_source)`.
+#[must_use]
+pub fn fluid_state_at(world: &World, pos: &BlockPos) -> Option<(&'static str, bool)> {
+    let (block, state) = world.get_block_and_state(pos);
+    if block.id == Block::WATER.id {
+        return Some(("minecraft:water", state.id == Block::WATER.default_state.id));
+    }
+    if block.is_waterlogged(state.id) {
+        return Some(("minecraft:water", true));
+    }
+    if block.id == Block::LAVA.id {
+        return Some(("minecraft:lava", state.id == Block::LAVA.default_state.id));
+    }
+    if block.name == processing::HONEY {
+        return Some((
+            "create:honey",
+            mods::state_prop(state.id, "level") == Some("0"),
+        ));
+    }
+    if block.name == processing::CHOCOLATE {
+        return Some((
+            "create:chocolate",
+            mods::state_prop(state.id, "level") == Some("0"),
+        ));
+    }
+    None
+}
+
 /// Resolves the block state ID for placing a 1000 mB source block of `fluid_id`.
 #[must_use]
 pub fn source_block_state_for(fluid_id: &str) -> Option<pumpkin_data::BlockStateId> {

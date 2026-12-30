@@ -579,24 +579,26 @@ mod tests {
         use pumpkin_data::Property;
         use pumpkin_data::block_properties::SlabType;
         let bottom = Block::STONE_SLAB.states.iter().find(|state| {
-            Block::STONE_SLAB
-                .properties(state.id)
-                .is_some_and(|props| props.to_props().contains(&Property::SlabType(SlabType::Bottom)))
+            Block::STONE_SLAB.properties(state.id).is_some_and(|props| {
+                props
+                    .to_props()
+                    .contains(&Property::SlabType(SlabType::Bottom))
+            })
         });
         let bottom = bottom.unwrap_or(Block::STONE_SLAB.default_state);
         let state = super::state(&Block::STONE_SLAB, bottom.id, Axis::X, 2);
-        assert!(
-            Block::STONE_SLAB
-                .properties(state)
-                .is_some_and(|props| props.to_props().contains(&Property::SlabType(SlabType::Top)))
-        );
+        assert!(Block::STONE_SLAB.properties(state).is_some_and(|props| {
+            props
+                .to_props()
+                .contains(&Property::SlabType(SlabType::Top))
+        }));
         // A quarter turn about a horizontal axis leaves it alone.
         let state = super::state(&Block::STONE_SLAB, bottom.id, Axis::Z, 1);
-        assert!(
-            Block::STONE_SLAB
-                .properties(state)
-                .is_some_and(|props| props.to_props().contains(&Property::SlabType(SlabType::Bottom)))
-        );
+        assert!(Block::STONE_SLAB.properties(state).is_some_and(|props| {
+            props
+                .to_props()
+                .contains(&Property::SlabType(SlabType::Bottom))
+        }));
     }
 
     #[test]

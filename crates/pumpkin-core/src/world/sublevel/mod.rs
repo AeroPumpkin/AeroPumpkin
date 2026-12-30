@@ -129,6 +129,9 @@ struct SubLevel {
     networked_pose: sable::Pose,
     stop_sent: bool,
     tracking: FxHashSet<Uuid>,
+    /// Whether this sub-level's world-space chunk is currently force-loaded,
+    /// so it simulates and ticks its block entities even without nearby players.
+    forceloaded: bool,
     /// Terrain chunks held loaded around the body for its surroundings.
     surroundings_chunks: Vec<Vector2<i32>>,
     /// The world region being copied into the plot, inclusive corners,
@@ -766,8 +769,16 @@ pub struct SubLevelManager {
     /// The physics boxes of each mounted contraption's blocks, by entity id
     /// with a fingerprint of the blocks they were made from: the blocks only
     /// change when a contraption assembles, so they are boxed once.
-    contraption_boxes:
-        std::sync::Mutex<FxHashMap<i32, (u64, Vec<pumpkin_sublevel::ContraptionBox>)>>,
+    contraption_boxes: std::sync::Mutex<
+        FxHashMap<
+            i32,
+            (
+                u64,
+                Vec<pumpkin_sublevel::ContraptionBox>,
+                Vec<pumpkin_sublevel::LiftSurface>,
+            ),
+        >,
+    >,
 }
 
 /// How many ticks a player's word that they hold a handle counts for:
@@ -874,6 +885,7 @@ impl SubLevelManager {
                 networked_pose: sable::Pose::default(),
                 stop_sent: false,
                 tracking: FxHashSet::default(),
+                forceloaded: false,
                 surroundings_chunks: Vec::new(),
                 source: None,
                 disassembling: None,
@@ -1019,6 +1031,7 @@ impl SubLevelManager {
             networked_pose: sable::Pose::default(),
             stop_sent: false,
             tracking: FxHashSet::default(),
+            forceloaded: false,
             surroundings_chunks: Vec::new(),
             source: None,
             root: None,
@@ -1081,6 +1094,7 @@ impl SubLevelManager {
             networked_pose: sable::Pose::default(),
             stop_sent: false,
             tracking: FxHashSet::default(),
+            forceloaded: false,
             surroundings_chunks: Vec::new(),
             source,
             disassembling: None,
@@ -1613,6 +1627,7 @@ impl SubLevelManager {
     fn is_level_simulated(&self, level: &SubLevel) -> bool {
         level.ready
             && (!level.tracking.is_empty()
+                || level.forceloaded
                 || level.disassembling.is_some()
                 || self.drags.values().any(|drag| drag.sublevel == level.id))
     }
@@ -1621,9 +1636,20 @@ impl SubLevelManager {
     /// surroundings chunk tickets for paused sub-levels. Returns whether any
     /// sub-level is simulated this tick.
     pub fn sync_simulated_states(&mut self, world: &World) -> bool {
+        let forced = world
+            .forced_chunks
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
         let mut any_simulated = false;
         let mut to_release = Vec::new();
         for index in 0..self.levels.len() {
+            let pos = self.levels[index].last_pose.position;
+            let world_chunk = Vector2::new(
+                (pos[0].floor() as i32).div_euclid(16),
+                (pos[2].floor() as i32).div_euclid(16),
+            );
+            self.levels[index].forceloaded = forced.contains(&world_chunk);
             let should_sim = self.is_level_simulated(&self.levels[index]);
             let id = self.levels[index].id;
             self.physics.set_simulated(id, should_sim);
@@ -1723,6 +1749,20 @@ impl SubLevelManager {
     /// every body whose surroundings contain it gets a new sample of the
     /// world.
     pub fn note_edit(&mut self, pos: &BlockPos, state: BlockStateId) {
+        self.note_edit_with_physics(pos, state, true);
+    }
+
+    /// Like [`Self::note_edit`], but skips sub-level rescanning and surroundings
+    /// refreshes when `affects_physics` is `false` (e.g. a redstone link, sensor,
+    /// or typewriter toggling its `powered` state without changing collision
+    /// shape, mass, volume, or aerodynamic role). Clients still receive the block
+    /// state update.
+    pub fn note_edit_with_physics(
+        &mut self,
+        pos: &BlockPos,
+        state: BlockStateId,
+        affects_physics: bool,
+    ) {
         let [x, y, z] = [pos.0.x, pos.0.y, pos.0.z];
         // By plot, not by bounds: a block placed against the content lies
         // outside them until the rescan, and a piece a split moves out must
@@ -1734,13 +1774,17 @@ impl SubLevelManager {
                 .iter_mut()
                 .find(|level| level.ready && level.plot == plot)
         {
-            self.dirty.insert(level.id);
+            if affects_physics {
+                self.dirty.insert(level.id);
+            }
             self.pending_updates
                 .entry(level.id)
                 .or_default()
                 .push((*pos, state));
         }
-        self.physics.note_edit([x, y, z]);
+        if affects_physics {
+            self.physics.note_edit([x, y, z]);
+        }
     }
 
     /// The parked block changes and bounds changes the players tracking each
@@ -2800,10 +2844,50 @@ pub(crate) fn rotate_inverse(quaternion: [f32; 4], vector: Vector3<f64>) -> Vect
 
 /// The physics boxes of a mounted contraption's blocks, from `cache` when
 /// its blocks are the ones they were boxed from.
+/// Whether replacing `old_state` with `new_state` changes a block's physics
+/// representation (shape, mass, volume, material, or aerodynamic role). Visual
+/// state toggles such as `powered`, `lit`, or redstone signal levels on the
+/// same block keep an identical `Voxel` and do not need a full sub-level rescan.
+fn state_edit_affects_physics(old_state: BlockStateId, new_state: BlockStateId) -> bool {
+    if old_state == new_state {
+        return false;
+    }
+    let old_block = Block::from_state_id(old_state);
+    let new_block = Block::from_state_id(new_state);
+    if old_block.id != new_block.id {
+        return true;
+    }
+    let old_voxel = aero::block_voxel(
+        [0, 0, 0],
+        old_block,
+        pumpkin_data::BlockState::from_id(old_state),
+        0,
+    );
+    let new_voxel = aero::block_voxel(
+        [0, 0, 0],
+        new_block,
+        pumpkin_data::BlockState::from_id(new_state),
+        0,
+    );
+    old_voxel != new_voxel
+}
+
+type ContraptionGeometryCache = FxHashMap<
+    i32,
+    (
+        u64,
+        Vec<pumpkin_sublevel::ContraptionBox>,
+        Vec<pumpkin_sublevel::LiftSurface>,
+    ),
+>;
+
 fn boxes_of(
-    cache: &mut FxHashMap<i32, (u64, Vec<pumpkin_sublevel::ContraptionBox>)>,
+    cache: &mut ContraptionGeometryCache,
     snap: &crate::mods::create::contraption::entity::SublevelContraptionSnapshot,
-) -> Vec<pumpkin_sublevel::ContraptionBox> {
+) -> (
+    Vec<pumpkin_sublevel::ContraptionBox>,
+    Vec<pumpkin_sublevel::LiftSurface>,
+) {
     use std::hash::Hasher;
     let mut hash = rustc_hash::FxHasher::default();
     for &(pos, state_id) in &snap.blocks {
@@ -2816,22 +2900,30 @@ fn boxes_of(
     match cache.entry(snap.id) {
         std::collections::hash_map::Entry::Occupied(mut occupied) => {
             if occupied.get().0 != fingerprint {
-                *occupied.get_mut() = (fingerprint, contraption_boxes(&snap.blocks));
+                let (boxes, surfaces) = contraption_geometry(&snap.blocks);
+                *occupied.get_mut() = (fingerprint, boxes, surfaces);
             }
-            occupied.get().1.clone()
+            let (_, boxes, surfaces) = occupied.get();
+            (boxes.clone(), surfaces.clone())
         }
         std::collections::hash_map::Entry::Vacant(vacant) => {
-            let boxes = contraption_boxes(&snap.blocks);
-            vacant.insert((fingerprint, boxes.clone()));
-            boxes
+            let (boxes, surfaces) = contraption_geometry(&snap.blocks);
+            vacant.insert((fingerprint, boxes.clone(), surfaces.clone()));
+            (boxes, surfaces)
         }
     }
 }
 
 /// Converts a contraption's local `(pos, state_id)` blocks into solid physics
-/// boxes centered on the contraption's anchor block.
-fn contraption_boxes(blocks: &[(BlockPos, BlockStateId)]) -> Vec<pumpkin_sublevel::ContraptionBox> {
+/// boxes and aerodynamic lift surfaces centered on the contraption's anchor block.
+fn contraption_geometry(
+    blocks: &[(BlockPos, BlockStateId)],
+) -> (
+    Vec<pumpkin_sublevel::ContraptionBox>,
+    Vec<pumpkin_sublevel::LiftSurface>,
+) {
     let mut boxes = Vec::new();
+    let mut surfaces = Vec::new();
     for &(local_pos, state_id) in blocks {
         let state = pumpkin_data::BlockState::from_id(state_id);
         if state.is_air() {
@@ -2842,6 +2934,19 @@ fn contraption_boxes(blocks: &[(BlockPos, BlockStateId)]) -> Vec<pumpkin_subleve
         let lx = local_pos.0.x as f32;
         let ly = local_pos.0.y as f32;
         let lz = local_pos.0.z as f32;
+        if let pumpkin_sublevel::VoxelKind::LiftSurface {
+            normal,
+            parallel_drag,
+            lift,
+        } = voxel.kind
+        {
+            surfaces.push(pumpkin_sublevel::LiftSurface {
+                centre: [lx, ly, lz],
+                normal,
+                parallel_drag,
+                lift,
+            });
+        }
         match voxel.shape {
             pumpkin_sublevel::VoxelShape::Cube => {
                 boxes.push(pumpkin_sublevel::ContraptionBox {
@@ -2878,7 +2983,7 @@ fn contraption_boxes(blocks: &[(BlockPos, BlockStateId)]) -> Vec<pumpkin_subleve
             pumpkin_sublevel::VoxelShape::None => {}
         }
     }
-    boxes
+    (boxes, surfaces)
 }
 
 impl World {
@@ -3002,8 +3107,8 @@ impl World {
             let Some(pivot) = manager.pivot_of(sublevel) else {
                 continue;
             };
-            let boxes = boxes_of(&mut boxes_cache, &snap);
-            if boxes.is_empty() {
+            let (boxes, surfaces) = boxes_of(&mut boxes_cache, &snap);
+            if boxes.is_empty() && surfaces.is_empty() {
                 continue;
             }
             let local_anchor = [
@@ -3032,6 +3137,7 @@ impl World {
                 local_angvel,
                 local_linvel: [0.0; 3],
                 boxes,
+                surfaces,
             });
         }
         mounted
@@ -3517,8 +3623,15 @@ impl World {
     /// Called for every block set inside the plotyard, and for every block
     /// set anywhere while sub-levels exist: their bodies collide with the
     /// world, so it has to follow its edits.
-    pub(crate) fn note_sublevel_edit(&self, pos: &BlockPos, state: BlockStateId) {
-        self.lock_sublevels().note_edit(pos, state);
+    pub(crate) fn note_sublevel_state_edit(
+        &self,
+        pos: &BlockPos,
+        old_state: BlockStateId,
+        new_state: BlockStateId,
+    ) {
+        let affects_physics = state_edit_affects_physics(old_state, new_state);
+        self.lock_sublevels()
+            .note_edit_with_physics(pos, new_state, affects_physics);
     }
 
     /// The same for every block a command changed in one batch: `/fill`
@@ -5273,33 +5386,7 @@ impl World {
         // Blocks of a region still being assembled belong to the sub-level
         // they are becoming, not to the world around anyone.
         let assembling = self.lock_sublevels().assembling_regions();
-        let inside = |pos: &BlockPos| {
-            let block = [pos.0.x, pos.0.y, pos.0.z];
-            assembling.iter().any(|region| {
-                (0..3).all(|axis| block[axis] >= region[0][axis] && block[axis] <= region[1][axis])
-            })
-        };
-        let mut voxels = Vec::new();
-        for x in min.x..=max.x {
-            for y in min.y..=max.y {
-                for z in min.z..=max.z {
-                    let pos = BlockPos(Vector3::new(x, y, z));
-                    if inside(&pos) {
-                        continue;
-                    }
-                    let (block, state) = self.get_block_and_state(&pos);
-                    if state.is_air() {
-                        continue;
-                    }
-                    voxels.push(aero::block_voxel(
-                        [x - min.x, y - min.y, z - min.z],
-                        block,
-                        state,
-                        0,
-                    ));
-                }
-            }
-        }
+        let voxels = self.sample_region_voxels(min, max, &assembling);
         let mut manager = self.lock_sublevels();
         if !manager.set_surroundings(id, request, &voxels) {
             manager.cancel_surroundings(id);
@@ -5327,12 +5414,23 @@ impl World {
         {
             return None;
         }
+        Some(self.sample_region_voxels(min, max, assembling))
+    }
+
+    /// Reads loaded terrain blocks in `min..=max` directly from chunk sections,
+    /// skipping all-air 16x16x16 sections without per-block chunk map lookups.
+    fn sample_region_voxels(
+        &self,
+        min: Vector3<i32>,
+        max: Vector3<i32>,
+        assembling: &[[[i32; 3]; 2]],
+    ) -> Vec<Voxel> {
         let bottom = self.get_bottom_y();
         let top = self.get_top_y();
         let y_min = min.y.max(bottom);
         let y_max = max.y.min(top);
         if y_min > y_max {
-            return Some(Vec::new());
+            return Vec::new();
         }
         let inside = |x: i32, y: i32, z: i32| {
             assembling.iter().any(|region| {
@@ -5347,40 +5445,67 @@ impl World {
         let mut voxels = Vec::new();
         for cx in min.x.div_euclid(16)..=max.x.div_euclid(16) {
             for cz in min.z.div_euclid(16)..=max.z.div_euclid(16) {
-                if !self.level.is_chunk_loaded(&Vector2::new(cx, cz)) {
-                    continue;
-                }
                 let x0 = (cx * 16).max(min.x);
                 let x1 = (cx * 16 + 15).min(max.x);
                 let z0 = (cz * 16).max(min.z);
                 let z1 = (cz * 16 + 15).min(max.z);
-                for x in x0..=x1 {
-                    for z in z0..=z1 {
-                        for y in y_min..=y_max {
-                            if inside(x, y, z) {
-                                continue;
-                            }
-                            let pos = BlockPos(Vector3::new(x, y, z));
-                            let Some(state_id) = self.get_block_state_id_if_loaded(&pos) else {
-                                continue;
-                            };
-                            let state = pumpkin_data::BlockState::from_id(state_id);
-                            if state.is_air() {
-                                continue;
-                            }
-                            let block = Block::from_state_id(state_id);
-                            voxels.push(aero::block_voxel(
-                                [x - min.x, y - min.y, z - min.z],
-                                block,
-                                state,
-                                0,
-                            ));
+                let Some(chunk_voxels) =
+                    self.level.read_chunk_sync(&Vector2::new(cx, cz), |chunk| {
+                        let mut out = Vec::new();
+                        let chunk_min_y = chunk.section.min_y;
+                        let sections = chunk
+                            .section
+                            .block_sections
+                            .read()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        let first_sec = ((y_min - chunk_min_y).div_euclid(16)).max(0) as usize;
+                        let last_sec = ((y_max - chunk_min_y).div_euclid(16))
+                            .min(sections.len() as i32 - 1);
+                        if last_sec < 0 {
+                            return out;
                         }
-                    }
-                }
+                        for sec_idx in first_sec..=(last_sec as usize) {
+                            let section = &sections[sec_idx];
+                            if section.has_only_air() {
+                                continue;
+                            }
+                            let sec_y = chunk_min_y + (sec_idx as i32) * 16;
+                            let sy0 = sec_y.max(y_min);
+                            let sy1 = (sec_y + 15).min(y_max);
+                            for y in sy0..=sy1 {
+                                let ry = (y - sec_y) as usize;
+                                for x in x0..=x1 {
+                                    let rx = (x - cx * 16) as usize;
+                                    for z in z0..=z1 {
+                                        if !assembling.is_empty() && inside(x, y, z) {
+                                            continue;
+                                        }
+                                        let rz = (z - cz * 16) as usize;
+                                        let state_id = section.get(rx, ry, rz);
+                                        let state = pumpkin_data::BlockState::from_id(state_id);
+                                        if state.is_air() {
+                                            continue;
+                                        }
+                                        let block = Block::from_state_id(state_id);
+                                        out.push(aero::block_voxel(
+                                            [x - min.x, y - min.y, z - min.z],
+                                            block,
+                                            state,
+                                            0,
+                                        ));
+                                    }
+                                }
+                            }
+                        }
+                        out
+                    })
+                else {
+                    continue;
+                };
+                voxels.extend(chunk_voxels);
             }
         }
-        Some(voxels)
+        voxels
     }
 
     /// Empties a plot chunk of what an earlier sub-level left in it. Chunks
@@ -6567,7 +6692,7 @@ mod tests {
         };
         let first = boxes_of(&mut cache, &snap);
         assert_eq!(
-            first.len(),
+            first.0.len(),
             1,
             "first lookup must return solid contraption boxes, not an empty cached vec"
         );

@@ -51,6 +51,7 @@ use super::gather::{Gathered, PistonGathered};
 use super::roller::RollingMode;
 use super::{controls, facing_of, psi, roller, seat, transform};
 use crate::block::entities::block_entity_from_nbt;
+use crate::entity::item::ItemEntity;
 use crate::entity::living::LivingEntity;
 use crate::entity::player::Player;
 use crate::entity::{Entity, EntityBase};
@@ -58,7 +59,8 @@ use crate::mods::create::decoration::set_flag;
 use crate::mods::create::fluids;
 use crate::mods::create::kinetics::machines::deployer;
 use crate::mods::create::kinetics::{self, breaking, processing, saw};
-use crate::mods::create::logistics::inventory;
+use crate::mods::create::logistics::filter::FilteringBehaviour;
+use crate::mods::create::logistics::inventory::{self, ExtractionCountMode};
 use crate::mods::create::wrench;
 use crate::mods::glue::{GlueEntity, GlueKind, play_named_sound, with_glue_by_id};
 use crate::mods::packets::{read_block_pos, write_uuid};
@@ -121,6 +123,8 @@ enum ActorKind {
     Roller,
     Deployer,
     RedstoneContact,
+    AndesiteFunnel,
+    BrassFunnel,
     /// Offroad's `RockCuttingWheelActor`: a wheel on a borehead
     /// contraption, which tells its bearing where it rolls.
     RockCuttingWheel,
@@ -138,6 +142,8 @@ impl ActorKind {
             "create:mechanical_roller" => Some(Self::Roller),
             "create:deployer" => Some(Self::Deployer),
             "create:redstone_contact" => Some(Self::RedstoneContact),
+            "create:andesite_funnel" | "create:andesite_belt_funnel" => Some(Self::AndesiteFunnel),
+            "create:brass_funnel" | "create:brass_belt_funnel" => Some(Self::BrassFunnel),
             crate::mods::offroad::ROCK_CUTTING_WHEEL => Some(Self::RockCuttingWheel),
             _ => None,
         }
@@ -154,6 +160,8 @@ impl ActorKind {
             Self::Roller => "create:mechanical_roller",
             Self::Deployer => "create:deployer",
             Self::RedstoneContact => "create:redstone_contact",
+            Self::AndesiteFunnel => "create:andesite_funnel",
+            Self::BrassFunnel => "create:brass_funnel",
             Self::RockCuttingWheel => crate::mods::offroad::ROCK_CUTTING_WHEEL,
         }
     }
@@ -163,7 +171,7 @@ impl ActorKind {
             .map_or_else(|| ItemStack::EMPTY.clone(), |item| ItemStack::new(1, item))
     }
 
-    fn active_offset(self, facing: BlockDirection) -> Vector3<f64> {
+    fn active_offset(self, facing: BlockDirection, funnel_extracting: bool) -> Vector3<f64> {
         let dir = facing.to_offset().to_f64();
         match self {
             Self::Drill | Self::Saw | Self::RedstoneContact => dir * 0.65,
@@ -171,6 +179,15 @@ impl ActorKind {
             Self::Psi | Self::FluidPsi => dir * 1.85,
             Self::Roller => dir * 0.45 + Vector3::new(0.0, -2.0, 0.0),
             Self::Deployer => dir * 2.0,
+            // `FunnelMovementBehaviour.getActiveAreaOffset`: extracting non-UP
+            // funnels use `0.15`; UP and collecting funnels use `0.65`.
+            Self::AndesiteFunnel | Self::BrassFunnel => {
+                if facing != BlockDirection::Up && funnel_extracting {
+                    dir * 0.15
+                } else {
+                    dir * 0.65
+                }
+            }
             // `RockCuttingWheelActor.SEARCH_ORIGIN_OFFSET`.
             Self::RockCuttingWheel => dir,
         }
@@ -206,6 +223,9 @@ struct ActorState {
     deployer_punch: bool,
     /// Redstone contact: last stationary contact powered (`lastContact`).
     last_contact: Option<BlockPos>,
+    /// Funnel: extracting vs collecting mode and filter/amount settings.
+    funnel_extracting: bool,
+    funnel_filtering: FilteringBehaviour,
     /// Rock cutting wheel: the index its bearing knows it by (`Index`),
     /// once it has asked (`Initialized`).
     wheel_index: Option<usize>,
@@ -235,6 +255,12 @@ impl ActorState {
             .and_then(ItemStack::read_item_stack)
             .unwrap_or_else(|| ItemStack::EMPTY.clone());
         let deployer_punch = nbt.and_then(|c| c.get_string("Mode")) == Some("PUNCH");
+        let funnel_extracting = mods::state_prop(state_id, "extracting") == Some("true")
+            || mods::state_prop(state_id, "shape") == Some("pushing");
+        let funnel_filtering = FilteringBehaviour::new();
+        if let Some(comp) = nbt {
+            funnel_filtering.read_nbt(comp);
+        }
         Self {
             local_pos,
             state_id,
@@ -258,6 +284,8 @@ impl ActorState {
             held_item,
             deployer_punch,
             last_contact: None,
+            funnel_extracting,
+            funnel_filtering,
             wheel_index: None,
         }
     }
@@ -1991,7 +2019,7 @@ impl ControlledContraptionEntity {
                 continue;
             };
             let world_facing = rotated_facing(facing, angle, axis);
-            let offset = actor.kind.active_offset(facing);
+            let offset = actor.kind.active_offset(facing, actor.funnel_extracting);
             let local_center = Vector3::new(
                 f64::from(actor.local_pos.0.x) + 0.5 + offset.x,
                 f64::from(actor.local_pos.0.y) + 0.5 + offset.y,
@@ -3121,7 +3149,8 @@ impl ControlledContraptionEntity {
 
         // `checkPinionShaft`: inspect the gantry shaft immediately behind the carriage.
         let pos = self.entity.pos.load();
-        let carriage_grid = BlockPos((pos + Vector3::new(0.5, 0.5, 0.5)).floor_to_i32());
+        let current_pos = pos + Vector3::new(0.5, 0.5, 0.5);
+        let carriage_grid = BlockPos(current_pos.floor_to_i32());
         let shaft_pos = carriage_grid.offset(facing.opposite().to_offset());
         let Some(shaft_info) = super::gantry::shaft_status(world, &shaft_pos) else {
             self.disassemble(world);
@@ -3141,7 +3170,7 @@ impl ControlledContraptionEntity {
             -1.0
         };
         let signed_motion = speed * step;
-        let current_coord = axis_coord(pos, shaft_info.facing.to_axis());
+        let current_coord = axis_coord(current_pos, shaft_info.facing.to_axis());
         let next_coord = current_coord + signed_motion;
         let crossed_center = (current_coord.floor() + 0.5 < next_coord) != (signed_motion < 0.0);
         if crossed_center && !shaft_info.can_assemble {
@@ -3152,9 +3181,15 @@ impl ControlledContraptionEntity {
             self.disassemble(world);
             return;
         }
-        let axis_motion = signed_motion;
+        // `GantryContraptionEntity.checkPinionShaft`: `axisMotion` stores the
+        // raw pinion speed along `gantry_axis`, while world-space `motion_vec`
+        // multiplies by the axis direction sign (`facing.getNormal() * speed`).
+        // The client multiplies `axisMotion` by `movementAxis.getNormal()` in
+        // `updateClientMotion()`, so sending `signed_motion` double-negates
+        // negative axes (North/West/Down).
+        let axis_motion = speed;
 
-        let motion_vec = axis_vector(gantry_axis.to_axis(), axis_motion);
+        let motion_vec = axis_vector(gantry_axis.to_axis(), signed_motion);
         self.set_contraption_motion(motion_vec);
 
         if prev_axis_motion != 0.0 && prev_axis_motion.signum() != axis_motion.signum() {
@@ -4138,7 +4173,6 @@ impl EntityBase for ControlledContraptionEntity {
         out.extend_from_slice(&payload);
         Some(out)
     }
-
 }
 
 /// `MountedStorageManager.handlePlayerStorageInteraction`: the inventory a
@@ -4473,7 +4507,7 @@ fn tick_one_actor(
     let Some(facing) = facing_of(actor.state_id) else {
         return;
     };
-    let active_offset = actor.kind.active_offset(facing);
+    let active_offset = actor.kind.active_offset(facing, actor.funnel_extracting);
     let local_center = Vector3::new(
         f64::from(actor.local_pos.0.x) + 0.5 + active_offset.x,
         f64::from(actor.local_pos.0.y) + 0.5 + active_offset.y,
@@ -4533,6 +4567,8 @@ fn tick_one_actor(
         | ActorKind::Psi
         | ActorKind::FluidPsi
         | ActorKind::RedstoneContact
+        | ActorKind::AndesiteFunnel
+        | ActorKind::BrassFunnel
         | ActorKind::RockCuttingWheel => true,
         ActorKind::Saw | ActorKind::Harvester | ActorKind::Plough => {
             !is_vec_pointing_towards(actor.relative_motion, facing.opposite())
@@ -4543,6 +4579,19 @@ fn tick_one_actor(
         }
     };
     if !active {
+        return;
+    }
+
+    if matches!(
+        actor.kind,
+        ActorKind::AndesiteFunnel | ActorKind::BrassFunnel
+    ) {
+        if new_pos_visited && !actor.stall {
+            visit_funnel_actor(
+                world, actor, actor_pos, grid_pos, facing, angle, axis, storages,
+            );
+            actor.first_movement = false;
+        }
         return;
     }
 
@@ -4582,6 +4631,210 @@ fn tick_one_actor(
     if actor.kind != ActorKind::Harvester {
         tick_breaker(world, actor, storages, block_pos_containing(actor_pos));
     }
+}
+
+/// `FunnelMovementBehaviour.visitNewPosition`: sucks item entities into mounted
+/// storages when collecting, or extracts and drops stacks when extracting.
+#[expect(clippy::too_many_arguments)]
+fn visit_funnel_actor(
+    world: &Arc<World>,
+    actor: &ActorState,
+    actor_pos: Vector3<f64>,
+    pos: BlockPos,
+    facing: BlockDirection,
+    angle: f32,
+    axis: Axis,
+    storages: &[Arc<MountedInventory>],
+) {
+    if actor.funnel_extracting {
+        funnel_actor_extract(world, actor, actor_pos, pos, facing, angle, axis, storages);
+    } else {
+        funnel_actor_succ(world, actor, pos, storages);
+    }
+}
+
+/// `FunnelMovementBehaviour.succ`: inserts world item entities inside `pos`
+/// into the contraption's mounted storages.
+fn funnel_actor_succ(
+    world: &Arc<World>,
+    actor: &ActorState,
+    pos: BlockPos,
+    storages: &[Arc<MountedInventory>],
+) {
+    if storages.is_empty() {
+        return;
+    }
+    let min = pos.0.to_f64();
+    let area = BoundingBox::new(min, min + Vector3::new(1.0, 1.0, 1.0));
+    let has_filter = actor.kind == ActorKind::BrassFunnel;
+    for entity in world.get_entities_at_box(&area) {
+        let Ok(item) = Arc::downcast::<ItemEntity>(entity) else {
+            continue;
+        };
+        if !item.get_entity().is_alive() {
+            continue;
+        }
+        let mut stack = item
+            .get_item_stack()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if stack.is_empty() {
+            continue;
+        }
+        if has_filter && !actor.funnel_filtering.test(&stack) {
+            continue;
+        }
+        let before = stack.item_count;
+        let remainder = insert_into_storages(storages, stack.clone());
+        if remainder.item_count == before {
+            continue;
+        }
+        if remainder.is_empty() {
+            *stack = ItemStack::EMPTY.clone();
+            drop(stack);
+            item.get_entity().remove();
+        } else {
+            *stack = remainder;
+        }
+    }
+}
+
+/// `FunnelMovementBehaviour.extract`: extracts matching items from mounted
+/// storages and drops them into the world if the output cell is clear.
+#[expect(clippy::too_many_arguments)]
+fn funnel_actor_extract(
+    world: &Arc<World>,
+    actor: &ActorState,
+    actor_pos: Vector3<f64>,
+    pos: BlockPos,
+    facing: BlockDirection,
+    angle: f32,
+    axis: Axis,
+    storages: &[Arc<MountedInventory>],
+) {
+    if storages.is_empty() {
+        return;
+    }
+    let world_facing = rotated_facing(facing, angle, axis);
+    let mut spawn_pos = actor_pos;
+    if world_facing != BlockDirection::Down {
+        spawn_pos.y -= 0.5;
+    }
+    if world
+        .get_block_state(&pos)
+        .get_block_collision_shapes()
+        .next()
+        .is_some()
+    {
+        return;
+    }
+    let check_block = block_pos_containing(spawn_pos);
+    let check_min = check_block.0.to_f64();
+    let check_area = BoundingBox::new(check_min, check_min + Vector3::new(1.0, 1.0, 1.0));
+    for entity in world.get_entities_at_box(&check_area) {
+        if Arc::downcast::<ItemEntity>(entity).is_ok_and(|item| item.get_entity().is_alive()) {
+            return;
+        }
+    }
+    let has_filter = actor.kind == ActorKind::BrassFunnel;
+    let amount = if has_filter {
+        actor.funnel_filtering.amount_from_filter()
+    } else {
+        1
+    };
+    let mode = if has_filter {
+        actor.funnel_filtering.mode_from_filter()
+    } else {
+        ExtractionCountMode::UpTo
+    };
+    let extracted = extract_matching_from_storages(
+        storages,
+        |stack| !has_filter || actor.funnel_filtering.test(stack),
+        mode,
+        amount,
+    );
+    if extracted.is_empty() {
+        return;
+    }
+    world.drop_stack_at(spawn_pos, Vector3::default(), extracted);
+    world.play_sound_fine(
+        Sound::EntityItemPickup,
+        SoundCategory::Blocks,
+        &pos.to_centered_f64(),
+        0.0625,
+        0.1,
+    );
+}
+
+/// Extracts up to `amount` (or exactly `amount` for `ExtractionCountMode::Exactly`)
+/// matching items of the first matching stack type across `storages`.
+fn extract_matching_from_storages(
+    storages: &[Arc<MountedInventory>],
+    matches_filter: impl Fn(&ItemStack) -> bool,
+    mode: ExtractionCountMode,
+    amount: u8,
+) -> ItemStack {
+    if amount == 0 {
+        return ItemStack::EMPTY.clone();
+    }
+    let mut template: Option<ItemStack> = None;
+    for storage in storages {
+        for slot in 0..storage.size() {
+            let stack = storage.get_stack(slot);
+            if !stack.is_empty() && matches_filter(&stack) {
+                template = Some(stack);
+                break;
+            }
+        }
+        if template.is_some() {
+            break;
+        }
+    }
+    let Some(sample) = template else {
+        return ItemStack::EMPTY.clone();
+    };
+    let target = amount.min(sample.get_max_stack_size());
+    if mode == ExtractionCountMode::Exactly {
+        let mut available: u32 = 0;
+        for storage in storages {
+            for slot in 0..storage.size() {
+                let stack = storage.get_stack(slot);
+                if !stack.is_empty() && stack.are_items_and_components_equal(&sample) {
+                    available += u32::from(stack.item_count);
+                }
+            }
+        }
+        if available < u32::from(target) {
+            return ItemStack::EMPTY.clone();
+        }
+    }
+    let mut result = ItemStack::EMPTY.clone();
+    let mut remaining = target;
+    for storage in storages {
+        if remaining == 0 {
+            break;
+        }
+        for slot in 0..storage.size() {
+            if remaining == 0 {
+                break;
+            }
+            let stack = storage.get_stack(slot);
+            if stack.is_empty() || !stack.are_items_and_components_equal(&sample) {
+                continue;
+            }
+            let taken = storage.remove_stack_specific(slot, remaining);
+            if taken.is_empty() {
+                continue;
+            }
+            remaining = remaining.saturating_sub(taken.item_count);
+            if result.is_empty() {
+                result = taken;
+            } else {
+                result.increment(taken.item_count);
+            }
+        }
+    }
+    result
 }
 
 /// `ContactMovementBehaviour.visitNewPosition`: powers a stationary redstone
@@ -5214,6 +5467,8 @@ fn can_break_actor(world: &Arc<World>, pos: &BlockPos, kind: ActorKind) -> Optio
         | ActorKind::Psi
         | ActorKind::FluidPsi
         | ActorKind::RedstoneContact
+        | ActorKind::AndesiteFunnel
+        | ActorKind::BrassFunnel
         | ActorKind::RockCuttingWheel => {
             return None;
         }
@@ -6056,6 +6311,8 @@ fn is_colliding_with_world(
                 | ActorKind::FluidPsi
                 | ActorKind::Deployer
                 | ActorKind::RedstoneContact
+                | ActorKind::AndesiteFunnel
+                | ActorKind::BrassFunnel
                 | ActorKind::RockCuttingWheel => {}
             }
         }
@@ -6122,6 +6379,22 @@ fn remove_blocks_with_custom(
                 Block::AIR.default_state.id
             };
             world.set_block_state(&world_pos, replacement, remove_flags);
+        }
+    }
+    // `Contraption.removeBlocksFromWorld`: notify neighbours (including fluids
+    // and waterlogged blocks above/beside the lifted contraption) once every
+    // contraption block has been cleared so internal brittles don't drop.
+    for entry in blocks {
+        let block = Block::from_state_id(entry.state_id);
+        if block.name == super::cart::MINECART_ANCHOR {
+            continue;
+        }
+        let world_pos = BlockPos(entry.local_pos.0 + anchor.0);
+        if piston_pos != Some(world_pos) {
+            world.update_neighbors(&world_pos, None);
+            world
+                .block_registry
+                .update_neighbors(world, &world_pos, BlockFlags::NOTIFY_LISTENERS);
         }
     }
 }

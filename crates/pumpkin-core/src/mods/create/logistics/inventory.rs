@@ -8,7 +8,10 @@
 use std::hash::{Hash, Hasher};
 use std::sync::{Arc, Mutex};
 
+use pumpkin_data::block_properties::{ChestLikeProperties, ChestType, HorizontalFacing};
 use pumpkin_data::item_stack::ItemStack;
+use pumpkin_data::{Block, BlockDirection};
+use pumpkin_inventory::double::DoubleInventory;
 use pumpkin_inventory::inventory::Inventory;
 use pumpkin_nbt::compound::NbtCompound;
 use pumpkin_nbt::tag::NbtTag;
@@ -363,6 +366,12 @@ pub fn handler_at(world: &Arc<World>, position: &BlockPos) -> Option<Handler> {
     {
         return Some(drain);
     }
+    if let Some(crusher) = downcast_block_entity::<
+        crate::mods::create::kinetics::crusher::CrushingWheelControllerBlockEntity,
+    >(&entity)
+    {
+        return Some(crusher.item_handler(world));
+    }
     if let Some(belt_handler) = belt::segment_handler(world, position) {
         return Some(belt_handler);
     }
@@ -373,9 +382,62 @@ pub fn handler_at(world: &Arc<World>, position: &BlockPos) -> Option<Handler> {
     {
         return auger.item_handler(world);
     }
+    if let Some(double_chest) = double_chest_inventory(world, position, &entity) {
+        return Some(Arc::new(Container(double_chest)) as Handler);
+    }
     Arc::clone(&entity)
         .get_inventory()
         .map(|inventory| Arc::new(Container(inventory)) as Handler)
+}
+
+/// Resolves a double chest's combined 54-slot `DoubleInventory` (right half first,
+/// left half second, matching vanilla `ChestBlock.getContainer`).
+fn double_chest_inventory(
+    world: &Arc<World>,
+    position: &BlockPos,
+    entity: &Arc<dyn BlockEntity>,
+) -> Option<Arc<dyn Inventory>> {
+    let (block, state) = world.get_block_and_state(position);
+    if block.id != Block::CHEST.id && block.id != Block::TRAPPED_CHEST.id {
+        return None;
+    }
+    let props = ChestLikeProperties::from_state_id(state.id);
+    let partner_dir = match props.r#type {
+        ChestType::Single => return None,
+        ChestType::Left => props.facing.rotate_clockwise(),
+        ChestType::Right => props.facing.rotate_counter_clockwise(),
+    };
+    let partner_pos = position.offset(horizontal_offset(partner_dir));
+    let (p_block, p_state) = world.get_block_and_state(&partner_pos);
+    if p_block.id != block.id {
+        return None;
+    }
+    let p_props = ChestLikeProperties::from_state_id(p_state.id);
+    let expected_type = match props.r#type {
+        ChestType::Left => ChestType::Right,
+        ChestType::Right => ChestType::Left,
+        ChestType::Single => return None,
+    };
+    if p_props.facing != props.facing || p_props.r#type != expected_type {
+        return None;
+    }
+    let first = Arc::clone(entity).get_inventory()?;
+    let second = world.get_block_entity(&partner_pos)?.get_inventory()?;
+    let combined = if props.r#type == ChestType::Right {
+        DoubleInventory::new(first, second)
+    } else {
+        DoubleInventory::new(second, first)
+    };
+    Some(combined)
+}
+
+fn horizontal_offset(facing: HorizontalFacing) -> pumpkin_util::math::vector3::Vector3<i32> {
+    match facing {
+        HorizontalFacing::North => BlockDirection::North.to_offset(),
+        HorizontalFacing::South => BlockDirection::South.to_offset(),
+        HorizontalFacing::West => BlockDirection::West.to_offset(),
+        HorizontalFacing::East => BlockDirection::East.to_offset(),
+    }
 }
 
 /// Whether the block at `position` exposes an item handler (excluding packagers
@@ -400,6 +462,7 @@ pub fn has_handler_at(world: &World, position: &BlockPos) -> bool {
         || downcast_block_entity::<super::tunnel::TunnelBlockEntity>(&entity).is_some()
         || downcast_block_entity::<super::postbox::PostboxBlockEntity>(&entity).is_some()
         || downcast_block_entity::<crate::mods::create::fluids::processing::ItemDrainBlockEntity>(&entity).is_some()
+        || downcast_block_entity::<crate::mods::create::kinetics::crusher::CrushingWheelControllerBlockEntity>(&entity).is_some()
         || downcast_block_entity::<crate::mods::simulated::auger::AugerShaftBlockEntity>(&entity).is_some()
         || entity.get_inventory().is_some()
 }
@@ -417,6 +480,17 @@ pub fn inventory_key(world: &Arc<World>, position: &BlockPos) -> Option<Inventor
     let entity = world.get_block_entity(position)?;
     if let Some(vault) = downcast_block_entity::<ItemVaultBlockEntity>(&entity) {
         return Some(InventoryKey::Pos(vault.controller_pos()));
+    }
+    let (block, state) = world.get_block_and_state(position);
+    if block.id == Block::CHEST.id || block.id == Block::TRAPPED_CHEST.id {
+        let props = ChestLikeProperties::from_state_id(state.id);
+        if props.r#type == ChestType::Left {
+            let right_pos = position.offset(horizontal_offset(props.facing.rotate_clockwise()));
+            return Some(InventoryKey::Pos(right_pos));
+        }
+        if props.r#type == ChestType::Right {
+            return Some(InventoryKey::Pos(*position));
+        }
     }
     if let Some(inventory) = entity.get_inventory() {
         return Some(InventoryKey::Container(

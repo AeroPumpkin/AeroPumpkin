@@ -29,7 +29,7 @@ use std::sync::Mutex;
 
 use aero::PersistentForce;
 pub use aero::{
-    Air, Analysed, Balloon, ClientBalloonInfo, Content, GAS_GONE, GRAVITY, Measure,
+    Air, Analysed, Balloon, ClientBalloonInfo, Content, GAS_GONE, GRAVITY, LiftSurface, Measure,
     THRUSTER_AIRFLOW, THRUSTER_THRUST, UNIVERSAL_DRAG, balloon_cells, cast_of,
 };
 pub use aero::{Cast, Cells};
@@ -669,6 +669,8 @@ pub struct MountedContraption {
     pub local_linvel: [f32; 3],
     /// Solid collision boxes in contraption-local coordinates.
     pub boxes: Vec<ContraptionBox>,
+    /// Aerodynamic lift surfaces (sails, flaps) in contraption-local coordinates.
+    pub surfaces: Vec<LiftSurface>,
 }
 
 /// What a collider is: a box of a sub-level's content, a mounted contraption's
@@ -715,6 +717,7 @@ struct LiveContraption {
     local_linvel: Vector<f32>,
     max_radius: f32,
     boxes: Vec<ContraptionBox>,
+    surfaces: Vec<LiftSurface>,
     colliders: Vec<(ColliderHandle, Vector<f32>)>,
 }
 
@@ -1111,10 +1114,6 @@ impl SubLevelSystem {
             self.colliders
                 .remove(collider, &mut self.islands, &mut self.bodies, true);
         }
-        // The surroundings were sized for the old footprint.
-        self.clear_surroundings(index);
-        self.sublevels[index].surroundings_pending = None;
-        self.sublevels[index].active = false;
 
         let pivot_offset = content.pivot_offset;
         let previous = self.sublevels[index].content.take();
@@ -1154,8 +1153,25 @@ impl SubLevelSystem {
         }
         // Keep the mass current before the next step; the air forces read
         // it against the body's weight.
-        if let Some(body) = self.bodies.get_mut(body) {
-            body.recompute_mass_properties_from_colliders(&self.colliders);
+        let surroundings_still_cover = self.bodies.get_mut(body).is_some_and(|rigid_body| {
+            rigid_body.recompute_mass_properties_from_colliders(&self.colliders);
+            self.sublevels[index]
+                .surroundings
+                .as_ref()
+                .is_some_and(|surroundings| {
+                    let blocks = world_bounds(rigid_body, &analysed, pivot_offset);
+                    let region = surroundings.region;
+                    (0..3).all(|axis| {
+                        blocks.0[axis] >= region.min[axis] as f32
+                            && blocks.1[axis] <= region.max[axis] as f32 + 1.0
+                    })
+                })
+        });
+        if !surroundings_still_cover {
+            // The new footprint reaches outside the sampled surroundings.
+            self.clear_surroundings(index);
+            self.sublevels[index].surroundings_pending = None;
+            self.sublevels[index].active = false;
         }
         let sublevel = &mut self.sublevels[index];
         sublevel.colliders = colliders;
@@ -2119,7 +2135,7 @@ impl SubLevelSystem {
             let Some(body_handle) = self.body_of(item.sublevel) else {
                 continue;
             };
-            if item.boxes.is_empty() {
+            if item.boxes.is_empty() && item.surfaces.is_empty() {
                 continue;
             }
             keep.insert(item.id);
@@ -2137,6 +2153,7 @@ impl SubLevelSystem {
                 existing.sublevel != item.sublevel
                     || existing.body != body_handle
                     || existing.boxes != item.boxes
+                    || existing.surfaces != item.surfaces
             });
 
             if needs_rebuild {
@@ -2251,6 +2268,7 @@ impl SubLevelSystem {
             local_linvel,
             max_radius,
             boxes: item.boxes.clone(),
+            surfaces: item.surfaces.clone(),
             colliders,
         }
     }
@@ -2877,6 +2895,40 @@ impl SubLevelSystem {
                 );
                 if let Some(alignment) = sublevel.alignment {
                     steer_to_alignment(body, alignment);
+                }
+            }
+            // Sable `KinematicContraption.sable$liftProviders`: sails and flaps
+            // mounted on bearing contraptions apply lift and drag at their rotated
+            // local position and normal on the parent sub-level body.
+            for live in self.contraptions.values() {
+                if live.surfaces.is_empty()
+                    || !self.index_of_id.get(&live.sublevel).is_some_and(|&idx| {
+                        self.sublevels[idx].active && self.sublevels[idx].simulated
+                    })
+                {
+                    continue;
+                }
+                let Some(body) = self.bodies.get_mut(live.body) else {
+                    continue;
+                };
+                let position = *body.position();
+                let rotation = *body.rotation();
+                let inverse_rotation = rotation.inverse();
+                for surface in &live.surfaces {
+                    let centre =
+                        live.local_anchor + live.local_rotation * Vector::from(surface.centre);
+                    let normal = live.local_rotation * Vector::from(surface.normal);
+                    aero::apply_lift_surface(
+                        body,
+                        &position,
+                        &rotation,
+                        &inverse_rotation,
+                        air,
+                        centre.into(),
+                        normal.into(),
+                        surface.parallel_drag,
+                        surface.lift,
+                    );
                 }
             }
             self.apply_springs();
@@ -5486,6 +5538,7 @@ mod tests {
                     local_angvel: [omega, 0.0, 0.0],
                     local_linvel: [0.0; 3],
                     boxes: wheel_boxes.clone(),
+                    surfaces: Vec::new(),
                 })
                 .collect();
             system.set_contraptions(&wheels);

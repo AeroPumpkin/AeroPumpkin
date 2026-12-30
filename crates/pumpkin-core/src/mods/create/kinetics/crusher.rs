@@ -406,6 +406,18 @@ impl CrushingWheelControllerBlockEntity {
         }
     }
 
+    /// `IItemHandler` wrapper matching Create's `CrushingWheelControllerBlockEntity`
+    /// item capability so chutes, hoppers, and funnels can feed items directly in.
+    pub(crate) fn item_handler(
+        self: &Arc<Self>,
+        world: &Arc<World>,
+    ) -> crate::mods::create::logistics::inventory::Handler {
+        Arc::new(CrushingControllerHandler {
+            controller: Arc::clone(self),
+            world: Arc::clone(world),
+        })
+    }
+
     /// `checkEntityForProcessing`: whether the controller takes `entity`
     /// now. Creative players, and every player in peace, are left alone.
     fn takes_now(&self, world: &World, entity: &dyn EntityBase) -> bool {
@@ -730,6 +742,44 @@ impl BlockEntity for CrushingWheelBlockEntity {
 
     fn as_any(&self) -> &dyn std::any::Any {
         self
+    }
+}
+
+struct CrushingControllerHandler {
+    controller: Arc<CrushingWheelControllerBlockEntity>,
+    world: Arc<World>,
+}
+
+impl crate::mods::create::logistics::inventory::ItemHandler for CrushingControllerHandler {
+    fn slots(&self) -> usize {
+        1
+    }
+
+    fn stack_in_slot(&self, slot: usize) -> ItemStack {
+        if slot == 0 {
+            self.controller.lock_inventory().stacks[0].clone()
+        } else {
+            ItemStack::EMPTY.clone()
+        }
+    }
+
+    fn insert(&self, slot: usize, stack: &ItemStack, simulate: bool) -> ItemStack {
+        if slot != 0 || stack.is_empty() {
+            return stack.clone();
+        }
+        self.controller.insert_stack(&self.world, stack, simulate)
+    }
+
+    fn extract(&self, _slot: usize, _amount: u8, _simulate: bool) -> ItemStack {
+        ItemStack::EMPTY.clone()
+    }
+
+    fn slot_limit(&self, _slot: usize) -> u8 {
+        64
+    }
+
+    fn is_item_valid(&self, slot: usize, stack: &ItemStack) -> bool {
+        slot == 0 && !stack.is_empty()
     }
 }
 

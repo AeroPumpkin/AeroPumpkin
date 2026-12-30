@@ -124,7 +124,7 @@ impl BasinOperating {
         }
         let Some(recipe) = basin::matching_recipes(world, &basin, machine)
             .into_iter()
-            .next()
+            .find(|recipe| basin.matches(world, recipe))
         else {
             return;
         };

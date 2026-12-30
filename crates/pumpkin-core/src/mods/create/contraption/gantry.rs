@@ -439,6 +439,7 @@ impl BlockBehaviour for GantryShaftBlock {
 pub struct GantryCarriageBlockEntity {
     position: BlockPos,
     kinetic: KineticCell,
+    initialized: AtomicBool,
     assemble_next_tick: AtomicBool,
     last_exception: Mutex<Option<String>>,
 }
@@ -449,6 +450,7 @@ impl GantryCarriageBlockEntity {
         Self {
             position,
             kinetic: Mutex::new(KineticData::default()),
+            initialized: AtomicBool::new(false),
             assemble_next_tick: AtomicBool::new(false),
             last_exception: Mutex::new(None),
         }
@@ -574,7 +576,10 @@ impl BlockEntity for GantryCarriageBlockEntity {
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .attend(self.position);
         }
-        if self.assemble_next_tick.swap(false, Ordering::Relaxed) {
+        // Mirror `GantryCarriageBlockEntity.initialize`: check the gantry shaft
+        // on the first tick after placement, chunk load, or disassembly restore.
+        let first_tick = !self.initialized.swap(true, Ordering::Relaxed);
+        if first_tick || self.assemble_next_tick.swap(false, Ordering::Relaxed) {
             self.try_assemble(world);
         }
     }

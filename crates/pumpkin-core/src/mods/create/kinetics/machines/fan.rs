@@ -4,7 +4,6 @@
 //! `C:` is `com.simibubi.create.content.kinetics.fan`.
 
 use std::any::Any;
-use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -377,6 +376,82 @@ const fn processing_time_for_count(count: u8) -> i32 {
     FAN_PROCESSING_TIME * modifier + 1
 }
 
+/// `FanProcessing.canProcess(ItemEntity, FanProcessingType)`.
+fn can_process_item_entity(world: &World, item: &ItemEntity, kind: FanProcessingType) -> bool {
+    {
+        let progress = item
+            .fan_processing()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some((existing, time)) = progress.as_ref()
+            && kind.matches_name(existing)
+        {
+            if *time >= 0 {
+                return true;
+            }
+            if *time == -1 {
+                return false;
+            }
+        }
+    }
+    let stack = item
+        .get_item_stack()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone();
+    kind.can_process(world, &stack)
+}
+
+/// `FanProcessing.applyProcessing(ItemEntity, FanProcessingType)`.
+fn apply_item_entity(world: &Arc<World>, item: &ItemEntity, kind: FanProcessingType) -> bool {
+    let stack = item
+        .get_item_stack()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone();
+    if stack.is_empty() {
+        return false;
+    }
+    let remaining = {
+        let mut progress = item
+            .fan_processing()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let reset = progress
+            .as_ref()
+            .is_none_or(|(existing, _)| !kind.matches_name(existing));
+        if reset {
+            *progress = Some((
+                kind.id().to_owned(),
+                processing_time_for_count(stack.item_count),
+            ));
+        }
+        let Some((_, time)) = progress.as_mut() else {
+            return false;
+        };
+        *time -= 1;
+        *time
+    };
+    if remaining != 0 {
+        return false;
+    }
+    let Some(mut outputs) = kind.process(world, &stack) else {
+        return false;
+    };
+    if outputs.is_empty() {
+        item.get_entity().remove();
+        return false;
+    }
+    let first = outputs.remove(0);
+    item.set_item_stack(first);
+    let pos = item.get_entity().pos.load();
+    let vel = item.get_entity().velocity.load();
+    for extra in outputs {
+        world.drop_stack_at(pos, vel, extra);
+    }
+    true
+}
+
 /// One span of an `AirCurrent` carrying a single `FanProcessingType` (or none).
 #[derive(Clone, Copy)]
 struct Segment {
@@ -400,8 +475,6 @@ struct AirCurrent {
     bounds: BoundingBox,
     handlers: Vec<AffectedHandler>,
     caught_ids: Vec<i32>,
-    /// Per-`ItemEntity` processing progress `(type, ticks_remaining)`.
-    item_progress: HashMap<i32, (FanProcessingType, i32)>,
 }
 
 impl Default for AirCurrent {
@@ -414,7 +487,6 @@ impl Default for AirCurrent {
             bounds: BoundingBox::new(Vector3::default(), Vector3::default()),
             handlers: Vec::new(),
             caught_ids: Vec::new(),
-            item_progress: HashMap::new(),
         }
     }
 }
@@ -454,7 +526,6 @@ impl AirCurrent {
             self.segments.clear();
             self.handlers.clear();
             self.caught_ids.clear();
-            self.item_progress.clear();
             self.bounds = BoundingBox::new(Vector3::default(), Vector3::default());
             return;
         }
@@ -579,14 +650,11 @@ impl AirCurrent {
     fn find_entities(&mut self, world: &World) {
         self.caught_ids.clear();
         if self.max_distance < 0.25 {
-            self.item_progress.clear();
             return;
         }
         for entity in world.get_entities_at_box(&self.bounds) {
             self.caught_ids.push(entity.get_entity().entity_id);
         }
-        self.item_progress
-            .retain(|id, _| self.caught_ids.contains(id));
     }
 
     /// `AirCurrent.tickAffectedEntities`.
@@ -609,7 +677,6 @@ impl AirCurrent {
         let mut kept = Vec::with_capacity(ids.len());
         for id in ids {
             let Some(entity) = world.get_entity_by_id(id) else {
-                self.item_progress.remove(&id);
                 continue;
             };
             let base = entity.get_entity();
@@ -617,7 +684,6 @@ impl AirCurrent {
                 || !base.bounding_box.load().intersects(&bounds)
                 || is_player_creative_flying(&entity)
             {
-                self.item_progress.remove(&id);
                 continue;
             }
             kept.push(id);
@@ -641,70 +707,14 @@ impl AirCurrent {
                 continue;
             };
             if let Some(item) = entity.get_item_entity() {
-                self.tick_item_entity(world, id, item, kind);
+                if can_process_item_entity(world, item, kind) {
+                    apply_item_entity(world, item, kind);
+                }
             } else {
                 kind.affect_entity(world, &entity);
             }
         }
         self.caught_ids = kept;
-    }
-
-    fn tick_item_entity(
-        &mut self,
-        world: &Arc<World>,
-        id: i32,
-        item: &ItemEntity,
-        kind: FanProcessingType,
-    ) {
-        let stack = item
-            .get_item_stack()
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone();
-        if stack.is_empty() {
-            return;
-        }
-        let entry = self.item_progress.entry(id).or_insert_with(|| {
-            let ticks = if kind.can_process(world, &stack) {
-                processing_time_for_count(stack.item_count)
-            } else {
-                -1
-            };
-            (kind, ticks)
-        });
-        if entry.0 != kind {
-            let ticks = if kind.can_process(world, &stack) {
-                processing_time_for_count(stack.item_count)
-            } else {
-                -1
-            };
-            *entry = (kind, ticks);
-        }
-        if entry.1 < 0 {
-            return;
-        }
-        entry.1 -= 1;
-        if entry.1 != 0 {
-            return;
-        }
-        let Some(mut outputs) = kind.process(world, &stack) else {
-            return;
-        };
-        self.item_progress.remove(&id);
-        if outputs.is_empty() {
-            item.get_entity().remove();
-            return;
-        }
-        let first = outputs.remove(0);
-        *item
-            .get_item_stack()
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = first;
-        let pos = item.get_entity().pos.load();
-        let vel = item.get_entity().velocity.load();
-        for extra in outputs {
-            world.drop_stack_at(pos, vel, extra);
-        }
     }
 
     /// `AirCurrent.tickAffectedHandlers`.

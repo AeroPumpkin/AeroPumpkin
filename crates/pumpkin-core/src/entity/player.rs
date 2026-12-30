@@ -2261,6 +2261,21 @@ impl Player {
                 .get_entity()
                 .remove_passenger(&vehicle, entity.entity_id);
             entity.set_sneaking(false);
+        } else if let Some(vehicle) = entity.get_vehicle() {
+            // Sable `EntityMixin.sable$onRidingTick`: a rider on a vehicle parked
+            // in a sub-level plot tracks the vehicle's live world-space pose so chunk
+            // streaming, reach checks, and linked typewriters follow the craft.
+            let world = self.world();
+            let seat_pos = vehicle.get_entity().pos.load();
+            if let Some(shown) = world.lock_sublevels().parked_to_world(seat_pos) {
+                let old_chunk = entity.chunk_pos.load();
+                entity.set_pos(shown);
+                if entity.chunk_pos.load() != old_chunk
+                    && let Some(p) = world.get_player_by_uuid(self.gameprofile.id)
+                {
+                    crate::world::chunker::update_position(&p);
+                }
+            }
         }
 
         if self.is_spectator() {

@@ -3772,11 +3772,8 @@ impl Entity {
             .collect();
 
         let world = self.world.load();
-        let chunk_pos = self.chunk_pos.load();
-        world.broadcast_to_chunk(
-            chunk_pos,
-            &CSetPassengers::new(VarInt(self.entity_id), &passenger_ids),
-        );
+        let packet = CSetPassengers::new(VarInt(self.entity_id), &passenger_ids);
+        world.send_to_tracking_players_and_self(self, &packet);
     }
 
     pub(crate) fn remove_passenger_on_disconnect(&self, passenger_id: i32) {
@@ -3802,10 +3799,10 @@ impl Entity {
             .collect();
         drop(passengers);
 
-        self.world.load().broadcast_to_chunk(
-            self.chunk_pos.load(),
-            &CSetPassengers::new(VarInt(self.entity_id), &passenger_ids),
-        );
+        let packet = CSetPassengers::new(VarInt(self.entity_id), &passenger_ids);
+        self.world
+            .load()
+            .send_to_tracking_players_and_self(self, &packet);
     }
 
     pub fn remove_passenger_sync(&self, passenger_id: i32) {
@@ -3873,7 +3870,7 @@ impl Entity {
             (removed_passenger, passenger_ids)
         };
 
-        let chunk_pos = self.chunk_pos.load();
+        let world = self.world.load();
 
         if let Some(passenger) = removed_passenger {
             let vehicle_box = self.bounding_box.load();
@@ -3891,8 +3888,12 @@ impl Entity {
                     .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
                     + 1;
                 // Use fallback position as placeholder — updated below with real position
-                let placeholder =
+                let raw_placeholder =
                     Vector3::new(self.pos.load().x, vehicle_box.max.y, self.pos.load().z);
+                let placeholder = world
+                    .lock_sublevels()
+                    .parked_to_world(raw_placeholder)
+                    .unwrap_or(raw_placeholder);
                 *player
                     .awaiting_teleport
                     .lock()
@@ -3911,17 +3912,15 @@ impl Entity {
             // TODO: world.emitGameEvent(passenger, GameEvent.ENTITY_DISMOUNT, vehicle.pos)
 
             // Send CSetPassengers directly to the dismounting player before broadcasting it.
-            let world = self.world.load();
             let passengers_packet = CSetPassengers::new(VarInt(self.entity_id), &passenger_ids);
             if let Some(player) = passenger.get_player() {
+                let excluded = player.get_entity().entity_uuid;
                 player.try_send_client_packet(&passengers_packet);
-                world.broadcast_to_chunk_except(
-                    chunk_pos,
-                    &[player.get_entity().entity_uuid],
-                    &passengers_packet,
-                );
+                world.send_to_tracking_players_filtered(self, &passengers_packet, |viewer| {
+                    viewer.get_entity().entity_uuid != excluded
+                });
             } else {
-                world.broadcast_to_chunk(chunk_pos, &passengers_packet);
+                world.send_to_tracking_players_and_self(self, &passengers_packet);
             }
 
             let Some(dyn_self) = reposition else {
@@ -4102,6 +4101,15 @@ impl Entity {
                     }
                 };
 
+            // Sable `EntityRidingSubLevelVehicleHelper.kickRidingEntity`: a vehicle
+            // parked in a sub-level plot searches dismount space in plot coordinates,
+            // then places the dismounted rider where the sub-level displays that spot
+            // in the world rather than teleporting them to the plotyard.
+            let dismount_pos = world
+                .lock_sublevels()
+                .parked_to_world(dismount_pos)
+                .unwrap_or(dismount_pos);
+
             // Clean up any remaining reference to the dismounted passenger.
             passenger_entity.set_pos(dismount_pos);
 
@@ -4144,9 +4152,8 @@ impl Entity {
             }
         } else {
             // No passenger was removed, still need to broadcast the passenger list
-            let world = self.world.load();
-            world.broadcast_to_chunk(
-                chunk_pos,
+            world.send_to_tracking_players_and_self(
+                self,
                 &CSetPassengers::new(VarInt(self.entity_id), &passenger_ids),
             );
         }

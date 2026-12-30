@@ -238,6 +238,9 @@ pub struct World {
     /// Create's kinetic networks, by the place of the generator that
     /// started each.
     pub kinetics: std::sync::Mutex<crate::mods::create::kinetics::Kinetics>,
+    /// Serializes Create kinetic propagation walks across threads while
+    /// permitting re-entrant calls on the same thread.
+    pub kinetic_propagation: crate::mods::create::kinetics::PropagationLock,
     /// Aeronautics' `BalloonMap`: the balloons of the world that no
     /// sub-level holds.
     pub balloons: std::sync::Mutex<crate::mods::aeronautics::balloon::WorldBalloons>,
@@ -438,6 +441,7 @@ impl World {
             ropes: std::sync::Mutex::new(sublevel::rope::RopeManager::default()),
             multi_mining: std::sync::Mutex::new(crate::mods::offroad::borehead::MultiMining::new()),
             kinetics: std::sync::Mutex::new(crate::mods::create::kinetics::Kinetics::default()),
+            kinetic_propagation: crate::mods::create::kinetics::PropagationLock::default(),
             balloons: std::sync::Mutex::new(
                 crate::mods::aeronautics::balloon::WorldBalloons::default(),
             ),
@@ -1789,12 +1793,38 @@ impl World {
 
         let t_be = std::time::Instant::now();
         let be_handle = handle;
-        block_entities.par_chunks(16).for_each(|batch| {
+        let has_modded = block_entities
+            .iter()
+            .any(|be| !be.resource_location().starts_with("minecraft:"));
+        if has_modded {
+            // Modded block entities (Create kinetics, redstone links, belts,
+            // contraption bearings, portable engines, etc.) mutate shared
+            // neighbour state and graphs that assume vanilla's sequential tick
+            // order. Keep vanilla block entities parallel and tick modded ones
+            // sequentially in deterministic position order.
+            let (vanilla, mut modded): (Vec<_>, Vec<_>) = block_entities
+                .iter()
+                .cloned()
+                .partition(|be| be.resource_location().starts_with("minecraft:"));
+            vanilla.par_chunks(16).for_each(|batch| {
+                let _guard = be_handle.enter();
+                for be in batch {
+                    be.tick(self);
+                }
+            });
+            modded.sort_unstable_by_key(|be| be.get_position().as_long());
             let _guard = be_handle.enter();
-            for be in batch {
+            for be in &modded {
                 be.tick(self);
             }
-        });
+        } else {
+            block_entities.par_chunks(16).for_each(|batch| {
+                let _guard = be_handle.enter();
+                for be in batch {
+                    be.tick(self);
+                }
+            });
+        }
         // Drained after all ticks, so changes (hopper -> chest) land in the same tick.
         let guard = be_handle.enter();
         self.flush_comparator_updates(&block_entities);
@@ -5120,7 +5150,7 @@ impl World {
                 .has_sublevels
                 .load(std::sync::atomic::Ordering::Relaxed)
             {
-                self.note_sublevel_edit(position, block_state_id);
+                self.note_sublevel_state_edit(position, replaced_block_state_id, block_state_id);
             }
 
             // A kinetic block set to a state it does not turn the same way
@@ -5282,9 +5312,11 @@ impl World {
             && broken_block != &Block::FIRE
             && broken_block != &Block::SOUL_FIRE
         {
+            // Vanilla 1.21.1 `LevelEvent.PARTICLES_DESTROY_BLOCK = 2001` plays both
+            // block break particles and the block break sound on clients.
             self.sync_world_event_from(
                 cause.map(AsRef::as_ref),
-                WorldEvent::ParticlesDestroyBlock,
+                WorldEvent::ParticlesAndSoundDestroyBlock,
                 *position,
                 broken_state_id.as_u32() as i32,
             );

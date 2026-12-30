@@ -41,6 +41,9 @@ pub struct ItemEntity {
     never_despawn: AtomicBool,
     never_pickup: AtomicBool,
     merge_reserved: AtomicBool,
+    /// Create's `CreateData.Processing` (`Type`, `Time`), shared across all fans
+    /// blowing on this item entity.
+    fan_processing: Mutex<Option<(String, i32)>>,
 }
 
 struct ItemMergeReservation<'a> {
@@ -112,6 +115,7 @@ impl ItemEntity {
             never_despawn: AtomicBool::new(false),
             never_pickup: AtomicBool::new(false),
             merge_reserved: AtomicBool::new(false),
+            fan_processing: Mutex::new(None),
         }
     }
 
@@ -135,6 +139,7 @@ impl ItemEntity {
             never_despawn: AtomicBool::new(false),
             never_pickup: AtomicBool::new(false),
             merge_reserved: AtomicBool::new(false),
+            fan_processing: Mutex::new(None),
         }
     }
 
@@ -151,11 +156,28 @@ impl ItemEntity {
             never_despawn: AtomicBool::new(false),
             never_pickup: AtomicBool::new(false),
             merge_reserved: AtomicBool::new(false),
+            fan_processing: Mutex::new(None),
         }
     }
 
     pub const fn get_item_stack(&self) -> &Mutex<ItemStack> {
         &self.item_stack
+    }
+
+    /// Vanilla `ItemEntity.setItem`: replaces the stack, updates fire immunity,
+    /// and broadcasts the tracked `ITEM` metadata to observers.
+    pub fn set_item_stack(&self, stack: ItemStack) {
+        Self::update_fire_immune(&self.entity, &stack);
+        *self
+            .item_stack
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = stack;
+        self.init_data_tracker();
+    }
+
+    /// Shared Create fan-processing progress (`CreateData.Processing`).
+    pub const fn fan_processing(&self) -> &Mutex<Option<(String, i32)>> {
+        &self.fan_processing
     }
 
     pub fn set_thrower(&self, uuid: uuid::Uuid) {
@@ -825,6 +847,21 @@ impl EntityBase for ItemEntity {
         if let Some(thrower) = self.thrower.load() {
             nbt.put_uuid("Thrower", thrower);
         }
+        if let Some((kind, time)) = self
+            .fan_processing
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+        {
+            let mut processing = NbtCompound::new();
+            processing.put_string("Type", kind.clone());
+            processing.put_int("Time", *time);
+            let mut create_data = NbtCompound::new();
+            create_data.put_compound("Processing", processing);
+            let mut neoforge = NbtCompound::new();
+            neoforge.put_compound("CreateData", create_data);
+            nbt.put_compound("NeoForgeData", neoforge);
+        }
     }
 
     fn read_custom_nbt(&self, nbt: &NbtCompound) {
@@ -853,6 +890,19 @@ impl EntityBase for ItemEntity {
         // Vanilla stores Health as a short
         if let Some(health) = nbt.get_short("Health") {
             self.health.store(health as f32, Relaxed);
+        }
+
+        if let Some(processing) = nbt
+            .get_compound("NeoForgeData")
+            .and_then(|nf| nf.get_compound("CreateData"))
+            .and_then(|cd| cd.get_compound("Processing"))
+            && let Some(kind) = processing.get_string("Type")
+            && let Some(time) = processing.get_int("Time")
+        {
+            *self
+                .fan_processing
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some((kind.to_owned(), time));
         }
     }
 

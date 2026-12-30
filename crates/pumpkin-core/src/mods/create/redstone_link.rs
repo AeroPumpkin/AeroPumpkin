@@ -1237,10 +1237,10 @@ impl BlockBehaviour for LecternControllerBlock {
             let state = args.world.get_block_state_id(args.position);
             let facing = facing_of(state).unwrap_or(BlockDirection::North);
             let powered = flag(state, "powered");
-            let facing_prop = pumpkin_data::Property::from_str_pair("facing", direction_name(facing))
-                .unwrap_or(pumpkin_data::Property::Facing(
-                    pumpkin_data::block_properties::Facing::North,
-                ));
+            let facing_prop =
+                pumpkin_data::Property::from_str_pair("facing", direction_name(facing)).unwrap_or(
+                    pumpkin_data::Property::Facing(pumpkin_data::block_properties::Facing::North),
+                );
             let vanilla_props = Block::LECTERN.from_properties(&[
                 facing_prop,
                 pumpkin_data::Property::HasBook(false),
@@ -1554,9 +1554,10 @@ impl ItemBehaviour for LinkedControllerItem {
         }
         let world = player.world();
         let state = world.get_block_state_id(&location);
-        let has_book = block
-            .properties(state)
-            .is_some_and(|p| p.to_props().contains(&pumpkin_data::Property::HasBook(true)));
+        let has_book = block.properties(state).is_some_and(|p| {
+            p.to_props()
+                .contains(&pumpkin_data::Property::HasBook(true))
+        });
         if has_book {
             return BlockActionResult::Pass;
         }
@@ -1572,9 +1573,10 @@ impl ItemBehaviour for LinkedControllerItem {
                     .map(pumpkin_data::Property::value_str)
             })
             .unwrap_or("north");
-        let powered = block
-            .properties(state)
-            .is_some_and(|p| p.to_props().contains(&pumpkin_data::Property::Powered(true)));
+        let powered = block.properties(state).is_some_and(|p| {
+            p.to_props()
+                .contains(&pumpkin_data::Property::Powered(true))
+        });
         let next = set_props(
             lc_block,
             lc_block.default_state.id,

@@ -358,11 +358,12 @@ pub struct Thruster {
     speed: f32,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct LiftSurface {
     pub centre: [f32; 3],
     pub normal: [f32; 3],
-    parallel_drag: f32,
-    lift: f32,
+    pub parallel_drag: f32,
+    pub lift: f32,
 }
 
 /// Every block of a content carrying one floating material, acting as one.
@@ -1136,20 +1137,46 @@ pub fn apply_forces(
     }
     let inverse_rotation = rotation.inverse();
     for surface in &analysed.surfaces {
-        let point = position.transform_point(&point_of(surface.centre));
-        let normal = vector_of(surface.normal);
-        let velocity = inverse_rotation.transform_vector(&body.velocity_at_point(&point));
-        let along = normal.dot(&velocity);
-        let across = (velocity - normal * along).magnitude();
-        // Drag opposes the motion and lift follows the normal, both in step
-        // with the speed of the air past the surface.
-        let force = -(velocity * SURFACE_DRAG
-            + normal * (along * surface.parallel_drag + across * surface.lift))
-            * air.pressure(point.y);
-        body.add_force_at_point(rotation.transform_vector(&force), point, true);
+        apply_lift_surface(
+            body,
+            &position,
+            &rotation,
+            &inverse_rotation,
+            air,
+            surface.centre,
+            surface.normal,
+            surface.parallel_drag,
+            surface.lift,
+        );
     }
     apply_balloons(body, analysed, air);
     apply_floating(body, analysed, air, dt);
+}
+
+/// Applies aerodynamic drag and lift from one surface expressed in `body`'s
+/// local frame (used for both hull sails and mounted bearing contraption flaps).
+#[expect(clippy::too_many_arguments)]
+pub fn apply_lift_surface(
+    body: &mut RigidBody,
+    position: &rapier3d::math::Isometry<Real>,
+    rotation: &rapier3d::math::Rotation<Real>,
+    inverse_rotation: &rapier3d::math::Rotation<Real>,
+    air: Air,
+    centre: [f32; 3],
+    normal: [f32; 3],
+    parallel_drag: f32,
+    lift: f32,
+) {
+    let point = position.transform_point(&point_of(centre));
+    let normal = vector_of(normal);
+    let velocity = inverse_rotation.transform_vector(&body.velocity_at_point(&point));
+    let along = normal.dot(&velocity);
+    let across = (velocity - normal * along).magnitude();
+    // Drag opposes the motion and lift follows the normal, both in step
+    // with the speed of the air past the surface.
+    let force = -(velocity * SURFACE_DRAG + normal * (along * parallel_drag + across * lift))
+        * air.pressure(point.y);
+    body.add_force_at_point(rotation.transform_vector(&force), point, true);
 }
 
 /// Balloon lift: each gas cell lifts its share at the pressure where it

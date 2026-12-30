@@ -22,7 +22,8 @@ pub mod saw;
 pub mod turntable;
 
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::thread::ThreadId;
 
 use pumpkin_data::item_stack::ItemStack;
 use pumpkin_data::{BlockDirection, BlockStateId};
@@ -714,13 +715,29 @@ fn update_from_network(
     }
 }
 
+thread_local! {
+    /// Suppresses kinetic flicker tally increments while a gear-ratio block
+    /// (such as `simulated:analog_transmission`) transiently detaches and
+    /// re-attaches its output shaft in the same tick to apply a new ratio.
+    static SUPPRESS_FLICKER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Runs `f` without counting transient stop/start transitions toward kinetic
+/// `flicker_tally`.
+pub(in crate::mods) fn without_flicker<R>(f: impl FnOnce() -> R) -> R {
+    let previous = SUPPRESS_FLICKER.with(|flag| flag.replace(true));
+    let result = f();
+    SUPPRESS_FLICKER.with(|flag| flag.set(previous));
+    result
+}
+
 /// `onSpeedChanged`: from or to a stop, or the other way round, counts
 /// towards the flicker score.
 pub(crate) fn on_speed_changed(world: &Arc<World>, entity: &Arc<dyn BlockEntity>, previous: f32) {
     let now = speed(entity).unwrap_or(0.0);
     let from_or_to_zero = (previous == 0.0) != (now == 0.0);
     let swap = !from_or_to_zero && previous.signum() != now.signum();
-    if from_or_to_zero || swap {
+    if (from_or_to_zero || swap) && !SUPPRESS_FLICKER.with(std::cell::Cell::get) {
         edit(entity, |data| data.flicker_tally += 5);
     }
     if let Some(kinetic) = of(entity) {
@@ -784,9 +801,64 @@ pub(crate) fn remove_source(world: &Arc<World>, entity: &Arc<dyn BlockEntity>) {
     on_speed_changed(world, entity, previous);
 }
 
+/// Re-entrant mutual exclusion lock serializing kinetic graph propagation
+/// across threads while allowing nested same-thread calls (for example,
+/// `propagate_new_source` breaking a block and calling `kinetics::removed`).
+#[derive(Default)]
+pub struct PropagationLock {
+    state: Mutex<(Option<ThreadId>, usize)>,
+    cvar: Condvar,
+}
+
+/// RAII guard for [`PropagationLock`].
+pub struct PropagationGuard<'a> {
+    lock: &'a PropagationLock,
+}
+
+impl PropagationLock {
+    /// Acquires the propagation lock, blocking if another thread holds it
+    /// and incrementing the recursion depth if the current thread holds it.
+    #[must_use]
+    pub fn lock(&self) -> PropagationGuard<'_> {
+        let me = std::thread::current().id();
+        let mut guard = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        while let Some(owner) = guard.0
+            && owner != me
+        {
+            guard = self
+                .cvar
+                .wait(guard)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+        }
+        guard.0 = Some(me);
+        guard.1 += 1;
+        drop(guard);
+        PropagationGuard { lock: self }
+    }
+}
+
+impl Drop for PropagationGuard<'_> {
+    fn drop(&mut self) {
+        let mut guard = self
+            .lock
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.1 = guard.1.saturating_sub(1);
+        if guard.1 == 0 {
+            guard.0 = None;
+            self.lock.cvar.notify_one();
+        }
+    }
+}
+
 /// `SpeedControllerBlockEntity.updateTargetRotation`: the block leaves its
 /// network, forgets what turned it, and looks for what turns it again.
 pub(crate) fn reattach(world: &Arc<World>, entity: &Arc<dyn BlockEntity>) {
+    let _guard = world.kinetic_propagation.lock();
     if let Some(network) = data(entity).network {
         world
             .kinetics
@@ -820,6 +892,7 @@ fn set_network(world: &Arc<World>, entity: &Arc<dyn BlockEntity>, network: Optio
 /// was just set, placed or put back by a move: its kinetics are cleared,
 /// and it looks for what turns it on the next tick.
 pub fn reset(world: &World, position: &BlockPos) {
+    let _guard = world.kinetic_propagation.lock();
     let Some(entity) = world
         .get_block_entity(position)
         .filter(|entity| of(entity).is_some())
@@ -878,6 +951,7 @@ pub fn state_changed(
     from: BlockStateId,
     to: BlockStateId,
 ) {
+    let _guard = world.kinetic_propagation.lock();
     if rotation::kinetically_equivalent(from, to) {
         return;
     }
@@ -899,6 +973,7 @@ pub fn state_changed(
 
 /// `attachKinetics`: `RotationPropagator.handleAdded`.
 pub fn attach(world: &Arc<World>, position: &BlockPos) {
+    let _guard = world.kinetic_propagation.lock();
     if world.level.is_chunk_loaded(&position.chunk_position()) {
         rotation::propagate_new_source(world, position);
     }
@@ -908,6 +983,7 @@ pub fn attach(world: &Arc<World>, position: &BlockPos) {
 /// `position` is about to stop turning, as far as its neighbours are
 /// concerned: those it turned look elsewhere.
 pub fn detach(world: &Arc<World>, position: &BlockPos) {
+    let _guard = world.kinetic_propagation.lock();
     if data_at(world, position).is_some_and(|data| data.speed != 0.0) {
         missing_sources(world, position);
     }
@@ -936,6 +1012,7 @@ pub(crate) fn data_at(world: &Arc<World>, position: &BlockPos) -> Option<Kinetic
 
 /// `KineticBlockEntity.remove`, when the block goes or its kind changes.
 pub fn removed(world: &Arc<World>, entity: &Arc<dyn BlockEntity>) {
+    let _guard = world.kinetic_propagation.lock();
     let position = entity.get_position();
     if let Some(network) = data(entity).network {
         world
@@ -968,6 +1045,7 @@ struct Marked {
 /// for what turns it, so the two cells of an `ExtraKinetics` block are both
 /// off their networks before either comes back.
 pub fn tick(world: &Arc<World>) {
+    let _guard = world.kinetic_propagation.lock();
     let mut attention = std::mem::take(
         &mut world
             .kinetics
@@ -1075,6 +1153,7 @@ fn validate_kinetics(world: &Arc<World>, entity: &Arc<dyn BlockEntity>) {
 /// Re-evaluates a block entity's `stress_impact` in its current kinetic network
 /// (e.g. after a propeller bearing or borehead bearing assembles/disassembles).
 pub(in crate::mods) fn refresh_stress(world: &Arc<World>, position: &BlockPos) {
+    let _guard = world.kinetic_propagation.lock();
     let Some(entity) = at(world, position) else {
         return;
     };
@@ -1098,6 +1177,7 @@ pub(in crate::mods) fn update_generated_rotation(
     world: &Arc<World>,
     entity: &Arc<dyn BlockEntity>,
 ) {
+    let _guard = world.kinetic_propagation.lock();
     let Some(kinetic) = of(entity) else {
         return;
     };
@@ -1192,6 +1272,7 @@ pub fn switch_to_block_state(
     position: &BlockPos,
     state: pumpkin_data::BlockStateId,
 ) {
+    let _guard = world.kinetic_propagation.lock();
     let current = world.get_block_state_id(position);
     if current == state {
         return;
@@ -1247,6 +1328,16 @@ pub fn initialize(world: &Arc<World>, entity: &Arc<dyn BlockEntity>) {
     if of(entity).is_none() {
         return;
     }
+    if let Some(source) = data(entity).source
+        && is_extra(&source)
+        && world
+            .level
+            .is_chunk_loaded(&plain_position(&source).chunk_position())
+        && at(world, &source).is_none()
+        && at(world, &plain_position(&source)).is_some()
+    {
+        edit(entity, |d| d.source = Some(plain_position(&source)));
+    }
     let saved = data(entity);
     if let Some(network) = saved.network {
         world
@@ -1258,7 +1349,7 @@ pub fn initialize(world: &Arc<World>, entity: &Arc<dyn BlockEntity>) {
     if kinetic(entity).is_generator() || is_source(entity, world) {
         let generated = kinetic(entity).generated_speed(world, entity);
         let now = data(entity);
-        if now.source.is_none() || generated > now.speed {
+        if now.source.is_none() || generated.abs() > now.speed.abs() {
             update_generated_rotation(world, entity);
         }
     }
@@ -1278,9 +1369,10 @@ pub fn write_nbt(data: &KineticData, nbt: &mut NbtCompound) {
         nbt.put_bool("NeedsSpeedUpdate", true);
     }
     if let Some(source) = data.source {
+        let plain = plain_position(&source);
         nbt.put(
             "Source",
-            NbtTag::IntArray(vec![source.0.x, source.0.y, source.0.z]),
+            NbtTag::IntArray(vec![plain.0.x, plain.0.y, plain.0.z]),
         );
         // Simulated's `KineticBlockEntityMixin`: whether what turns the
         // block is an `ExtraKinetics` block's second cell.
@@ -1307,10 +1399,17 @@ pub fn write_nbt(data: &KineticData, nbt: &mut NbtCompound) {
 pub fn read_nbt(nbt: &NbtCompound) -> KineticData {
     // Java `KineticBlockEntity.read` deliberately leaves `updateSpeed = true`
     // so loaded blocks still validate/attach on their first tick.
+    let mut source = crate::mods::create::logistics::inventory::read_block_pos(nbt, "Source");
+    if nbt.get_bool("ConnectedToExtraKinetics").unwrap_or(false)
+        && let Some(pos) = source
+        && !is_extra(&pos)
+    {
+        source = Some(extra_position(&pos));
+    }
     let mut data = KineticData {
         update_speed: true,
         speed: nbt.get_float("Speed").unwrap_or(0.0),
-        source: crate::mods::create::logistics::inventory::read_block_pos(nbt, "Source"),
+        source,
         ..KineticData::default()
     };
     if let Some(tag) = nbt.get_compound("Sequence") {

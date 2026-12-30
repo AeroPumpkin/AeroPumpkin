@@ -27,9 +27,10 @@ use crate::block::blocks::redstone::block_receives_redstone_power;
 use crate::block::entities::BlockEntity;
 use crate::block::registry::BlockActionResult;
 use crate::block::{
-    BlockBehaviour, BlockMetadata, CanPlaceAtArgs, GetStateForNeighborUpdateArgs, NormalUseArgs,
-    OnEntityCollisionArgs, OnNeighborUpdateArgs, OnPlaceArgs, OnScheduledTickArgs,
-    OnShortInteractArgs, PathComputationType, PlacedArgs, SetValueSettingsArgs, UseWithItemArgs,
+    BlockBehaviour, BlockMetadata, CanPlaceAtArgs, GetEntityCollisionShapeArgs,
+    GetStateForNeighborUpdateArgs, NormalUseArgs, OnEntityCollisionArgs, OnNeighborUpdateArgs,
+    OnPlaceArgs, OnScheduledTickArgs, OnShortInteractArgs, PathComputationType, PlacedArgs,
+    SetValueSettingsArgs, UseWithItemArgs,
 };
 use crate::entity::EntityBase;
 use crate::entity::item::ItemEntity;
@@ -1177,8 +1178,36 @@ impl BlockBehaviour for FunnelBlock {
             drop(stack);
             base.remove();
         } else if remainder.item_count < before_count {
-            *stack = remainder;
+            drop(stack);
+            item.set_item_stack(remainder);
         }
+    }
+
+    /// `FunnelBlock.getCollisionShape`: horizontal funnels use the thinner
+    /// `AllShapes.FUNNEL_COLLISION` box for `ItemEntity`s so items can rest
+    /// in the funnel mouth without getting pushed out as stuck in a block.
+    fn get_entity_collision_shapes(
+        &self,
+        args: GetEntityCollisionShapeArgs<'_>,
+    ) -> Option<Vec<BoundingBox>> {
+        args.entity.get_item_entity()?;
+        let facing = funnel_facing(args.state.id)?;
+        let shape = match facing {
+            BlockDirection::North => {
+                BoundingBox::new(Vector3::new(0.0, 0.0, 0.75), Vector3::new(1.0, 1.0, 1.0))
+            }
+            BlockDirection::South => {
+                BoundingBox::new(Vector3::new(0.0, 0.0, 0.0), Vector3::new(1.0, 1.0, 0.25))
+            }
+            BlockDirection::West => {
+                BoundingBox::new(Vector3::new(0.75, 0.0, 0.0), Vector3::new(1.0, 1.0, 1.0))
+            }
+            BlockDirection::East => {
+                BoundingBox::new(Vector3::new(0.0, 0.0, 0.0), Vector3::new(0.25, 1.0, 1.0))
+            }
+            BlockDirection::Up | BlockDirection::Down => return None,
+        };
+        Some(vec![shape])
     }
 
     fn is_pathfindable(&self, _state: &BlockState, _kind: PathComputationType) -> bool {

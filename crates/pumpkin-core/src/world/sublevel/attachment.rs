@@ -117,6 +117,32 @@ fn hanging(block: &Block, state: &BlockState) -> Option<bool> {
     }
 }
 
+/// Whether `block` is one of Create's `SailBlock`s (`create:*_sail` or
+/// `create:sail_frame`), excluding wool that also shares `create:windmill_sails`.
+fn is_create_sail_block(block: &Block) -> bool {
+    block.name == "create:sail_frame"
+        || (block.name.starts_with("create:") && block.name.ends_with("_sail"))
+}
+
+/// Simulated's `SimBlockMovementChecks.registerDefaultBlockAttachedTowards`:
+/// symmetric sails never attach to Create's sails (or vice versa), so control
+/// surface flaps built from symmetric sails rotate cleanly beside sail wings.
+pub(crate) fn attached_to(
+    block: &Block,
+    state: &BlockState,
+    direction: BlockDirection,
+    neighbor: &Block,
+) -> bool {
+    let block_symmetric = mods::block_has_tag(block, "simulated:symmetric_sails");
+    let neighbor_symmetric = mods::block_has_tag(neighbor, "simulated:symmetric_sails");
+    if (block_symmetric && is_create_sail_block(neighbor))
+        || (is_create_sail_block(block) && neighbor_symmetric)
+    {
+        return false;
+    }
+    attached_towards(block, state, direction)
+}
+
 /// Create's `isBlockAttachedTowards`: whether the block is fastened to the
 /// block next to it towards `direction`, as a torch stands on what is below.
 pub(crate) fn attached_towards(
@@ -343,7 +369,7 @@ pub(crate) fn takes(
     offset: Vector3<i32>,
 ) -> bool {
     if let Some(direction) = face_direction(offset) {
-        if attached_towards(to, to_state, direction.opposite()) {
+        if attached_to(to, to_state, direction.opposite(), from) {
             return true;
         }
         // What a handle, or a rope holder, is fastened to goes with it.

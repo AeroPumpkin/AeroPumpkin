@@ -148,23 +148,51 @@ impl AnalogTransmissionBlockEntity {
         }
     }
 
-    /// `tick`: a change of signal takes both cells off their networks and
-    /// has them look for what turns them again, at the new ratio.
+    /// `tick`: mirrors `AnalogTransmissionBlockEntity.tick`, detaching the
+    /// driven side before changing `signal` so the old ratio cannot conflict
+    /// with the driving engine network or spike its flicker score.
     fn tick(&self, world: &Arc<World>) {
         let signal = best_neighbor_signal(world, &self.position);
         if self.lock().signal != signal {
-            self.lock().signal = signal;
-            for cell in [&self.kinetic, &self.cogwheel.kinetic] {
-                let mut data = cell
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                data.detach_first = true;
-                data.update_speed = true;
-            }
-            let (block, state) = world.get_block_and_state(&self.position);
-            if let Some(next) = set_flag(block, state.id, "powered", signal > 0) {
-                world.set_block_state(&self.position, next, BlockFlags::NOTIFY_ALL);
-            }
+            let shaft_driven_by_cog = self.lock_kinetic().source == Some(self.cogwheel.position);
+            let cog_driven_by_shaft = self.cogwheel.lock_kinetic().source == Some(self.position);
+
+            // Isolate the two cells while detaching so `propagate_missing_source`
+            // cannot cross-propagate across the transmission mid-change, and avoid
+            // penalizing smooth throttle ratio sweeps with transient stop/start flicker.
+            kinetics::without_flicker(|| {
+                self.lock().signal = SIGNAL_APART;
+                if shaft_driven_by_cog {
+                    kinetics::detach(world, &self.position);
+                    if let Some(me) = world.get_block_entity(&self.position) {
+                        kinetics::remove_source(world, &me);
+                    }
+                } else if cog_driven_by_shaft {
+                    kinetics::detach(world, &self.cogwheel.position);
+                    kinetics::remove_source(world, &self.cogwheel_entity());
+                }
+
+                {
+                    let mut data = self.lock();
+                    data.signal = signal;
+                    data.oversaturated = false;
+                }
+                let (block, state) = world.get_block_and_state(&self.position);
+                if let Some(next) = set_flag(block, state.id, "powered", signal > 0)
+                    && next != state.id
+                {
+                    world.set_block_state(&self.position, next, BlockFlags::NOTIFY_ALL);
+                }
+
+                if shaft_driven_by_cog {
+                    kinetics::attach(world, &self.position);
+                } else if cog_driven_by_shaft {
+                    kinetics::attach(world, &self.cogwheel.position);
+                } else {
+                    kinetics::attach(world, &self.cogwheel.position);
+                    kinetics::attach(world, &self.position);
+                }
+            });
         }
         for (cell, position) in [
             (&self.kinetic, self.position),

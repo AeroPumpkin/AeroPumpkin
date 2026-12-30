@@ -1093,7 +1093,13 @@ impl BlockEntity for FluidTankBlockEntity {
             nbt.put_int("Size", s.width);
             nbt.put_int("Height", s.height);
         }
-        nbt.put_int("Luminosity", 0);
+        let fluid = self.tank.fluid();
+        let luminosity = if !fluid.is_empty() && canonical_fluid(&fluid.id) == "minecraft:lava" {
+            12
+        } else {
+            0
+        };
+        nbt.put_int("Luminosity", luminosity);
     }
 
     fn from_nbt(nbt: &NbtCompound, position: BlockPos) -> Self

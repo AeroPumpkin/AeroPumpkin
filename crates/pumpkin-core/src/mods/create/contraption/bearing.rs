@@ -532,7 +532,10 @@ impl KineticEntity for MechanicalBearingBlockEntity {
             && previous != 0.0
             && previous.signum() != current.signum()
         {
-            if !contraption.is_stalled() {
+            // Simulated's `MechanicalBearingBlockEntityMixin.dontRoundTheAngle`
+            // skips snapping the angle on reversal so torsion-spring flaps return
+            // accurately to their origin without rounding drift.
+            if !contraption.is_stalled() && !crate::mods::active("simulated") {
                 let mut angle = self
                     .angle
                     .lock()

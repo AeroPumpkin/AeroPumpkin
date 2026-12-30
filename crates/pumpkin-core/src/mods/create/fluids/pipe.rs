@@ -8,6 +8,7 @@
 
 use std::any::Any;
 use std::collections::{HashSet, VecDeque};
+use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use pumpkin_data::block_properties::Axis;
@@ -27,8 +28,8 @@ use super::{
 use crate::block::entities::BlockEntity;
 use crate::block::registry::BlockActionResult;
 use crate::block::{
-    BlockBehaviour, BlockMetadata, GetStateForNeighborUpdateArgs, OnPlaceArgs, OnShortInteractArgs,
-    OnStateReplacedArgs, PlacedArgs, UseWithItemArgs,
+    BlockBehaviour, BlockMetadata, GetStateForNeighborUpdateArgs, OnNeighborUpdateArgs,
+    OnPlaceArgs, OnShortInteractArgs, OnStateReplacedArgs, PlacedArgs, UseWithItemArgs,
 };
 use crate::entity::EntityBase;
 use crate::mods::create::decoration::{bool_str, direction_name, flag, set_props};
@@ -51,6 +52,10 @@ pub const FLUID_VALVE: &str = "create:fluid_valve";
 pub const PUMP_STRESS_IMPACT: f32 = 4.0;
 /// `CFluids.mechanicalPumpRange` default (16 blocks).
 const MAX_PUMP_RANGE: usize = 16;
+/// Propagation pause after a non-pipe, non-liquid neighbor changes at a pump's open face:
+/// `PumpBlock.neighborChanged` (1 tick) + `WAIT_FOR_PUMPS` (1) + `FLIP_FLOWS` (1)
+/// + `FluidNetwork.pauseBeforePropagation` (2) = 5 ticks.
+const PUMP_PROPAGATION_DELAY: i64 = 5;
 
 /// Visual fluid flow stored on a pipe BE for client rendering (`FluidTransportBehaviour`).
 #[derive(Default)]
@@ -423,6 +428,11 @@ pub struct PumpBlockEntity {
     kinetic: KineticCell,
     /// Open-ended pipe pull/push accumulation buffer (1000 mB).
     open_end_buffer: Mutex<FluidStack>,
+    /// Earliest `world_age` at which this pump may transfer fluid after a
+    /// neighbor change triggered `FluidPropagator.propagateChangedPipe`.
+    ready_tick: AtomicI64,
+    /// Last seen `[front, back]` block IDs at this pump's open faces.
+    end_blocks: Mutex<Option<[BlockId; 2]>>,
 }
 
 impl PumpBlockEntity {
@@ -432,6 +442,8 @@ impl PumpBlockEntity {
             position,
             kinetic: Mutex::new(KineticData::default()),
             open_end_buffer: Mutex::new(FluidStack::EMPTY),
+            ready_tick: AtomicI64::new(0),
+            end_blocks: Mutex::new(None),
         }
     }
 
@@ -450,17 +462,75 @@ impl PumpBlockEntity {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    /// Runs Layer I–III fluid transfer along pipes attached to this pump's pull
-    /// (`facing.opposite()`) and push (`facing`) sides.
-    fn tick_pump(&self, world: &Arc<World>) {
-        let speed = self.lock_kinetic().effective_speed().abs();
-        if speed <= 0.0 {
-            return;
-        }
+    /// `PumpBlock.neighborChanged` -> `FluidPropagator.validateNeighbourChange`:
+    /// pauses fluid transfer when a non-pipe, non-liquid block changes on either
+    /// open face (`facing` or `facing.opposite()`).
+    fn on_neighbor_changed(&self, world: &World) {
         let state = world.get_block_state_id(&self.position);
         let Some(facing) = crate::mods::create::decoration::facing_of(state) else {
             return;
         };
+        let front_pos = self.position.offset(facing.to_offset());
+        let back_pos = self.position.offset(facing.opposite().to_offset());
+        let (front_block, front_state) = world.get_block_and_state(&front_pos);
+        let (back_block, back_state) = world.get_block_and_state(&back_pos);
+        let current = [front_block.id, back_block.id];
+        let mut guard = self
+            .end_blocks
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let prev = guard.replace(current);
+        drop(guard);
+
+        let should_reset = match prev {
+            Some(prev) => {
+                (prev[0] != current[0] && !is_pipe_like(front_block) && !front_state.is_liquid())
+                    || (prev[1] != current[1]
+                        && !is_pipe_like(back_block)
+                        && !back_state.is_liquid())
+            }
+            None => {
+                (!is_pipe_like(front_block) && !front_state.is_liquid())
+                    || (!is_pipe_like(back_block) && !back_state.is_liquid())
+            }
+        };
+        if should_reset {
+            self.ready_tick.store(
+                world.get_world_age() + PUMP_PROPAGATION_DELAY,
+                Ordering::Relaxed,
+            );
+        }
+    }
+
+    /// Runs Layer I–III fluid transfer along pipes attached to this pump's pull
+    /// (`facing.opposite()`) and push (`facing`) sides.
+    fn tick_pump(&self, world: &Arc<World>) {
+        let state = world.get_block_state_id(&self.position);
+        let Some(facing) = crate::mods::create::decoration::facing_of(state) else {
+            return;
+        };
+        {
+            let mut guard = self
+                .end_blocks
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if guard.is_none() {
+                let front = world
+                    .get_block(&self.position.offset(facing.to_offset()))
+                    .id;
+                let back = world
+                    .get_block(&self.position.offset(facing.opposite().to_offset()))
+                    .id;
+                *guard = Some([front, back]);
+            }
+        }
+        if world.get_world_age() < self.ready_tick.load(Ordering::Relaxed) {
+            return;
+        }
+        let speed = self.lock_kinetic().effective_speed().abs();
+        if speed <= 0.0 {
+            return;
+        }
         let flow_rate = ((speed / 2.0) as i32).max(1);
 
         // Discover upstream sources (pull side) and downstream targets (push side).
@@ -490,6 +560,15 @@ impl PumpBlockEntity {
         let Some(src) = used_source else {
             return;
         };
+
+        // Check open-ended pipe spill collisions (`FluidReactions.handlePipeSpillCollision`):
+        // pouring fluid onto a different fluid in world reacts immediately without
+        // draining the upstream tank.
+        for dst in &targets {
+            if let Endpoint::OpenEnd(pos) = dst {
+                try_open_end_spill_collision(world, *pos, &drained);
+            }
+        }
 
         // Two-pass even distribution across downstream targets.
         let mut accepted_total = 0i32;
@@ -744,7 +823,7 @@ fn drain_open_end(
         FluidStack::new("minecraft:water", 1000)
     } else if let Some(fluid_id) = source_fluid_at(world, &pos) {
         if !simulate {
-            // Preserve infinite 2x2 water sources (2+ adjacent water source blocks).
+            // Preserve infinite 2x2 water sources (2+ adjacent water source or waterlogged blocks).
             let infinite_water = fluid_id == "minecraft:water"
                 && [
                     BlockDirection::North,
@@ -754,7 +833,8 @@ fn drain_open_end(
                 ]
                 .into_iter()
                 .filter(|d| {
-                    source_fluid_at(world, &pos.offset(d.to_offset())) == Some("minecraft:water")
+                    super::fluid_state_at(world, &pos.offset(d.to_offset()))
+                        == Some(("minecraft:water", true))
                 })
                 .count()
                     >= 2;
@@ -777,6 +857,49 @@ fn drain_open_end(
     FluidStack::new(&pulled.id, take)
 }
 
+/// `FluidReactions.handlePipeSpillCollision`: pouring fluid from an open-ended
+/// pipe onto a different world fluid forms the reaction block immediately
+/// without draining 1000 mB from the upstream tank.
+fn try_open_end_spill_collision(world: &Arc<World>, pos: BlockPos, resource: &FluidStack) -> bool {
+    let (_, existing_state) = world.get_block_and_state(&pos);
+    if !existing_state.replaceable() {
+        return false;
+    }
+    let Some((existing_fluid, existing_is_source)) = super::fluid_state_at(world, &pos) else {
+        return false;
+    };
+    if canonical_fluid(existing_fluid) == canonical_fluid(&resource.id) {
+        return false;
+    }
+    let reaction = match (
+        canonical_fluid(&resource.id),
+        canonical_fluid(existing_fluid),
+    ) {
+        ("minecraft:water", "minecraft:lava") => Some(if existing_is_source {
+            Block::OBSIDIAN.default_state.id
+        } else {
+            Block::COBBLESTONE.default_state.id
+        }),
+        ("minecraft:lava", "minecraft:water") => Some(if existing_is_source {
+            Block::STONE.default_state.id
+        } else {
+            Block::COBBLESTONE.default_state.id
+        }),
+        ("minecraft:lava", "create:honey") | ("create:honey", "minecraft:lava") => {
+            Block::from_registry_key("create:limestone").map(|b| b.default_state.id)
+        }
+        ("minecraft:lava", "create:chocolate") | ("create:chocolate", "minecraft:lava") => {
+            Block::from_registry_key("create:scoria").map(|b| b.default_state.id)
+        }
+        _ => None,
+    };
+    if let Some(solid) = reaction {
+        world.set_block_state(&pos, solid, BlockFlags::NOTIFY_ALL);
+        return true;
+    }
+    false
+}
+
 /// `OpenEndedPipe.fill` + `FluidReactions.handlePipeSpillCollision`.
 fn fill_open_end(
     world: &Arc<World>,
@@ -790,6 +913,11 @@ fn fill_open_end(
     };
     let (_, existing_state) = world.get_block_and_state(&pos);
     if !existing_state.replaceable() {
+        return 0;
+    }
+    if let Some((existing_fluid, _)) = super::fluid_state_at(world, &pos)
+        && canonical_fluid(existing_fluid) != canonical_fluid(&resource.id)
+    {
         return 0;
     }
     if simulate {
@@ -814,29 +942,6 @@ fn fill_open_end(
     }
     drop(buf);
     if ready {
-        // Check spill collision against an existing different fluid.
-        if let Some(existing_fluid) = source_fluid_at(world, &pos)
-            && canonical_fluid(existing_fluid) != canonical_fluid(&resource.id)
-        {
-            let reaction = match (
-                canonical_fluid(&resource.id),
-                canonical_fluid(existing_fluid),
-            ) {
-                ("minecraft:water", "minecraft:lava") => Some(Block::OBSIDIAN.default_state.id),
-                ("minecraft:lava", "minecraft:water") => Some(Block::STONE.default_state.id),
-                ("minecraft:lava", "create:honey") | ("create:honey", "minecraft:lava") => {
-                    Block::from_registry_key("create:limestone").map(|b| b.default_state.id)
-                }
-                ("minecraft:lava", "create:chocolate") | ("create:chocolate", "minecraft:lava") => {
-                    Block::from_registry_key("create:scoria").map(|b| b.default_state.id)
-                }
-                _ => None,
-            };
-            if let Some(solid) = reaction {
-                world.set_block_state(&pos, solid, BlockFlags::NOTIFY_ALL);
-                return resource.amount;
-            }
-        }
         world.set_block_state(&pos, place_state, BlockFlags::NOTIFY_ALL);
     }
     resource.amount
@@ -1231,6 +1336,14 @@ impl BlockBehaviour for MechanicalPumpBlock {
                 .add_block_entity(Arc::new(PumpBlockEntity::new(*args.position)));
         }
         kinetics::reset(args.world, args.position);
+    }
+
+    fn on_neighbor_update(&self, args: OnNeighborUpdateArgs<'_>) {
+        if let Some(be) = args.world.get_block_entity(args.position)
+            && let Some(pump) = be.as_any().downcast_ref::<PumpBlockEntity>()
+        {
+            pump.on_neighbor_changed(args.world);
+        }
     }
 
     fn on_state_replaced(&self, args: OnStateReplacedArgs<'_>) {

@@ -616,10 +616,12 @@ impl KineticEntity for TorsionOutput {
         true
     }
 
-    /// `calculateStressApplied` and `calculateAddedStressCapacity`: the
-    /// output neither costs nor adds anything.
+    /// `SimBlocks.TORSION_SPRING` (`SimStress.setCapacity(8.0)`): the output
+    /// side inherits `GeneratingKineticBlockEntity.calculateAddedStressCapacity`,
+    /// providing 8 SU/RPM (and zero applied stress) so downstream flap bearings
+    /// and mechanisms can run without overstressing.
     fn stress_capacity(&self, _world: &Arc<World>, _entity: &Arc<dyn BlockEntity>) -> f32 {
-        0.0
+        8.0
     }
 
     fn request_reactivation(&self) {

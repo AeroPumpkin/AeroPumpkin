@@ -638,14 +638,15 @@ impl Search<'_> {
                 .filter(|glue| glue.holds(*pos, next))
                 .map(|glue| glue.entity_id)
                 .collect::<Vec<_>>();
-            let attached = attachment::attached_towards(next_block, next_state, offset.opposite())
-                || super::sticker::attached_towards(
-                    self.world,
-                    next_block,
-                    next_state.id,
-                    &next,
-                    offset.opposite(),
-                );
+            let attached =
+                attachment::attached_to(next_block, next_state, offset.opposite(), block)
+                    || super::sticker::attached_towards(
+                        self.world,
+                        next_block,
+                        next_state.id,
+                        &next,
+                        offset.opposite(),
+                    );
             let can_stick = !attachment::brittle(next_block, next_state)
                 && (attachment::stuck(block, next_block)
                     || chassis::sticks_to(block, state.id, offset)

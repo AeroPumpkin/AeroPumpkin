@@ -254,13 +254,15 @@ impl LinkedTypewriterBlockEntity {
         users.insert(id, self.position);
         drop(users);
         // `AllSoundEvents.CONTROLLER_PUT`.
+        let shown = world.shown_position(&self.position);
         world.play_sound_fine(
             Sound::ItemBookPut,
             SoundCategory::Blocks,
-            &self.position.to_centered_f64(),
+            &shown,
             1.0,
             0.95 + rand::random::<f32>() * 0.1,
         );
+        self.sync(world);
         send_message(player, "simulated.linked_typewriter.start_controlling");
         true
     }
@@ -280,15 +282,17 @@ impl LinkedTypewriterBlockEntity {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .retain(|_, at| *at != self.position);
+        let shown = world.shown_position(&self.position);
         play_named_sound(
             world.as_ref(),
             DING,
             SoundCategory::Blocks,
-            &self.position.to_centered_f64(),
+            &shown,
             1.0,
             0.95 + rand::random::<f32>() * 0.1,
             None,
         );
+        self.sync(world);
         let told = player.map_or_else(
             || user.and_then(|id| world.get_player_by_uuid(id)),
             |player| Some(Arc::clone(player)),
@@ -343,9 +347,12 @@ impl LinkedTypewriterBlockEntity {
                     data.typed.pop();
                 } else if let Some(character) = char::from_u32(key as u32) {
                     data.typed.push(character);
-                    if data.typed.len() > TYPED_ENTRY_LENGTH {
-                        let cut = data.typed.len() - TYPED_ENTRY_LENGTH;
-                        data.typed.drain(..cut);
+                    let char_count = data.typed.chars().count();
+                    if char_count > TYPED_ENTRY_LENGTH {
+                        let drop_chars = char_count - TYPED_ENTRY_LENGTH;
+                        if let Some((cut, _)) = data.typed.char_indices().nth(drop_chars) {
+                            data.typed.drain(..cut);
+                        }
                     }
                 }
             }
@@ -407,11 +414,13 @@ impl LinkedTypewriterBlockEntity {
                 pumpkin_world::world::BlockFlags::NOTIFY_ALL,
             );
         }
-        // `playerInRange`: the user who walked off is let go.
+        // `playerInRange`: the user who walked off is let go. On a Sable
+        // sub-level the block sits in the plotyard, so measure against where
+        // the sub-level displays it in world space.
         if let Some(id) = user {
+            let centre = world.shown_position(&self.position);
             let in_range = world.get_player_by_uuid(id).is_some_and(|player| {
                 let eye = player.get_entity().get_eye_pos();
-                let centre = self.position.to_centered_f64();
                 let range = player.block_interaction_range();
                 eye.sub(&centre).length_squared() < range * range
             });

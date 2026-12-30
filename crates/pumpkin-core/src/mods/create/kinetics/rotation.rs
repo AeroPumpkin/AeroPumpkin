@@ -926,6 +926,7 @@ enum Step {
 /// be settled breaks the block. The recursion Create makes is a walk here,
 /// in the same order, so that a long line of shafts does not use the stack.
 pub fn propagate_new_source(world: &Arc<World>, position: &BlockPos) {
+    let _guard = world.kinetic_propagation.lock();
     enum Visit {
         Block(BlockPos),
         Rest {
@@ -1008,6 +1009,14 @@ fn settle(
         new_speed.abs() > MAX_ROTATION_SPEED || opposite_speed.abs() > MAX_ROTATION_SPEED;
     let flickered = from_data.flicker_tally > MAX_FLICKER_SCORE;
     if too_fast || flickered || incompatible {
+        let block = world.get_block(from_position);
+        tracing::warn!(
+            "kinetics: breaking {} at {:?} (too_fast={too_fast}, flickered={flickered} [tally={}], incompatible={incompatible}, new_speed={new_speed}, opposite_speed={opposite_speed}, to_speed={})",
+            block.name,
+            from_position,
+            from_data.flicker_tally,
+            to_data.speed,
+        );
         world.break_block(from_position, None, BlockFlags::NOTIFY_ALL);
         return Step::Broke;
     }
@@ -1043,6 +1052,13 @@ fn settle(
     }
     let epsilon = to_data.speed.abs() / 256.0 / 256.0;
     if new_speed.abs() > to_data.speed.abs() + epsilon {
+        let block = world.get_block(from_position);
+        tracing::warn!(
+            "kinetics: breaking {} at {:?} on speed mismatch (new_speed={new_speed}, to_speed={}, epsilon={epsilon})",
+            block.name,
+            from_position,
+            to_data.speed,
+        );
         world.break_block(from_position, None, BlockFlags::NOTIFY_ALL);
         return Step::Broke;
     }
@@ -1055,6 +1071,7 @@ fn settle(
 /// until one is found that still turns or makes its own speed, which then
 /// spreads it again.
 pub fn propagate_missing_source(world: &Arc<World>, position: &BlockPos) {
+    let _guard = world.kinetic_propagation.lock();
     let mut frontier = VecDeque::from([*position]);
     let missing = kinetics::data_at(world, position).and_then(|data| data.source);
     let mut potential = Vec::new();
