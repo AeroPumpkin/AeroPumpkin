@@ -231,7 +231,7 @@ pub fn belt_chain(world: &World, controller: &BlockPos) -> Vec<BlockPos> {
     let mut positions = Vec::new();
     let mut current = *controller;
     for _ in 0..1000 {
-        if world.get_block(&current).name != "create:belt" {
+        if !is_belt_block(world.get_block(&current).name) {
             break;
         }
         positions.push(current);
@@ -672,8 +672,13 @@ const DYED: [&str; 16] = [
     "black",
 ];
 
+fn is_belt_block(name: &str) -> bool {
+    name == BELT || name == crate::mods::dndecor::BELT
+}
+
 /// Create's `BeltBlockEntity`.
 pub struct BeltBlockEntity {
+    kind: &'static str,
     position: BlockPos,
     kinetic: KineticCell,
     chain: Mutex<Chain>,
@@ -688,7 +693,13 @@ pub struct BeltBlockEntity {
 impl BeltBlockEntity {
     #[must_use]
     pub fn new(position: BlockPos) -> Self {
+        Self::new_with_kind(BELT, position)
+    }
+
+    #[must_use]
+    pub fn new_with_kind(kind: &'static str, position: BlockPos) -> Self {
         Self {
+            kind,
             position,
             kinetic: Mutex::new(KineticData::default()),
             chain: Mutex::new(Chain::default()),
@@ -702,7 +713,11 @@ impl BeltBlockEntity {
     }
 
     pub(crate) fn read(nbt: &NbtCompound, position: BlockPos) -> Self {
-        let belt = Self::new(position);
+        Self::read_with_kind(BELT, nbt, position)
+    }
+
+    pub(crate) fn read_with_kind(kind: &'static str, nbt: &NbtCompound, position: BlockPos) -> Self {
+        let belt = Self::new_with_kind(kind, position);
         *belt.lock_chain() = Chain {
             controller: if nbt.get_bool("IsController").unwrap_or(false) {
                 Some(position)
@@ -879,7 +894,7 @@ impl BeltBlockEntity {
         let chain = self.lock_chain();
         let unlinked = chain.length == 0
             || chain.controller.is_some_and(|controller| {
-                controller != self.position && world.get_block(&controller).name != "create:belt"
+                controller != self.position && !is_belt_block(world.get_block(&controller).name)
             });
         drop(chain);
         if unlinked {
@@ -892,7 +907,7 @@ impl BeltBlockEntity {
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .attend(self.position);
         }
-        if world.get_block(&self.position).name != "create:belt" || !self.is_controller() {
+        if !is_belt_block(world.get_block(&self.position).name) || !self.is_controller() {
             return;
         }
         self.tick_inventory(world);
@@ -1383,8 +1398,8 @@ impl BeltBlockEntity {
         entity_base.on_ground.store(true, Ordering::Relaxed);
         let now = BlockPos::floored_v(entity_base.pos.load());
         let moved_past = on_slope
-            && (world.get_block(&now).name == "create:belt"
-                || world.get_block(&now.down()).name == "create:belt");
+            && (is_belt_block(world.get_block(&now).name)
+                || is_belt_block(world.get_block(&now.down()).name));
         if moved_past && !moving_down && movement_speed.abs() > 0.0 {
             let pos = entity_base.pos.load();
             entity_base.set_pos(Vector3::new(pos.x, pos.y + movement.y, pos.z));
@@ -2143,7 +2158,7 @@ fn can_be_transported(entity: &Arc<dyn EntityBase>) -> bool {
 fn init_belt(world: &Arc<World>, position: &BlockPos) {
     let mut current = *position;
     for _ in 0..1000 {
-        if world.get_block(&current).name != "create:belt" {
+        if !is_belt_block(world.get_block(&current).name) {
             world.break_block(position, None, BlockFlags::NOTIFY_ALL);
             return;
         }
@@ -2196,13 +2211,13 @@ impl BeltBlockEntity {
 }
 
 /// `NbtUtils.writeBlockPos` (1.21.1 `IntArrayTag([x, y, z])`).
-pub(in crate::mods::create) fn write_block_pos(at: BlockPos, key: &str, nbt: &mut NbtCompound) {
+pub(in crate::mods) fn write_block_pos(at: BlockPos, key: &str, nbt: &mut NbtCompound) {
     nbt.put(key, NbtTag::IntArray(vec![at.0.x, at.0.y, at.0.z]));
 }
 
 /// `NBTHelper.readBlockPos`: 1.21.1 `[x, y, z]` int array, or the older
 /// `{X, Y, Z}` compound.
-pub(in crate::mods::create) fn read_block_pos(nbt: &NbtCompound, key: &str) -> Option<BlockPos> {
+pub(in crate::mods) fn read_block_pos(nbt: &NbtCompound, key: &str) -> Option<BlockPos> {
     if let Some([x, y, z]) = nbt.get_int_array(key) {
         return Some(BlockPos::new(*x, *y, *z));
     }
@@ -2279,7 +2294,7 @@ impl BlockEntity for BeltBlockEntity {
     }
 
     fn resource_location(&self) -> &'static str {
-        BELT
+        self.kind
     }
 
     fn get_position(&self) -> BlockPos {
@@ -2676,7 +2691,9 @@ pub struct BeltBlock;
 
 impl BlockMetadata for BeltBlock {
     fn ids() -> Box<[BlockId]> {
-        crate::mods::ported_blocks("create", &["create:belt"])
+        let mut ids = crate::mods::ported_blocks("create", &["create:belt"]).into_vec();
+        ids.extend(crate::mods::ported_blocks("dndecor", &[crate::mods::dndecor::BELT]));
+        ids.into_boxed_slice()
     }
 }
 
@@ -2789,7 +2806,7 @@ fn is_block_covering_belt(world: &Arc<World>, position: &BlockPos) -> bool {
 /// `BeltBlock.onRemove`: the segments next to this one go too, leaving
 /// their pulleys' shafts.
 fn on_remove(world: &Arc<World>, position: &BlockPos, old_state: BlockStateId, moved: bool) {
-    if moved || Block::from_state_id(old_state).name != "create:belt" {
+    if moved || !is_belt_block(Block::from_state_id(old_state).name) {
         return;
     }
     for forward in [true, false] {
@@ -2797,7 +2814,7 @@ fn on_remove(world: &Arc<World>, position: &BlockPos, old_state: BlockStateId, m
             continue;
         };
         let (block, state) = world.get_block_and_state(&next);
-        if block.name != "create:belt" {
+        if !is_belt_block(block.name) {
             continue;
         }
         let has_pulley = part(state.id) != Part::Middle;
@@ -2934,55 +2951,71 @@ impl ItemBehaviour for BeltConnectorItem {
         item: &mut ItemStack,
         player: &Player,
         location: BlockPos,
-        _face: BlockDirection,
-        _cursor_pos: Vector3<f32>,
-        _block: &Block,
-        _server: &crate::server::Server,
+        face: BlockDirection,
+        cursor_pos: Vector3<f32>,
+        block: &Block,
+        server: &crate::server::Server,
     ) -> BlockActionResult {
-        let entity = player.get_entity();
-        if entity.is_sneaking() {
-            clear_first_shaft(item);
-            return BlockActionResult::SuccessServer;
-        }
-        let world = player.world();
-        // A first shaft that no longer holds a shaft, or lies too far off, is forgotten.
-        let first = first_shaft_of(item).filter(|first| {
-            is_shaft(world.get_block(first)) && within(*first, &location, MAX_LENGTH * 2)
-        });
-        if first.is_none() {
-            clear_first_shaft(item);
-        }
-        if !is_shaft(world.get_block(&location)) {
-            return BlockActionResult::Fail;
-        }
-        let Some(first) = first else {
-            // Without the component the client has no first shaft to draw its outline to.
-            if belt_first_shaft_type().is_none() {
-                return BlockActionResult::Fail;
-            }
-            set_first_shaft(item, location);
-            player.set_item_cooldown(item.item.registry_key, FIRST_SHAFT_COOLDOWN);
-            return BlockActionResult::SuccessServer;
-        };
-        if !can_connect(&world, &first, &location) {
-            return BlockActionResult::Fail;
-        }
-        if first != location {
-            create_belts(&world, first, location);
-            if player.gamemode.load() != GameMode::Creative {
-                item.decrement(1);
-            }
-        }
-        if !item.is_empty() {
-            clear_first_shaft(item);
-            player.set_item_cooldown(item.item.registry_key, FIRST_SHAFT_COOLDOWN);
-        }
-        BlockActionResult::SuccessServer
+        use_belt_connector(
+            item, player, location, face, cursor_pos, block, server, BELT, MAX_LENGTH,
+        )
     }
 
     fn as_any(&self) -> &dyn std::any::Any {
         self
     }
+}
+
+/// Shared connector logic for `create:belt_connector` and `dndecor:belt_connector`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn use_belt_connector(
+    item: &mut ItemStack,
+    player: &Player,
+    location: BlockPos,
+    _face: BlockDirection,
+    _cursor_pos: Vector3<f32>,
+    _block: &Block,
+    _server: &crate::server::Server,
+    belt_block_name: &str,
+    max_length: i32,
+) -> BlockActionResult {
+    let entity = player.get_entity();
+    if entity.is_sneaking() {
+        clear_first_shaft(item);
+        return BlockActionResult::SuccessServer;
+    }
+    let world = player.world();
+    let first = first_shaft_of(item).filter(|first| {
+        is_shaft(world.get_block(first)) && within(*first, &location, max_length * 2)
+    });
+    if first.is_none() {
+        clear_first_shaft(item);
+    }
+    if !is_shaft(world.get_block(&location)) {
+        return BlockActionResult::Fail;
+    }
+    let Some(first) = first else {
+        if belt_first_shaft_type().is_none() {
+            return BlockActionResult::Fail;
+        }
+        set_first_shaft(item, location);
+        player.set_item_cooldown(item.item.registry_key, FIRST_SHAFT_COOLDOWN);
+        return BlockActionResult::SuccessServer;
+    };
+    if !can_connect_with_max(&world, &first, &location, max_length) {
+        return BlockActionResult::Fail;
+    }
+    if first != location {
+        create_belts_of(&world, first, location, belt_block_name);
+        if player.gamemode.load() != GameMode::Creative {
+            item.decrement(1);
+        }
+    }
+    if !item.is_empty() {
+        clear_first_shaft(item);
+        player.set_item_cooldown(item.item.registry_key, FIRST_SHAFT_COOLDOWN);
+    }
+    BlockActionResult::SuccessServer
 }
 
 /// `BlockPos.closerThan` by a whole distance.
@@ -3009,8 +3042,13 @@ const fn choose(axis: Axis, x: i32, y: i32, z: i32) -> i32 {
 }
 
 /// `BeltConnectorItem.canConnect`.
-fn can_connect(world: &Arc<World>, first: &BlockPos, second: &BlockPos) -> bool {
-    if !within(*first, second, MAX_LENGTH) {
+fn can_connect_with_max(
+    world: &Arc<World>,
+    first: &BlockPos,
+    second: &BlockPos,
+    max_length: i32,
+) -> bool {
+    if !within(*first, second, max_length) {
         return false;
     }
     let (first_block, first_state) = world.get_block_and_state(first);
@@ -3057,8 +3095,7 @@ fn can_connect(world: &Arc<World>, first: &BlockPos, second: &BlockPos) -> bool 
     false
 }
 
-/// `BeltConnectorItem.createBelts`.
-pub(crate) fn create_belts(world: &Arc<World>, start: BlockPos, end: BlockPos) {
+fn create_belts_of(world: &Arc<World>, start: BlockPos, end: BlockPos, belt_block_name: &str) {
     let mut slope = if end.0.y == start.0.y {
         Slope::Horizontal
     } else if end.0.x == start.0.x && end.0.z == start.0.z {
@@ -3094,7 +3131,7 @@ pub(crate) fn create_belts(world: &Arc<World>, start: BlockPos, end: BlockPos) {
             true,
         );
     }
-    let Some(belt) = Block::from_registry_key("create:belt") else {
+    let Some(belt) = Block::from_registry_key(belt_block_name) else {
         return;
     };
     let positions = chain_between(start, end, slope, facing);
@@ -3139,7 +3176,7 @@ pub(crate) fn create_belts(world: &Arc<World>, start: BlockPos, end: BlockPos) {
     }
     if failed {
         for at in &positions {
-            if world.get_block(at).name == "create:belt" {
+            if world.get_block(at).name == belt_block_name {
                 world.break_block(at, None, BlockFlags::NOTIFY_ALL | BlockFlags::SKIP_DROPS);
             }
         }

@@ -781,7 +781,7 @@ impl BlockEntity for SpoutBlockEntity {
         let below2 = self.position.down_height(2);
         if !matches!(
             world.get_block(&below2).name,
-            "create:belt" | "create:depot"
+            "create:belt" | "dndecor:belt" | "create:depot"
         ) {
             self.tick_block_spouting(world);
         }

@@ -95,12 +95,32 @@ impl DepotBlockEntity {
     }
 
     /// `getHeldItemStack`.
-    fn held_stack(&self) -> ItemStack {
+    pub(crate) fn held_stack(&self) -> ItemStack {
         self.held
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .as_ref()
             .map_or_else(|| ItemStack::EMPTY.clone(), |held| held.stack.clone())
+    }
+
+    /// Replaces the currently held stack on the depot and marks it for client sync.
+    pub(crate) fn replace_held(&self, world: &Arc<World>, stack: ItemStack) {
+        let mut held = self
+            .held
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if stack.is_empty() {
+            *held = None;
+        } else if let Some(ref mut item) = *held {
+            item.stack = stack;
+        } else {
+            *held = Some(TransportedItemStack::new(stack));
+        }
+        drop(held);
+        self.changed(None);
+        if let Some(be) = world.get_block_entity(&self.position) {
+            world.update_block_entity(&be);
+        }
     }
 
     /// `isOutputEmpty`.

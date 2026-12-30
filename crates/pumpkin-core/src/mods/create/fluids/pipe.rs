@@ -908,6 +908,20 @@ fn fill_open_end(
     resource: &FluidStack,
     simulate: bool,
 ) -> i32 {
+    // CEI `ExperienceEffectHandler`: open-ended pipes dispense liquid experience as XP orbs.
+    if canonical_fluid(&resource.id) == crate::mods::create_enchantment_industry::EXPERIENCE_FLUID {
+        if resource.amount <= 0 {
+            return 0;
+        }
+        if !simulate {
+            crate::entity::experience_orb::ExperienceOrbEntity::spawn(
+                world,
+                pos.to_centered_f64(),
+                resource.amount as u32,
+            );
+        }
+        return resource.amount;
+    }
     let Some(place_state) = source_block_state_for(&resource.id) else {
         return 0;
     };

@@ -48,10 +48,11 @@ const fn max_length(radius: i32) -> i32 {
     radius * 3
 }
 
-/// `ItemVaultBlock.isVault`.
+/// `ItemVaultBlock.isVault` (including Design n' Decor's dyed containers).
 #[must_use]
 pub fn is_vault(state: BlockStateId) -> bool {
-    Block::from_state_id(state).name == ITEM_VAULT
+    let name = Block::from_state_id(state).name;
+    name == ITEM_VAULT || crate::mods::dndecor::is_container(name)
 }
 
 /// `ItemVaultBlock.getVaultBlockAxis`.
@@ -120,6 +121,7 @@ impl Default for MultiState {
 
 /// Create's `ItemVaultBlockEntity`.
 pub struct ItemVaultBlockEntity {
+    kind: &'static str,
     position: BlockPos,
     inventory: Mutex<Vec<ItemStack>>,
     multi: Mutex<MultiState>,
@@ -130,7 +132,13 @@ pub struct ItemVaultBlockEntity {
 impl ItemVaultBlockEntity {
     #[must_use]
     pub fn new(position: BlockPos) -> Self {
+        Self::new_with_kind(ITEM_VAULT, position)
+    }
+
+    #[must_use]
+    pub fn new_with_kind(kind: &'static str, position: BlockPos) -> Self {
         Self {
+            kind,
             position,
             inventory: Mutex::new(vec![ItemStack::EMPTY.clone(); VAULT_CAPACITY]),
             multi: Mutex::new(MultiState {
@@ -144,7 +152,12 @@ impl ItemVaultBlockEntity {
 
     #[must_use]
     pub fn read(nbt: &NbtCompound, position: BlockPos) -> Self {
-        let vault = Self::new(position);
+        Self::read_with_kind(ITEM_VAULT, nbt, position)
+    }
+
+    #[must_use]
+    pub fn read_with_kind(kind: &'static str, nbt: &NbtCompound, position: BlockPos) -> Self {
+        let vault = Self::new_with_kind(kind, position);
         let controller = read_block_pos(nbt, "Controller").filter(|c| *c != position);
         let is_controller = controller.is_none();
         let radius = if is_controller {
@@ -535,7 +548,7 @@ impl BlockEntity for ItemVaultBlockEntity {
     }
 
     fn resource_location(&self) -> &'static str {
-        ITEM_VAULT
+        self.kind
     }
 
     fn get_position(&self) -> BlockPos {
@@ -632,6 +645,7 @@ fn form_multi(world: &Arc<World>, start_pos: BlockPos) {
     let Some(main_axis) = start_vault.axis(world) else {
         return;
     };
+    let start_block_id = world.get_block(&start_pos).id;
     let min_y = start_pos.0.y - MAX_WIDTH;
     let mut frontier = VecDeque::new();
     frontier.push_back(start_pos);
@@ -657,7 +671,8 @@ fn form_multi(world: &Arc<World>, start_pos: BlockPos) {
             if next.0.y <= min_y || visited.contains(&next) {
                 continue;
             }
-            if let Some(next_vault) = vault_at(world, &next)
+            if world.get_block(&next).id == start_block_id
+                && let Some(next_vault) = vault_at(world, &next)
                 && next_vault.axis(world) == Some(main_axis)
             {
                 frontier.push_back(next);
@@ -722,6 +737,7 @@ fn try_form_multi_of_width(
         return 0;
     };
     let origin = be.position;
+    let origin_block_id = world.get_block(&origin).id;
     let limit = max_length(width);
     let mut amount = 0;
     let mut height = 0;
@@ -730,6 +746,9 @@ fn try_form_multi_of_width(
         for x_off in 0..width {
             for z_off in 0..width {
                 let pos = vault_member_pos(origin, axis, y_off, x_off, z_off);
+                if world.get_block(&pos).id != origin_block_id {
+                    break 'search;
+                }
                 let Some(part) = vault_at(world, &pos) else {
                     break 'search;
                 };

@@ -881,7 +881,9 @@ fn apply_multiblock_shapes(world: &Arc<World>, origin: BlockPos, w: i32, h: i32,
 /// kindled/fading burner, `Some(0)` for passive heaters, `None` for unheated.
 fn boiler_heat_at(world: &World, pos: &BlockPos) -> Option<i32> {
     let (block, state) = world.get_block_and_state(pos);
-    if block.name == burner::BLAZE_BURNER {
+    if block.name == burner::BLAZE_BURNER
+        || block.name == crate::mods::createaddition::LIQUID_BLAZE_BURNER
+    {
         return match burner::heat_level(state.id) {
             Some(HeatLevel::Seething) => Some(2),
             Some(HeatLevel::Kindled | HeatLevel::Fading) => Some(1),

@@ -105,6 +105,11 @@ pub fn canonical_fluid(id: &str) -> &str {
         "minecraft:flowing_lava" | "lava" => "minecraft:lava",
         "create:flowing_honey" => "create:honey",
         "create:flowing_chocolate" => "create:chocolate",
+        "create_enchantment_industry:flowing_experience" => {
+            "create_enchantment_industry:experience"
+        }
+        "createaddition:flowing_seed_oil" => "createaddition:seed_oil",
+        "createaddition:flowing_bioethanol" => "createaddition:bioethanol",
         "create:flowing_tea" => "create:tea",
         "create:flowing_potion" => "create:potion",
         "minecraft:flowing_milk" => "minecraft:milk",
@@ -176,6 +181,16 @@ impl FluidTank {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone()
+    }
+
+    #[must_use]
+    pub fn amount(&self) -> i32 {
+        self.fluid().amount
+    }
+
+    #[must_use]
+    pub fn space(&self) -> i32 {
+        (self.capacity() - self.amount()).max(0)
     }
 
     pub fn set_fluid(&self, stack: &FluidStack) {
@@ -408,6 +423,79 @@ pub fn fluid_handler_at(
     {
         return Some(pfi.fluid_handler(world));
     }
+    addon_fluid_handler_at(world, pos, side, &be)
+}
+
+fn addon_fluid_handler_at(
+    world: &Arc<World>,
+    pos: &BlockPos,
+    side: Option<BlockDirection>,
+    be: &Arc<dyn crate::block::entities::BlockEntity>,
+) -> Option<Arc<dyn FluidHandler>> {
+    if let Some(gd) = crate::mods::create::logistics::inventory::downcast_block_entity::<
+        crate::mods::create_enchantment_industry::grindstone::GrindstoneDrainBlockEntity,
+    >(be)
+    {
+        let back = crate::mods::simulated::directional_axis::facing(world.get_block_state_id(pos))
+            .map(|d| d.opposite());
+        if side.is_none() || side == back {
+            return Some(gd.fluid_handler(world));
+        }
+        return None;
+    }
+    if let Some(printer) = crate::mods::create::logistics::inventory::downcast_block_entity::<
+        crate::mods::create_enchantment_industry::printer::PrinterBlockEntity,
+    >(be)
+    {
+        if side == Some(BlockDirection::Down) {
+            return None;
+        }
+        return Some(printer.fluid_handler(world));
+    }
+    if let Some(lantern) = crate::mods::create::logistics::inventory::downcast_block_entity::<
+        crate::mods::create_enchantment_industry::experience::ExperienceLanternBlockEntity,
+    >(be)
+    {
+        let back = crate::mods::simulated::directional_axis::facing(world.get_block_state_id(pos))
+            .map(|d| d.opposite());
+        if side.is_none() || side == back {
+            return Some(lantern.fluid_handler(world));
+        }
+        return None;
+    }
+    if let Some(enc) = crate::mods::create::logistics::inventory::downcast_block_entity::<
+        crate::mods::create_enchantment_industry::blaze::BlazeEnchanterBlockEntity,
+    >(be)
+    {
+        if side.is_none() || side == Some(BlockDirection::Down) {
+            return Some(enc.fluid_handler(world));
+        }
+        return None;
+    }
+    if let Some(forger) = crate::mods::create::logistics::inventory::downcast_block_entity::<
+        crate::mods::create_enchantment_industry::blaze::BlazeForgerBlockEntity,
+    >(be)
+    {
+        if side.is_none() || side == Some(BlockDirection::Down) {
+            return Some(forger.fluid_handler(world));
+        }
+        return None;
+    }
+    if let Some(classic) = crate::mods::create::logistics::inventory::downcast_block_entity::<
+        crate::mods::create_enchantment_industry::blaze::ClassicBlazeEnchanterBlockEntity,
+    >(be)
+    {
+        if side.is_none() || side == Some(BlockDirection::Down) {
+            return Some(classic.fluid_handler(world));
+        }
+        return None;
+    }
+    if let Some(lbb) = crate::mods::create::logistics::inventory::downcast_block_entity::<
+        crate::mods::createaddition::machines::LiquidBlazeBurnerBlockEntity,
+    >(be)
+    {
+        return Some(lbb.fluid_handler(world));
+    }
     None
 }
 
@@ -419,9 +507,23 @@ pub fn has_fluid_handler_at(world: &World, pos: &BlockPos, side: BlockDirection)
         tank::FLUID_TANK
         | tank::CREATIVE_FLUID_TANK
         | "create:basin"
-        | crate::mods::create::contraption::psi::PORTABLE_FLUID_INTERFACE => true,
+        | crate::mods::create::contraption::psi::PORTABLE_FLUID_INTERFACE
+        | crate::mods::createaddition::LIQUID_BLAZE_BURNER => true,
         processing::ITEM_DRAIN => side != BlockDirection::Up,
-        processing::SPOUT => side != BlockDirection::Down,
+        processing::SPOUT | crate::mods::create_enchantment_industry::PRINTER => {
+            side != BlockDirection::Down
+        }
+        crate::mods::create_enchantment_industry::BLAZE_ENCHANTER
+        | crate::mods::create_enchantment_industry::BLAZE_FORGER
+        | crate::mods::create_enchantment_industry::CLASSIC_BLAZE_ENCHANTER => {
+            side == BlockDirection::Down
+        }
+        crate::mods::create_enchantment_industry::GRINDSTONE_DRAIN
+        | crate::mods::create_enchantment_industry::EXPERIENCE_LANTERN => {
+            crate::mods::simulated::directional_axis::facing(world.get_block_state_id(pos))
+                .map(|d| d.opposite())
+                == Some(side)
+        }
         hose_pulley::HOSE_PULLEY => {
             hose_pulley::pipe_side_of(world.get_block_state_id(pos)) == Some(side)
         }
@@ -458,6 +560,11 @@ pub fn fluid_from_item(stack: &ItemStack) -> Option<(FluidStack, ItemStack)> {
         "milk_bucket" | "minecraft:milk_bucket" => ("minecraft:milk", 1000, &Item::BUCKET),
         "create:honey_bucket" => ("create:honey", 1000, &Item::BUCKET),
         "create:chocolate_bucket" => ("create:chocolate", 1000, &Item::BUCKET),
+        "create_enchantment_industry:experience_bucket" => {
+            ("create_enchantment_industry:experience", 1000, &Item::BUCKET)
+        }
+        "createaddition:seed_oil_bucket" => ("createaddition:seed_oil", 1000, &Item::BUCKET),
+        "createaddition:bioethanol_bucket" => ("createaddition:bioethanol", 1000, &Item::BUCKET),
         "potion" | "minecraft:potion" => ("minecraft:water", 250, &Item::GLASS_BOTTLE),
         _ => return None,
     };
@@ -498,6 +605,13 @@ pub fn fill_item_with_fluid(item: &ItemStack, available: &FluidStack) -> Option<
             "minecraft:milk" => Some(&Item::MILK_BUCKET),
             "create:honey" => Item::from_registry_key("create:honey_bucket"),
             "create:chocolate" => Item::from_registry_key("create:chocolate_bucket"),
+            "create_enchantment_industry:experience" => {
+                Item::from_registry_key("create_enchantment_industry:experience_bucket")
+            }
+            "createaddition:seed_oil" => Item::from_registry_key("createaddition:seed_oil_bucket"),
+            "createaddition:bioethanol" => {
+                Item::from_registry_key("createaddition:bioethanol_bucket")
+            }
             _ => None,
         };
         if let Some(bucket_item) = bucket {

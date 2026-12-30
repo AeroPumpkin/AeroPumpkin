@@ -579,6 +579,46 @@ pub fn of(entity: &Arc<dyn BlockEntity>) -> Option<&dyn KineticEntity> {
     if let Some(clock) = any.downcast_ref::<machines::cuckoo::CuckooClockBlockEntity>() {
         return Some(clock);
     }
+    // Create: Enchantment Industry kinetic blocks.
+    if let Some(drain) = any
+        .downcast_ref::<crate::mods::create_enchantment_industry::grindstone::GrindstoneDrainBlockEntity>()
+    {
+        return Some(drain);
+    }
+    // Create Crafts & Additions kinetic blocks.
+    if let Some(alt) = any.downcast_ref::<crate::mods::createaddition::kinetics::AlternatorBlockEntity>() {
+        return Some(alt);
+    }
+    if let Some(motor) =
+        any.downcast_ref::<crate::mods::createaddition::kinetics::ElectricMotorBlockEntity>()
+    {
+        return Some(motor);
+    }
+    if let Some(servo) =
+        any.downcast_ref::<crate::mods::createaddition::kinetics::ServoMotorBlockEntity>()
+    {
+        return Some(servo);
+    }
+    if let Some(rotor) =
+        any.downcast_ref::<crate::mods::createaddition::kinetics::RotorBlockEntity>()
+    {
+        return Some(rotor);
+    }
+    if let Some(mt) =
+        any.downcast_ref::<crate::mods::createaddition::kinetics::MotorTerminalBlockEntity>()
+    {
+        return Some(mt);
+    }
+    if let Some(gt) =
+        any.downcast_ref::<crate::mods::createaddition::kinetics::GeneratorTerminalBlockEntity>()
+    {
+        return Some(gt);
+    }
+    if let Some(rm) =
+        any.downcast_ref::<crate::mods::createaddition::kinetics::RollingMillBlockEntity>()
+    {
+        return Some(rm);
+    }
     any.downcast_ref::<blocks::CreativeMotorBlockEntity>()
         .map(|motor| motor as &dyn KineticEntity)
 }

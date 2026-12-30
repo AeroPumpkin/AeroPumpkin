@@ -514,7 +514,7 @@ impl Search<'_> {
         state: &BlockState,
     ) -> Result<bool, String> {
         let facing = facing_of(state.id);
-        if block.name == "create:belt" {
+        if block.name == "create:belt" || block.name == crate::mods::dndecor::BELT {
             // `moveBelt`: the segments either way along the belt.
             for forward in [true, false] {
                 if let Some(next) = belt::next_segment_position(self.world, pos, forward) {
@@ -566,7 +566,7 @@ impl Search<'_> {
             };
             self.queue(pos.offset(towards.to_offset()).0);
         }
-        if mods::block_has_tag(block, "create:seats") {
+        if crate::mods::create::contraption::seat::is_any_seat_block(block) {
             // `moveSeat`.
             self.gathered.seats.push(pos.0);
         }

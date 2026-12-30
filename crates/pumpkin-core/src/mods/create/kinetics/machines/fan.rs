@@ -748,7 +748,7 @@ pub(in crate::mods::create) fn max_distance_for(speed: f32) -> f32 {
 }
 
 /// `KineticBlockEntity.convertToDirection`.
-const fn convert_to_direction(speed: f32, direction: BlockDirection) -> f32 {
+pub(in crate::mods) const fn convert_to_direction(speed: f32, direction: BlockDirection) -> f32 {
     match direction {
         BlockDirection::East | BlockDirection::Up | BlockDirection::South => speed,
         BlockDirection::West | BlockDirection::Down | BlockDirection::North => -speed,

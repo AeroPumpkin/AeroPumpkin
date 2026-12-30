@@ -107,6 +107,29 @@ pub fn rotation(block: &Block, state: BlockStateId) -> Option<Rotation> {
             cog: Cog::None,
         });
     }
+    if crate::mods::dndecor::is_small_cogwheel(block.name) {
+        return axis_prop(state).map(|axis| Rotation {
+            axis,
+            shafts: Shafts::AlongAxis,
+            cog: Cog::Small,
+        });
+    }
+    if crate::mods::dndecor::is_large_cogwheel(block.name) {
+        return axis_prop(state).map(|axis| Rotation {
+            axis,
+            shafts: Shafts::AlongAxis,
+            cog: Cog::Large,
+        });
+    }
+    if crate::mods::dndecor::is_flywheel(block.name)
+        || crate::mods::dndecor::is_crushing_wheel(block.name)
+    {
+        return axis_prop(state).map(|axis| Rotation {
+            axis,
+            shafts: Shafts::AlongAxis,
+            cog: Cog::None,
+        });
+    }
     let (shafts, cog) = match block.name {
         "create:shaft"
         | "create:powered_shaft"
@@ -127,7 +150,13 @@ pub fn rotation(block: &Block, state: BlockStateId) -> Option<Rotation> {
         // Simulated's `AugerShaftBlock`, a `RotatedPillarKineticBlock`.
         | "simulated:auger_shaft"
         // Its `AnalogTransmissionBlock`, whose cogwheel is the second cell.
-        | "simulated:analog_transmission" => (Shafts::AlongAxis, Cog::None),
+        | "simulated:analog_transmission"
+        // Create: Enchantment Industry's `MechanicalGrindstoneBlock`.
+        | "create_enchantment_industry:mechanical_grindstone"
+        // Create Crafts & Additions' rotor & terminals (`RotatedPillarKineticBlock`).
+        | "createaddition:rotor"
+        | "createaddition:motor_terminal"
+        | "createaddition:generator_terminal" => (Shafts::AlongAxis, Cog::None),
         // The `AugerCogBlock` on it is a small cogwheel.
         "create:cogwheel" | "simulated:auger_cog" => (Shafts::AlongAxis, Cog::Small),
         "create:large_cogwheel" => (Shafts::AlongAxis, Cog::Large),
@@ -159,12 +188,15 @@ fn rotation_of_state(block: &Block, state: BlockStateId) -> Option<Rotation> {
         n => n,
     };
     Some(match name {
-        "create:creative_motor" => plain(facing?.to_axis(), Shafts::Towards),
+        "create:creative_motor"
+        | "createaddition:electric_motor"
+        | "createaddition:servo_motor" => plain(facing?.to_axis(), Shafts::Towards),
         // `WaterWheelBlock`, `MechanicalPressBlock` and `GantryShaftBlock`:
         // shafts on both faces of the way they face.
-        "create:water_wheel" | "create:mechanical_press" | "create:gantry_shaft" => {
-            plain(facing?.to_axis(), Shafts::AlongAxis)
-        }
+        "create:water_wheel"
+        | "create:mechanical_press"
+        | "create:gantry_shaft"
+        | "createaddition:rolling_mill" => plain(facing?.to_axis(), Shafts::AlongAxis),
         // The drill, the hand crank and the valve handles, and `BearingBlock`:
         // a shaft on the face they look away from.
         "create:mechanical_drill"
@@ -176,7 +208,8 @@ fn rotation_of_state(block: &Block, state: BlockStateId) -> Option<Rotation> {
         | "create:windmill_bearing"
         | "create:clockwork_bearing"
         | "aeronautics:propeller_bearing"
-        | "aeronautics:gyroscopic_propeller_bearing" => plain(facing?.to_axis(), Shafts::Behind),
+        | "aeronautics:gyroscopic_propeller_bearing"
+        | "createaddition:alternator" => plain(facing?.to_axis(), Shafts::Behind),
         "create:mechanical_saw" => return saw_rotation(state),
         // `ElevatorPulleyBlock` and `EjectorBlock`: turn about the axis across
         // their horizontal facing, with shafts both ways.
@@ -205,10 +238,12 @@ fn rotation_of_state(block: &Block, state: BlockStateId) -> Option<Rotation> {
                 Shafts::Down
             },
         ),
-        "create:belt" => plain(super::belt::axis(state), Shafts::Belt),
+        "create:belt" | "dndecor:belt" => plain(super::belt::axis(state), Shafts::Belt),
         // Simulated's `PortableEngineBlock`, a `HorizontalKineticBlock`: a
         // shaft on the face it looks at.
-        name if crate::mods::simulated::portable_engine::is_engine(name) => {
+        name if crate::mods::simulated::portable_engine::is_engine(name)
+            || name == crate::mods::create_enchantment_industry::GRINDSTONE_DRAIN =>
+        {
             plain(facing?.to_axis(), Shafts::Towards)
         }
         // `TurntableBlock`: about Y, turned from below.
@@ -230,11 +265,13 @@ fn rotation_of_state(block: &Block, state: BlockStateId) -> Option<Rotation> {
             cog: Cog::Small,
         },
         // `MillstoneBlock`: about Y, shaft below and small cogwheel around it.
-        "create:millstone" => Rotation {
-            axis: Axis::Y,
-            shafts: Shafts::Down,
-            cog: Cog::Small,
-        },
+        name if name == "create:millstone" || crate::mods::dndecor::is_millstone(name) => {
+            Rotation {
+                axis: Axis::Y,
+                shafts: Shafts::Down,
+                cog: Cog::Small,
+            }
+        }
         // `ChainConveyorBlock`: about Y, shafts up and down plus chain links.
         "create:chain_conveyor" => plain(Axis::Y, Shafts::AlongAxis),
         // `SequencedGearshiftBlock`: upright where it stands so, else about
@@ -249,7 +286,11 @@ fn rotation_of_state(block: &Block, state: BlockStateId) -> Option<Rotation> {
         ),
         // `MechanicalCrafterBlock`, `PumpBlock` and `FlapDisplayBlock`: driven
         // through their small cogwheel along facing (no shaft on the facing ends).
-        "create:mechanical_crafter" | "create:mechanical_pump" | "create:display_board" => {
+        name if matches!(
+            name,
+            "create:mechanical_crafter" | "create:mechanical_pump" | "create:display_board"
+        ) || crate::mods::dndecor::is_display_board(name) =>
+        {
             Rotation {
                 axis: facing?.to_axis(),
                 shafts: Shafts::None,

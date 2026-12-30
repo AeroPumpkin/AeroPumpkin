@@ -364,6 +364,20 @@ pub struct KineticBlockEntity {
 }
 
 impl KineticBlockEntity {
+    #[must_use]
+    pub(in crate::mods) fn simple(kind: &'static str, position: BlockPos) -> Self {
+        Self::new(kind, position, Relay::Plain)
+    }
+
+    #[must_use]
+    pub(in crate::mods) fn read_simple(
+        kind: &'static str,
+        nbt: &NbtCompound,
+        position: BlockPos,
+    ) -> Self {
+        Self::read(kind, nbt, position, Relay::Plain)
+    }
+
     fn new(kind: &'static str, position: BlockPos, relay: Relay) -> Self {
         Self {
             kind,
@@ -1036,7 +1050,10 @@ fn cog_on(args: &OnPlaceArgs<'_>) -> BlockStateId {
         let (block, state) = args.world.get_block_and_state(&against);
         let (below_block, below_state) = args.world.get_block_and_state(&args.position.down());
         let controller_below = rotation(below_block, below_state.id)
-            .filter(|_| args.block.name == "create:large_cogwheel")
+            .filter(|_| {
+                args.block.name == "create:large_cogwheel"
+                    || crate::mods::dndecor::is_large_cogwheel(args.block.name)
+            })
             .filter(|_| below_block.name == "create:rotation_speed_controller");
         controller_below
             .map(|below| {
@@ -1100,7 +1117,12 @@ pub struct CogWheelBlock;
 
 impl BlockMetadata for CogWheelBlock {
     fn ids() -> Box<[BlockId]> {
-        crate::mods::ported_blocks("create", &["create:cogwheel"])
+        let mut ids = crate::mods::ported_blocks("create", &["create:cogwheel"]).into_vec();
+        ids.extend(crate::mods::ported_blocks_matching(
+            "dndecor",
+            crate::mods::dndecor::is_small_cogwheel,
+        ));
+        ids.into_boxed_slice()
     }
 }
 
@@ -1132,7 +1154,12 @@ pub struct LargeCogWheelBlock;
 
 impl BlockMetadata for LargeCogWheelBlock {
     fn ids() -> Box<[BlockId]> {
-        crate::mods::ported_blocks("create", &["create:large_cogwheel"])
+        let mut ids = crate::mods::ported_blocks("create", &["create:large_cogwheel"]).into_vec();
+        ids.extend(crate::mods::ported_blocks_matching(
+            "dndecor",
+            crate::mods::dndecor::is_large_cogwheel,
+        ));
+        ids.into_boxed_slice()
     }
 }
 

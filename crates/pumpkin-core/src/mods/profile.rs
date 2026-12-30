@@ -2014,8 +2014,16 @@ fn processing(dump: &Dump, items: &Items) -> Result<Vec<ProcessingRecipe>, Strin
     for entry in &dump.recipes {
         if !matches!(
             entry.serializer.as_str(),
-            "create:filling" | "create:emptying"
+            "create:filling"
+                | "create:emptying"
+                | "createaddition:rolling"
+                | "createaddition:charging"
+                | "createaddition:liquid_burning"
+                | "create_enchantment_industry:grinding"
         ) {
+            continue;
+        }
+        if recipes.iter().any(|r| r.id == entry.id.as_str()) {
             continue;
         }
         let Some(raw) = entry.bytes.as_deref().and_then(|b64| {
@@ -2160,6 +2168,18 @@ fn read_fluid_ingredient(
                     "c:honey" => &["create:honey", "create:flowing_honey"],
                     "c:chocolate" => &["create:chocolate", "create:flowing_chocolate"],
                     "c:milk" => &["minecraft:milk", "minecraft:flowing_milk"],
+                    "c:experience" => &[
+                        "create_enchantment_industry:experience",
+                        "create_enchantment_industry:flowing_experience",
+                    ],
+                    "c:plantoil" => &[
+                        "createaddition:seed_oil",
+                        "createaddition:flowing_seed_oil",
+                    ],
+                    "c:biofuel" => &[
+                        "createaddition:bioethanol",
+                        "createaddition:flowing_bioethanol",
+                    ],
                     _ => &[],
                 };
                 Some(
@@ -2379,8 +2399,28 @@ fn decode_full_processing(
         results.push((ItemStack::new(count, item_by_id(item_id)?), chance));
     }
     let fluid_results = read_fluid_results(bytes, &mut at, fluid_names)?;
-    let time = read_varint(bytes, &mut at)?;
-    let heat = heat_condition(u8::try_from(read_varint(bytes, &mut at)?).unwrap_or(0));
+    let mut time = read_varint(bytes, &mut at)?;
+    let mut heat = heat_condition(u8::try_from(read_varint(bytes, &mut at)?).unwrap_or(0));
+    if kind == "createaddition:charging"
+        && let Some(energy_bytes) = bytes.get(at..at + 4)
+        && let Ok(arr) = <[u8; 4]>::try_from(energy_bytes)
+    {
+        let energy = i32::from_be_bytes(arr);
+        if energy > 0 {
+            time = energy as u32;
+        }
+    } else if kind == "createaddition:liquid_burning"
+        && let Some(burn_bytes) = bytes.get(at..at + 4)
+        && let Ok(arr) = <[u8; 4]>::try_from(burn_bytes)
+    {
+        let burn_time = i32::from_be_bytes(arr);
+        if burn_time > 0 {
+            time = burn_time as u32;
+        }
+        if bytes.get(at + 4).copied() == Some(1) {
+            heat = HeatCondition::Superheated;
+        }
+    }
     let has_fluids = !fluid_ingredients.is_empty() || !fluid_results.is_empty();
     Some(ProcessingRecipe {
         id: leaked(id),

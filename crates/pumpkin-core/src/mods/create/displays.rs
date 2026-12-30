@@ -703,8 +703,13 @@ impl Default for FlapDisplayState {
     }
 }
 
+fn is_display_board(name: &str) -> bool {
+    name == DISPLAY_BOARD || crate::mods::dndecor::is_display_board(name)
+}
+
 /// Create's `FlapDisplayBlockEntity` (`create:flap_display`).
 pub struct FlapDisplayBlockEntity {
+    kind: &'static str,
     position: BlockPos,
     kinetic: KineticCell,
     state: Mutex<FlapDisplayState>,
@@ -713,7 +718,13 @@ pub struct FlapDisplayBlockEntity {
 impl FlapDisplayBlockEntity {
     #[must_use]
     pub fn new(position: BlockPos) -> Self {
+        Self::new_with_kind(FLAP_DISPLAY_BE, position)
+    }
+
+    #[must_use]
+    pub fn new_with_kind(kind: &'static str, position: BlockPos) -> Self {
         Self {
+            kind,
             position,
             kinetic: Mutex::new(KineticData::default()),
             state: Mutex::new(FlapDisplayState::default()),
@@ -722,7 +733,12 @@ impl FlapDisplayBlockEntity {
 
     #[must_use]
     pub fn read(nbt: &NbtCompound, position: BlockPos) -> Self {
-        let be = Self::new(position);
+        Self::read_with_kind(FLAP_DISPLAY_BE, nbt, position)
+    }
+
+    #[must_use]
+    pub fn read_with_kind(kind: &'static str, nbt: &NbtCompound, position: BlockPos) -> Self {
+        let be = Self::new_with_kind(kind, position);
         *be.kinetic
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = kinetics::read_nbt(nbt);
@@ -793,7 +809,7 @@ impl FlapDisplayBlockEntity {
         for _ in 0..MAX_BOARD_SIZE {
             let up = cursor.up();
             let (ub, us) = world.get_block_and_state(&up);
-            if ub.name == DISPLAY_BOARD && facing_of(us.id) == Some(facing) && flag(us.id, "down") {
+            if is_display_board(ub.name) && facing_of(us.id) == Some(facing) && flag(us.id, "down") {
                 cursor = up;
             } else {
                 break;
@@ -802,7 +818,7 @@ impl FlapDisplayBlockEntity {
         for _ in 0..MAX_BOARD_SIZE {
             let l = cursor.offset(left.to_offset());
             let (lb, ls) = world.get_block_and_state(&l);
-            if lb.name == DISPLAY_BOARD && facing_of(ls.id) == Some(facing) && !flag(ls.id, "up") {
+            if is_display_board(lb.name) && facing_of(ls.id) == Some(facing) && !flag(ls.id, "up") {
                 cursor = l;
             } else {
                 break;
@@ -821,7 +837,7 @@ impl FlapDisplayBlockEntity {
         let right = left.opposite();
         let left_pos = self.position.offset(left.to_offset());
         let is_ctrl = !flag(state, "up")
-            && (world.get_block(&left_pos).name != DISPLAY_BOARD
+            && (!is_display_board(world.get_block(&left_pos).name)
                 || world.get_block_state_id(&left_pos) != state);
 
         let (x_size, y_size) = if is_ctrl {
@@ -829,7 +845,7 @@ impl FlapDisplayBlockEntity {
             let mut cur = self.position;
             while x < MAX_BOARD_SIZE {
                 let next = cur.offset(right.to_offset());
-                if world.get_block(&next).name == DISPLAY_BOARD
+                if is_display_board(world.get_block(&next).name)
                     && facing_of(world.get_block_state_id(&next)) == Some(facing)
                 {
                     x += 1;
@@ -842,7 +858,7 @@ impl FlapDisplayBlockEntity {
             let mut cur = self.position;
             while y < MAX_BOARD_SIZE && flag(world.get_block_state_id(&cur), "down") {
                 let below = cur.down();
-                if world.get_block(&below).name == DISPLAY_BOARD
+                if is_display_board(world.get_block(&below).name)
                     && facing_of(world.get_block_state_id(&below)) == Some(facing)
                 {
                     y += 1;
@@ -968,7 +984,7 @@ impl KineticEntity for FlapDisplayBlockEntity {
 
 impl BlockEntity for FlapDisplayBlockEntity {
     fn resource_location(&self) -> &'static str {
-        FLAP_DISPLAY_BE
+        self.kind
     }
 
     fn get_position(&self) -> BlockPos {
@@ -1051,7 +1067,7 @@ pub fn flap_display_at(world: &World, pos: &BlockPos) -> Option<Arc<FlapDisplayB
 /// Updates `up`/`down` vertical connections across the horizontal row containing `pos`.
 fn update_board_row(world: &Arc<World>, pos: BlockPos) {
     let (block, state) = world.get_block_and_state(&pos);
-    if block.name != DISPLAY_BOARD {
+    if !is_display_board(block.name) {
         return;
     }
     let Some(facing) = facing_of(state.id) else {
@@ -1064,7 +1080,7 @@ fn update_board_row(world: &Arc<World>, pos: BlockPos) {
         let mut cur = pos;
         for _ in 0..MAX_BOARD_SIZE {
             let next = cur.offset(dir.to_offset());
-            if world.get_block(&next).name == DISPLAY_BOARD
+            if is_display_board(world.get_block(&next).name)
                 && facing_of(world.get_block_state_id(&next)) == Some(facing)
             {
                 row.push(next);
@@ -1076,12 +1092,12 @@ fn update_board_row(world: &Arc<World>, pos: BlockPos) {
     }
     let all_up = row.iter().all(|p| {
         let u = p.up();
-        world.get_block(&u).name == DISPLAY_BOARD
+        is_display_board(world.get_block(&u).name)
             && facing_of(world.get_block_state_id(&u)) == Some(facing)
     });
     let all_down = row.iter().all(|p| {
         let d = p.down();
-        world.get_block(&d).name == DISPLAY_BOARD
+        is_display_board(world.get_block(&d).name)
             && facing_of(world.get_block_state_id(&d)) == Some(facing)
     });
     for p in row {
@@ -1105,7 +1121,12 @@ pub struct FlapDisplayBlock;
 
 impl BlockMetadata for FlapDisplayBlock {
     fn ids() -> Box<[BlockId]> {
-        crate::mods::ported_blocks("create", &[DISPLAY_BOARD])
+        let mut ids = crate::mods::ported_blocks("create", &[DISPLAY_BOARD]).into_vec();
+        ids.extend(crate::mods::ported_blocks_matching(
+            "dndecor",
+            crate::mods::dndecor::is_display_board,
+        ));
+        ids.into_boxed_slice()
     }
 }
 

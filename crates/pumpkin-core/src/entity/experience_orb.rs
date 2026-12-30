@@ -20,7 +20,7 @@ use super::{Entity, EntityBase, living::LivingEntity, player::Player};
 
 pub struct ExperienceOrbEntity {
     entity: Entity,
-    amount: u32,
+    pub(crate) amount: AtomicU32,
     orb_age: AtomicU32,
 }
 
@@ -29,7 +29,7 @@ impl ExperienceOrbEntity {
         entity.yaw.store(rand::random::<f32>() * 360.0);
         Self {
             entity,
-            amount,
+            amount: AtomicU32::new(amount),
             orb_age: AtomicU32::new(0),
         }
     }
@@ -145,7 +145,7 @@ impl EntityBase for ExperienceOrbEntity {
             if can_pickup {
                 player.living_entity.pickup(&self.entity, 1);
                 self.entity.remove();
-                let amount = self.amount as i32;
+                let amount = self.amount.load(Ordering::Relaxed) as i32;
                 let remaining = player.apply_mending_from_xp(amount);
                 if remaining > 0 {
                     player.add_experience_points(remaining);

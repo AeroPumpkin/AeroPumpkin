@@ -41,6 +41,7 @@ const NO_RECIPE_TIMER: i32 = 100;
 /// Create's `MillstoneBlockEntity`: one input, nine output slots, and a
 /// timer that runs down by how fast the millstone turns.
 pub struct MillstoneBlockEntity {
+    kind: &'static str,
     position: BlockPos,
     kinetic: KineticCell,
     input: SlotBuffer,
@@ -52,7 +53,13 @@ pub struct MillstoneBlockEntity {
 impl MillstoneBlockEntity {
     #[must_use]
     pub fn new(position: BlockPos) -> Self {
+        Self::new_with_kind(MILLSTONE, position)
+    }
+
+    #[must_use]
+    pub fn new_with_kind(kind: &'static str, position: BlockPos) -> Self {
         Self {
+            kind,
             position,
             kinetic: Mutex::new(KineticData::default()),
             input: SlotBuffer::new(INPUT_SLOTS),
@@ -64,7 +71,12 @@ impl MillstoneBlockEntity {
 
     #[must_use]
     pub fn read(nbt: &NbtCompound, position: BlockPos) -> Self {
-        let millstone = Self::new(position);
+        Self::read_with_kind(MILLSTONE, nbt, position)
+    }
+
+    #[must_use]
+    pub fn read_with_kind(kind: &'static str, nbt: &NbtCompound, position: BlockPos) -> Self {
+        let millstone = Self::new_with_kind(kind, position);
         *millstone
             .kinetic
             .lock()
@@ -296,7 +308,7 @@ impl BlockEntity for MillstoneBlockEntity {
     }
 
     fn resource_location(&self) -> &'static str {
-        MILLSTONE
+        self.kind
     }
 
     fn get_position(&self) -> BlockPos {
@@ -342,7 +354,12 @@ pub struct MillstoneBlock;
 
 impl BlockMetadata for MillstoneBlock {
     fn ids() -> Box<[pumpkin_data::BlockId]> {
-        crate::mods::ported_blocks("create", &[MILLSTONE])
+        let mut ids = crate::mods::ported_blocks("create", &[MILLSTONE]).into_vec();
+        ids.extend(crate::mods::ported_blocks_matching(
+            "dndecor",
+            crate::mods::dndecor::is_millstone,
+        ));
+        ids.into_boxed_slice()
     }
 }
 

@@ -24,7 +24,7 @@ pub fn state(block: &Block, id: BlockStateId, axis: Axis, turns: u8) -> BlockSta
             chassis(block, id, axis, rotation, false)
         }
         "create:radial_chassis" => chassis(block, id, axis, rotation, true),
-        "create:belt" => belt(block, id, axis, rotation),
+        "create:belt" | "dndecor:belt" => belt(block, id, axis, rotation),
         // `DirectionalAxisKineticBlock.transform`.
         "create:mechanical_saw" => directional_axis(block, id, axis, rotation, true),
         "create:deployer"

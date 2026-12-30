@@ -7,7 +7,11 @@
 
 pub mod aeronautics;
 pub mod create;
+pub mod create_enchantment_industry;
+pub mod createaddition;
+pub mod dndecor;
 pub mod glue;
+pub mod interiors;
 pub mod offroad;
 pub mod packets;
 pub mod profile;
@@ -257,6 +261,10 @@ pub fn register_blocks(blocks: &mut crate::block::registry::BlockRegistry) {
     simulated::register_blocks(blocks);
     aeronautics::register_blocks(blocks);
     offroad::register_blocks(blocks);
+    interiors::register_blocks(blocks);
+    dndecor::register_blocks(blocks);
+    create_enchantment_industry::register_blocks(blocks);
+    createaddition::register_blocks(blocks);
     blocks.register(aeronautics::levitite::LevititeBlendBlock);
     blocks.register(sails::SailBlock);
     blocks.register(sails::SailFrameBlock);
@@ -269,6 +277,9 @@ pub fn register_items(items: &mut crate::item::registry::ItemRegistry) {
     create::register_items(items);
     simulated::register_items(items);
     aeronautics::levitite::register_items(items);
+    dndecor::register_items(items);
+    create_enchantment_industry::register_items(items);
+    createaddition::register_items(items);
 }
 
 /// Whether `stack` holds the item `name` (`namespace:path`) the profile
@@ -337,6 +348,21 @@ pub(crate) fn create_block_entity(
             .then(|| offroad::create_block_entity(kind, position))
             .flatten()
     })
+    .or_else(|| {
+        active("dndecor")
+            .then(|| dndecor::create_block_entity(kind, position))
+            .flatten()
+    })
+    .or_else(|| {
+        active("create_enchantment_industry")
+            .then(|| create_enchantment_industry::create_block_entity(kind, position))
+            .flatten()
+    })
+    .or_else(|| {
+        active("createaddition")
+            .then(|| createaddition::create_block_entity(kind, position))
+            .flatten()
+    })
 }
 
 /// The same from the NBT a chunk or a move kept of it.
@@ -361,6 +387,21 @@ pub(crate) fn block_entity_from_nbt(
     .or_else(|| {
         active("offroad")
             .then(|| offroad::block_entity_from_nbt(kind, nbt, position))
+            .flatten()
+    })
+    .or_else(|| {
+        active("dndecor")
+            .then(|| dndecor::block_entity_from_nbt(kind, nbt, position))
+            .flatten()
+    })
+    .or_else(|| {
+        active("create_enchantment_industry")
+            .then(|| create_enchantment_industry::block_entity_from_nbt(kind, nbt, position))
+            .flatten()
+    })
+    .or_else(|| {
+        active("createaddition")
+            .then(|| createaddition::block_entity_from_nbt(kind, nbt, position))
             .flatten()
     })
 }
@@ -389,6 +430,9 @@ pub(crate) fn entity_constructor(
         }),
         create::contraption::seat::SEAT if active("create") => Some(|entity| {
             create::contraption::seat::SeatEntity::from_entity(entity) as EntityBaseRef
+        }),
+        interiors::BIG_SEAT if active("interiors") => Some(|entity| {
+            interiors::BigSeatEntity::from_entity(entity) as EntityBaseRef
         }),
         create::trains::train::CARRIAGE_CONTRAPTION_ENTITY if active("create") => Some(|entity| {
             create::trains::train::CarriageContraptionEntity::from_entity(entity) as EntityBaseRef
@@ -462,6 +506,24 @@ pub fn ported_blocks(namespace: &str, names: &[&str]) -> Box<[BlockId]> {
         .iter()
         .filter_map(|name| Block::from_registry_key(name))
         .map(|block| block.id)
+        .collect()
+}
+
+/// The ids of all blocks in `namespace` matching `predicate`; none when the
+/// port is switched off.
+#[must_use]
+pub fn ported_blocks_matching(namespace: &str, predicate: impl Fn(&str) -> bool) -> Box<[BlockId]> {
+    if !active(namespace) {
+        return Vec::new().into_boxed_slice();
+    }
+    let start = BlockId::COUNT as usize;
+    let end = pumpkin_data::mods::block_count();
+    (start..end)
+        .filter_map(|raw| {
+            let id = BlockId::new(raw as u16)?;
+            let block = Block::from_id(id);
+            predicate(block.name).then_some(id)
+        })
         .collect()
 }
 

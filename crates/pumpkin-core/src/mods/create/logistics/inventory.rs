@@ -382,6 +382,36 @@ pub fn handler_at(world: &Arc<World>, position: &BlockPos) -> Option<Handler> {
     {
         return auger.item_handler(world);
     }
+    if let Some(gd) = downcast_block_entity::<
+        crate::mods::create_enchantment_industry::grindstone::GrindstoneDrainBlockEntity,
+    >(&entity)
+    {
+        return Some(gd);
+    }
+    if let Some(enc) = downcast_block_entity::<
+        crate::mods::create_enchantment_industry::blaze::BlazeEnchanterBlockEntity,
+    >(&entity)
+    {
+        return Some(enc);
+    }
+    if let Some(classic) = downcast_block_entity::<
+        crate::mods::create_enchantment_industry::blaze::ClassicBlazeEnchanterBlockEntity,
+    >(&entity)
+    {
+        return Some(classic);
+    }
+    if let Some(forger) = downcast_block_entity::<
+        crate::mods::create_enchantment_industry::blaze::BlazeForgerBlockEntity,
+    >(&entity)
+    {
+        return Some(forger);
+    }
+    if let Some(rm) = downcast_block_entity::<
+        crate::mods::createaddition::kinetics::RollingMillBlockEntity,
+    >(&entity)
+    {
+        return Some(rm);
+    }
     if let Some(double_chest) = double_chest_inventory(world, position, &entity) {
         return Some(Arc::new(Container(double_chest)) as Handler);
     }
@@ -464,6 +494,26 @@ pub fn has_handler_at(world: &World, position: &BlockPos) -> bool {
         || downcast_block_entity::<crate::mods::create::fluids::processing::ItemDrainBlockEntity>(&entity).is_some()
         || downcast_block_entity::<crate::mods::create::kinetics::crusher::CrushingWheelControllerBlockEntity>(&entity).is_some()
         || downcast_block_entity::<crate::mods::simulated::auger::AugerShaftBlockEntity>(&entity).is_some()
+        || downcast_block_entity::<
+            crate::mods::create_enchantment_industry::grindstone::GrindstoneDrainBlockEntity,
+        >(&entity)
+        .is_some()
+        || downcast_block_entity::<
+            crate::mods::create_enchantment_industry::blaze::BlazeEnchanterBlockEntity,
+        >(&entity)
+        .is_some()
+        || downcast_block_entity::<
+            crate::mods::create_enchantment_industry::blaze::ClassicBlazeEnchanterBlockEntity,
+        >(&entity)
+        .is_some()
+        || downcast_block_entity::<
+            crate::mods::create_enchantment_industry::blaze::BlazeForgerBlockEntity,
+        >(&entity)
+        .is_some()
+        || downcast_block_entity::<
+            crate::mods::createaddition::kinetics::RollingMillBlockEntity,
+        >(&entity)
+        .is_some()
         || entity.get_inventory().is_some()
 }
 
@@ -778,6 +828,22 @@ pub fn read_int_widened(nbt: &NbtCompound, key: &str) -> Option<i32> {
 
 /// The most slots a saved stack handler may say it has.
 const MAX_HANDLER_SLOTS: usize = 1024;
+
+/// Serializes a single `ItemStack` into a compound tag.
+#[must_use]
+pub fn write_stack(stack: &ItemStack) -> NbtCompound {
+    let mut item = NbtCompound::new();
+    if !stack.is_empty() {
+        stack.write_item_stack(&mut item);
+    }
+    item
+}
+
+/// Deserializes a single `ItemStack` from a compound tag.
+#[must_use]
+pub fn read_stack(nbt: &NbtCompound) -> ItemStack {
+    ItemStack::read_item_stack(nbt).unwrap_or_else(|| ItemStack::EMPTY.clone())
+}
 
 /// `ItemStackHandler.serializeNBT`: the size, and the non-empty stacks by slot.
 pub fn write_stacks(stacks: &[ItemStack], nbt: &mut NbtCompound) {

@@ -179,6 +179,9 @@ fn can_collide_with(entity: &Arc<dyn EntityBase>) -> bool {
     }
     !entity.cast_any().is::<GlueEntity>()
         && !entity.cast_any().is::<SeatEntity>()
+        && !entity
+            .cast_any()
+            .is::<crate::mods::interiors::BigSeatEntity>()
         && !is_projectile(other.entity_type)
 }
 

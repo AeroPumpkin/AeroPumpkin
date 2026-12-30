@@ -37,10 +37,10 @@ pub const SEAT: &str = "create:seat";
 /// sinks into it as far as the player sitting does.
 const SEAT_COLLISION_PLAYERS_HEIGHT: f64 = 3.0 / 16.0;
 /// `SeatBlock.updateEntityAfterFallOn`: how much of a fall a seat returns.
-const SEAT_BOUNCE: f64 = 0.66;
+pub(crate) const SEAT_BOUNCE: f64 = 0.66;
 
 /// The seat blocks' colours, `create:<colour>_seat`.
-const SEAT_COLOURS: [&str; 16] = [
+pub(crate) const SEAT_COLOURS: [&str; 16] = [
     "white",
     "orange",
     "magenta",
@@ -119,10 +119,7 @@ impl EntityBase for SeatEntity {
     /// it; a player's own client places them.
     fn tick(&self, _caller: &dyn EntityBase, _server: &Server) {
         let world = self.entity.world.load();
-        let block_present = mods::block_has_tag(
-            world.get_block(&self.entity.block_pos.load()),
-            "create:seats",
-        );
+        let block_present = is_any_seat_block(world.get_block(&self.entity.block_pos.load()));
         if !block_present && let Some(seat) = world.get_entity_by_id(self.entity.entity_id) {
             self.entity.eject_passengers(&seat);
         }
@@ -183,18 +180,24 @@ impl EntityBase for SeatEntity {
     fn write_custom_nbt(&self, _nbt: &mut NbtCompound) {}
 }
 
-/// Every seat entity in the block at `pos`, as `getEntitiesOfClass` finds
-/// them in the block's box.
-pub(super) fn seats_at(world: &World, pos: &BlockPos) -> Vec<Arc<dyn EntityBase>> {
+/// Whether `block` is a Create seat or a Create: Interiors seat/chair block.
+#[must_use]
+pub(crate) fn is_any_seat_block(block: &Block) -> bool {
+    mods::block_has_tag(block, "create:seats") || crate::mods::interiors::is_seat_block(block)
+}
+
+/// Every seat entity (`SeatEntity` or `BigSeatEntity`) in the block at `pos`.
+pub(crate) fn seats_at(world: &World, pos: &BlockPos) -> Vec<Arc<dyn EntityBase>> {
     world
         .entities
         .load()
         .iter()
         .filter(|entity| {
-            entity
-                .cast_any()
-                .downcast_ref::<SeatEntity>()
-                .is_some_and(|seat| seat.entity.block_pos.load() == *pos)
+            let is_seat = entity.cast_any().is::<SeatEntity>()
+                || entity
+                    .cast_any()
+                    .is::<crate::mods::interiors::BigSeatEntity>();
+            is_seat && entity.get_entity().block_pos.load() == *pos
         })
         .cloned()
         .collect()
@@ -221,21 +224,91 @@ pub(in crate::mods::create) fn rides_a_seat(entity: &Arc<dyn EntityBase>) -> boo
     while let Some(vehicle) = current.get_entity().get_vehicle() {
         current = vehicle;
     }
-    current.get_entity().entity_type.resource_name == SEAT
+    matches!(
+        current.get_entity().entity_type.resource_name,
+        SEAT | crate::mods::interiors::BIG_SEAT
+    )
 }
 
 /// `SeatBlock.sitDown`: the seat `passenger` rides, and them on it.
-pub(super) fn sit_down(world: &Arc<World>, pos: BlockPos, passenger: Arc<dyn EntityBase>) {
-    let Some(seat) = SeatEntity::spawn(world, pos) else {
+pub(crate) fn sit_down(world: &Arc<World>, pos: BlockPos, passenger: Arc<dyn EntityBase>) {
+    let seat: Arc<dyn EntityBase> = if crate::mods::interiors::is_big_chair(world.get_block(&pos)) {
+        if let Some(big) = crate::mods::interiors::BigSeatEntity::spawn(world, pos) {
+            big
+        } else if let Some(normal) = SeatEntity::spawn(world, pos) {
+            normal
+        } else {
+            return;
+        }
+    } else if let Some(normal) = SeatEntity::spawn(world, pos) {
+        normal
+    } else {
         return;
     };
-    let seat: Arc<dyn EntityBase> = seat;
     seat.get_entity().add_passenger(seat.clone(), passenger);
+}
+
+/// Shared right-click seating logic for Create seats and Create: Interiors chairs.
+pub(crate) fn interact_seat(
+    world: &Arc<World>,
+    position: &BlockPos,
+    player: &Arc<Player>,
+) -> BlockActionResult {
+    let player_entity: Arc<dyn EntityBase> = player.clone();
+    if let Some(seat) = seats_at(world, position).into_iter().next() {
+        let taken = seat
+            .get_entity()
+            .passengers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .any(|passenger| passenger.get_player().is_some());
+        if taken {
+            return BlockActionResult::PassToDefaultBlockAction;
+        }
+        seat.get_entity().eject_passengers(&seat);
+        seat.get_entity().add_passenger(seat.clone(), player_entity);
+    } else {
+        let sitter = leashed(world, player).unwrap_or(player_entity);
+        sit_down(world, *position, sitter);
+    }
+    BlockActionResult::Success
+}
+
+/// Shared `updateEntityAfterFallOn` handler for Create seats and directional seats.
+pub(crate) fn handle_seat_fall_on(entity: &dyn EntityBase) {
+    let base = entity.get_entity();
+    let pos = base.block_pos.load();
+    let world = base.world.load_full();
+    if entity.get_player().is_none()
+        && can_be_picked_up(entity)
+        && is_any_seat_block(world.get_block(&pos))
+        && seats_at(&world, &pos).is_empty()
+        && let Some(passenger) = world.get_entity_by_id(base.entity_id)
+    {
+        sit_down(&world, pos, passenger);
+    } else if base.is_sneaking() {
+        stop_vertical_movement_after_fall(entity);
+    } else {
+        let velocity = base.velocity.load();
+        if velocity.y < 0.0 {
+            let factor = if entity.get_living_entity().is_some() {
+                1.0
+            } else {
+                0.8
+            };
+            base.velocity.store(Vector3::new(
+                velocity.x,
+                -velocity.y * SEAT_BOUNCE * factor,
+                velocity.z,
+            ));
+        }
+    }
 }
 
 /// `SeatBlock.getLeashed`: a mob the player leads on a leash sits instead
 /// of the player.
-pub(super) fn leashed(world: &Arc<World>, player: &Arc<Player>) -> Option<Arc<dyn EntityBase>> {
+pub(crate) fn leashed(world: &Arc<World>, player: &Arc<Player>) -> Option<Arc<dyn EntityBase>> {
     let player_box = player
         .get_entity()
         .bounding_box
@@ -260,7 +333,7 @@ pub(super) fn leashed(world: &Arc<World>, player: &Arc<Player>) -> Option<Arc<dy
 
 /// `SeatBlock.canBePickedUp`: a friendly living thing that is not a player,
 /// a shulker, or in `create:ignore_seat`; `seatHostileMobs` is off.
-pub(super) fn can_be_picked_up(entity: &dyn EntityBase) -> bool {
+pub(crate) fn can_be_picked_up(entity: &dyn EntityBase) -> bool {
     let entity_type = entity.get_entity().entity_type;
     entity_type != &EntityType::SHULKER
         && entity.get_player().is_none()
@@ -274,7 +347,7 @@ pub(super) fn can_be_picked_up(entity: &dyn EntityBase) -> bool {
 // ---------------------------------------------------------------------------
 
 /// The colour of the dye `stack` is, if it is one: `DyeColor.getColor`.
-fn dye_colour(stack: &ItemStack) -> Option<&'static str> {
+pub(crate) fn dye_colour(stack: &ItemStack) -> Option<&'static str> {
     SEAT_COLOURS
         .iter()
         .copied()
@@ -338,26 +411,7 @@ impl BlockBehaviour for SeatBlock {
             }
             return BlockActionResult::Success;
         }
-        let world = Arc::clone(args.world);
-        let player: Arc<dyn EntityBase> = args.player.clone();
-        if let Some(seat) = seats_at(&world, args.position).into_iter().next() {
-            let taken = seat
-                .get_entity()
-                .passengers
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .iter()
-                .any(|passenger| passenger.get_player().is_some());
-            if taken {
-                return BlockActionResult::PassToDefaultBlockAction;
-            }
-            seat.get_entity().eject_passengers(&seat);
-            seat.get_entity().add_passenger(seat.clone(), player);
-        } else {
-            let sitter = leashed(&world, args.player).unwrap_or(player);
-            sit_down(&world, *args.position, sitter);
-        }
-        BlockActionResult::Success
+        interact_seat(args.world, args.position, args.player)
     }
 
     /// `fallOn`: half the fall damage.
@@ -370,34 +424,7 @@ impl BlockBehaviour for SeatBlock {
     /// `updateEntityAfterFallOn`: a mob that can sit lands sitting; a
     /// sneaking entity stops; anything else bounces.
     fn update_entity_movement_after_fall_on(&self, args: UpdateEntityMovementAfterFallOnArgs<'_>) {
-        let entity = args.entity;
-        let base = entity.get_entity();
-        let pos = base.block_pos.load();
-        let world = base.world.load_full();
-        if entity.get_player().is_none()
-            && can_be_picked_up(entity)
-            && mods::block_has_tag(world.get_block(&pos), "create:seats")
-            && seats_at(&world, &pos).is_empty()
-            && let Some(passenger) = world.get_entity_by_id(base.entity_id)
-        {
-            sit_down(&world, pos, passenger);
-        } else if base.is_sneaking() {
-            stop_vertical_movement_after_fall(entity);
-        } else {
-            let velocity = base.velocity.load();
-            if velocity.y < 0.0 {
-                let factor = if entity.get_living_entity().is_some() {
-                    1.0
-                } else {
-                    0.8
-                };
-                base.velocity.store(Vector3::new(
-                    velocity.x,
-                    -velocity.y * SEAT_BOUNCE * factor,
-                    velocity.z,
-                ));
-            }
-        }
+        handle_seat_fall_on(args.entity);
     }
 
     /// `getCollisionShape`: lower to a player than the shape the clients

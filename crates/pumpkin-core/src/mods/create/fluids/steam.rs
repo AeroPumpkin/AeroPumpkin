@@ -607,6 +607,7 @@ impl BlockBehaviour for PoweredShaftBlock {
 
 /// Create's `FlywheelBlockEntity`: decorative 0-SU kinetic passthrough.
 pub struct FlywheelBlockEntity {
+    kind: &'static str,
     position: BlockPos,
     kinetic: KineticCell,
 }
@@ -614,7 +615,13 @@ pub struct FlywheelBlockEntity {
 impl FlywheelBlockEntity {
     #[must_use]
     pub fn new(position: BlockPos) -> Self {
+        Self::new_with_kind(FLYWHEEL, position)
+    }
+
+    #[must_use]
+    pub fn new_with_kind(kind: &'static str, position: BlockPos) -> Self {
         Self {
+            kind,
             position,
             kinetic: Mutex::new(KineticData::default()),
         }
@@ -622,7 +629,12 @@ impl FlywheelBlockEntity {
 
     #[must_use]
     pub fn read(nbt: &NbtCompound, position: BlockPos) -> Self {
-        let be = Self::new(position);
+        Self::read_with_kind(FLYWHEEL, nbt, position)
+    }
+
+    #[must_use]
+    pub fn read_with_kind(kind: &'static str, nbt: &NbtCompound, position: BlockPos) -> Self {
+        let be = Self::new_with_kind(kind, position);
         *be.kinetic
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = kinetics::read_nbt(nbt);
@@ -642,7 +654,7 @@ impl KineticEntity for FlywheelBlockEntity {
 
 impl BlockEntity for FlywheelBlockEntity {
     fn resource_location(&self) -> &'static str {
-        FLYWHEEL
+        self.kind
     }
 
     fn get_position(&self) -> BlockPos {
@@ -696,7 +708,12 @@ pub struct FlywheelBlock;
 
 impl BlockMetadata for FlywheelBlock {
     fn ids() -> Box<[BlockId]> {
-        crate::mods::ported_blocks("create", &[FLYWHEEL])
+        let mut ids = crate::mods::ported_blocks("create", &[FLYWHEEL]).into_vec();
+        ids.extend(crate::mods::ported_blocks_matching(
+            "dndecor",
+            crate::mods::dndecor::is_flywheel,
+        ));
+        ids.into_boxed_slice()
     }
 }
 

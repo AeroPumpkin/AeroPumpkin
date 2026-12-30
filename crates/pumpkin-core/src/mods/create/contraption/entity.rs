@@ -2229,8 +2229,21 @@ impl ControlledContraptionEntity {
                 continue;
             }
             // `positionRider` seats a rider 1/8 below `getPassengerPosition`.
-            let global = to_global_vec(origin, f64::from(angle), axis, seat)
+            let is_big = self
+                .data
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .blocks
+                .iter()
+                .find(|block| block.local_pos == local_seat)
+                .is_some_and(|block| {
+                    crate::mods::interiors::is_big_chair(Block::from_state_id(block.state_id))
+                });
+            let mut global = to_global_vec(origin, f64::from(angle), axis, seat)
                 .sub(&Vector3::new(0.0, 0.125, 0.0));
+            if is_big {
+                global.y += crate::mods::interiors::BIG_SEAT_Y_OFFSET;
+            }
             let chunk_before = rider.get_entity().chunk_pos.load();
             rider.get_entity().set_pos(global);
             // `LivingEntity.rideTick`
@@ -2969,7 +2982,7 @@ impl ControlledContraptionEntity {
                 && let Some(&local_seat) = seats.get(seat_idx)
             {
                 let world_seat = transform.apply_pos(local_seat);
-                if mods::block_has_tag(world.get_block(&world_seat), "create:seats")
+                if seat::is_any_seat_block(world.get_block(&world_seat))
                     && seat::seats_at(world, &world_seat).is_empty()
                 {
                     seat::sit_down(world, world_seat, rider);

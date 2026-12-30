@@ -94,6 +94,14 @@ pub(in crate::mods) fn facing_of(state: BlockStateId) -> Option<BlockDirection> 
         .find(|direction| direction_name(*direction) == name)
 }
 
+pub(in crate::mods) fn horizontal_facing(player: &Player) -> BlockDirection {
+    player
+        .living_entity
+        .entity
+        .get_horizontal_facing()
+        .to_block_direction()
+}
+
 pub(in crate::mods) const fn direction_name(direction: BlockDirection) -> &'static str {
     match direction {
         BlockDirection::Up => "up",

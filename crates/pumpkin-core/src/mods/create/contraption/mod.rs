@@ -267,7 +267,7 @@ pub(super) fn direction(value: &str) -> Option<BlockDirection> {
     })
 }
 
-pub(super) const fn axis_name(axis: Axis) -> &'static str {
+pub(in crate::mods) const fn axis_name(axis: Axis) -> &'static str {
     match axis {
         Axis::X => "x",
         Axis::Y => "y",

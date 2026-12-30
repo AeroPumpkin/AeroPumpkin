@@ -91,8 +91,13 @@ pub(super) fn as_controller(
     entity.as_any().downcast_ref()
 }
 
+fn is_crushing_wheel(name: &str) -> bool {
+    name == WHEEL || crate::mods::dndecor::is_crushing_wheel(name)
+}
+
 /// Create's `CrushingWheelBlockEntity`.
 pub struct CrushingWheelBlockEntity {
+    kind: &'static str,
     position: BlockPos,
     kinetic: KineticCell,
     /// `setLazyTickRate(20)`: the controllers are seen to every so many
@@ -103,7 +108,13 @@ pub struct CrushingWheelBlockEntity {
 impl CrushingWheelBlockEntity {
     #[must_use]
     pub fn new(position: BlockPos) -> Self {
+        Self::new_with_kind(WHEEL, position)
+    }
+
+    #[must_use]
+    pub fn new_with_kind(kind: &'static str, position: BlockPos) -> Self {
         Self {
+            kind,
             position,
             kinetic: Mutex::new(KineticData::default()),
             ticks: AtomicU32::new(0),
@@ -111,7 +122,15 @@ impl CrushingWheelBlockEntity {
     }
 
     pub(crate) fn read(nbt: &NbtCompound, position: BlockPos) -> Self {
-        let wheel = Self::new(position);
+        Self::read_with_kind(WHEEL, nbt, position)
+    }
+
+    pub(crate) fn read_with_kind(
+        kind: &'static str,
+        nbt: &NbtCompound,
+        position: BlockPos,
+    ) -> Self {
+        let wheel = Self::new_with_kind(kind, position);
         *wheel.lock_kinetic() = kinetics::read_nbt(nbt);
         wheel
     }
@@ -157,7 +176,7 @@ fn update_controllers(world: &Arc<World>, position: &BlockPos, side: BlockDirect
     let mut should_be_valid = false;
     let mut new_facing = BlockDirection::Down;
     let (other_block, other_state) = world.get_block_and_state(&other_pos);
-    if other_block.name == "create:crushing_wheel" {
+    if is_crushing_wheel(other_block.name) {
         should_exist = true;
         let (be, other) = (wheel_at(world, position), wheel_at(world, &other_pos));
         if let (Some(be), Some(other)) = (be, other)
@@ -229,7 +248,7 @@ fn update_speed(world: &Arc<World>, position: &BlockPos) {
     for direction in BlockDirection::all() {
         let neighbour = position.offset(direction.to_offset());
         let (block, state) = world.get_block_and_state(&neighbour);
-        if block.name == "create:crushing_wheel"
+        if is_crushing_wheel(block.name)
             && wheel_axis(state.id).is_some_and(|axis| axis != direction.to_axis())
             && let Some(wheel) = wheel_at(world, &neighbour)
             && let Some(wheel) = as_wheel(&wheel)
@@ -727,7 +746,7 @@ impl BlockEntity for CrushingWheelBlockEntity {
     }
 
     fn resource_location(&self) -> &'static str {
-        WHEEL
+        self.kind
     }
 
     fn get_position(&self) -> BlockPos {
@@ -854,7 +873,12 @@ pub struct CrushingWheelBlock;
 
 impl BlockMetadata for CrushingWheelBlock {
     fn ids() -> Box<[pumpkin_data::BlockId]> {
-        crate::mods::ported_blocks("create", &["create:crushing_wheel"])
+        let mut ids = crate::mods::ported_blocks("create", &["create:crushing_wheel"]).into_vec();
+        ids.extend(crate::mods::ported_blocks_matching(
+            "dndecor",
+            crate::mods::dndecor::is_crushing_wheel,
+        ));
+        ids.into_boxed_slice()
     }
 }
 
@@ -886,7 +910,7 @@ impl BlockBehaviour for CrushingWheelBlock {
             if block.name == "create:crushing_wheel_controller" && direction.to_axis() != axis {
                 return false;
             }
-            if block.name == "create:crushing_wheel"
+            if is_crushing_wheel(block.name)
                 && (wheel_axis(state.id) != Some(axis) || axis != direction.to_axis())
             {
                 return false;
