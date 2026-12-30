@@ -664,9 +664,7 @@ impl HostMob for PluginHostState {
             any.downcast_ref::<pumpkin_core::entity::mob::enderman::EndermanEntity>()
         {
             return Ok(WitMobData::Enderman(WitEndermanData {
-                carried_block_state: enderman
-                    .get_carried_block()
-                    .map(|id| id.as_u32() as u16),
+                carried_block_state: enderman.get_carried_block().map(|id| id.as_u32() as u16),
                 is_screaming: enderman.is_creepy(),
                 is_staring: enderman.is_creepy(),
             }));

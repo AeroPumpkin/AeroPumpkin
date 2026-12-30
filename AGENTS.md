@@ -8,7 +8,7 @@ Pumpkin is a Minecraft server written from scratch in Rust. It aims to behave li
 
 Things worth knowing before you start:
 
-- Java protocol support targets one version at a time. `CURRENT_MC_VERSION` and `LOWEST_SUPPORTED_MC_VERSION` in `crates/pumpkin-data/src/generated/packet.rs` say which. Older clients are handled by plugins. Bedrock has a separate implementation that is still in progress.
+- Java protocol support targets one version at a time. `CURRENT_MC_VERSION` and `LOWEST_SUPPORTED_MC_VERSION` in `crates/pumpkin-data/src/generated/packet.rs` say which. Older clients are handled by plugins.
 - Game logic (block, item, entity and AI behaviour) runs synchronously inside the tick. Networking, disk I/O, plugins and events are async on Tokio. CPU-heavy work such as chunk generation and lighting runs on Rayon.
 - Chunk loading, world generation, lighting and saves live in `pumpkin-world`.
 - Pumpkin deliberately differs from vanilla in a few places. The most important one is that the player's own movement is client authoritative. A change that is correct against the Java code can still break an assumption like that, so check how Pumpkin already handles the thing you're touching.

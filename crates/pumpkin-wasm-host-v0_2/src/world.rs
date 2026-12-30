@@ -515,7 +515,11 @@ impl pumpkin::plugin::world::Host for PluginHostState {
             return Ok(Vec::new());
         };
         let block_ref = pumpkin_data::Block::from_id(id);
-        Ok(block_ref.states.iter().map(|s| s.id.as_u32() as u16).collect())
+        Ok(block_ref
+            .states
+            .iter()
+            .map(|s| s.id.as_u32() as u16)
+            .collect())
     }
 
     fn get_block_properties(&mut self, state_id: u16) -> wasmtime::Result<Vec<(String, String)>> {
@@ -1953,7 +1957,8 @@ impl pumpkin::plugin::world::HostChunkBuffer for PluginHostState {
         let start_x = pumpkin_world::generation::positions::chunk_pos::start_block_x(res.x);
         let start_z = pumpkin_world::generation::positions::chunk_pos::start_block_z(res.z);
         let block_state = pumpkin_data::BlockState::from_id(
-            pumpkin_data::BlockStateId::new(u32::from(state_id)).unwrap_or(pumpkin_data::BlockStateId::AIR),
+            pumpkin_data::BlockStateId::new(u32::from(state_id))
+                .unwrap_or(pumpkin_data::BlockStateId::AIR),
         );
         let mut proto = res
             .proto_chunk
@@ -2012,7 +2017,8 @@ impl pumpkin::plugin::world::HostChunkBuffer for PluginHostState {
         let start_x = pumpkin_world::generation::positions::chunk_pos::start_block_x(res.x);
         let start_z = pumpkin_world::generation::positions::chunk_pos::start_block_z(res.z);
         let block_state = pumpkin_data::BlockState::from_id(
-            pumpkin_data::BlockStateId::new(u32::from(state_id)).unwrap_or(pumpkin_data::BlockStateId::AIR),
+            pumpkin_data::BlockStateId::new(u32::from(state_id))
+                .unwrap_or(pumpkin_data::BlockStateId::AIR),
         );
         let mut proto = res
             .proto_chunk

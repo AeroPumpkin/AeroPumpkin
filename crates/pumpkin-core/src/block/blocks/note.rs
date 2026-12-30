@@ -6,7 +6,9 @@ use crate::block::{
 use pumpkin_data::block_properties::{Axis, NoteblockInstrument};
 use pumpkin_data::sound::{Sound, SoundCategory};
 use pumpkin_data::tag::{self, Taggable};
-use pumpkin_data::{Block, BlockDirection, BlockStateId, block_properties::NoteBlockLikeProperties};
+use pumpkin_data::{
+    Block, BlockDirection, BlockStateId, block_properties::NoteBlockLikeProperties,
+};
 use pumpkin_macros::pumpkin_block;
 use pumpkin_util::math::position::BlockPos;
 use pumpkin_world::world::BlockFlags;
