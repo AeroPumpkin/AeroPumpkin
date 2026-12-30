@@ -428,9 +428,15 @@ impl TorsionOutput {
         {
             let mut data = self.lock();
             // `rotationProgressTicks` counts up to the duration, then resets.
+            // Wait until the deferred kinetic pass propagates `generated_speed`
+            // into `self.kinetic.speed` before advancing past tick 0 so the
+            // turn never runs short by 1-2 ticks.
             if data.rotation_duration_ticks >= 0
                 && data.rotation_progress_ticks >= 0
                 && data.rotation_progress_ticks <= data.rotation_duration_ticks
+                && !(data.rotation_progress_ticks == 0
+                    && angular_speed == 0.0
+                    && data.generated_speed != 0.0)
             {
                 data.rotation_progress_ticks += 1;
                 let step = if data.sequenced_angle_limit >= 0.0 {
@@ -446,9 +452,10 @@ impl TorsionOutput {
                 if data.rotation_progress_ticks == data.rotation_duration_ticks {
                     data.rotation_progress_ticks = -1;
                     data.rotation_duration_ticks = -1;
-                    // The pass reads the reactivation before the next tick copies the queued speed over.
+                    // Match Java `TorsionSpringBlockEntity.Output`: clear only
+                    // `queued_speed` so downstream bearings finish their last
+                    // step before `generated_speed` becomes 0 next tick.
                     data.queued_speed = 0.0;
-                    data.generated_speed = 0.0;
                     data.state = State::Stopped;
                     drop(data);
                     let mut kinetic = self.lock_kinetic();
@@ -477,14 +484,14 @@ impl TorsionOutput {
                 }
             }
             State::Stopped if parent_stopped && !powered => {
-                if target_angle != 0.0 {
+                if target_angle != 0.0 || self.angle().abs() >= TURN_EPSILON {
                     self.begin_turn_to(world, 0.0);
                 }
             }
             State::Turning => {
                 // A change of the back's target or speed starts the turn
                 // anew next tick.
-                if target_angle != target || self.last_spring_speed() != generated {
+                if target_angle != target || (self.last_spring_speed() - generated).abs() > 1e-4 {
                     self.stop_turning();
                 }
             }
@@ -539,7 +546,6 @@ impl TorsionOutput {
         data.sequenced_angle_limit = -1.0;
         data.target_angle = f64::MAX;
         data.queued_speed = 0.0;
-        data.generated_speed = 0.0;
         data.state = State::Stopped;
         drop(data);
         let mut kinetic = self.lock_kinetic();
@@ -566,7 +572,16 @@ impl TorsionOutput {
         if state == State::Turning && current_target == target {
             return;
         }
-        let last_speed = (self.last_spring_speed().abs() as f64 * relative.signum()) as f32;
+        let mut base_speed = self.last_spring_speed().abs();
+        if base_speed == 0.0
+            && let Some(spring) = spring_at(world, &kinetics::plain_position(&self.position))
+        {
+            base_speed = kinetics::cell_speed(&spring.kinetic).abs();
+        }
+        let last_speed = (f64::from(base_speed) * relative.signum()) as f32;
+        if last_speed == 0.0 {
+            return;
+        }
         if let Some(spring) = spring_at(world, &kinetics::plain_position(&self.position)) {
             let parent_limit = spring.lock().sequenced_angle_limit;
             if parent_limit >= 0.0 {
@@ -578,16 +593,12 @@ impl TorsionOutput {
         let degrees_per_tick = f64::from(kinetics::convert_to_angular(last_speed.abs()));
         let sequence = SequenceContext {
             instruction: SequencerInstructions::TurnAngle,
-            relative_value: if last_speed == 0.0 {
-                0.0
-            } else {
-                relative / f64::from(last_speed)
-            },
+            relative_value: relative / f64::from(last_speed),
         };
         let mut data = self.lock();
         data.last_spring_speed = last_speed;
         data.target_angle = target;
-        data.rotation_duration_ticks = (relative.abs() / degrees_per_tick).ceil() as i32 + 2;
+        data.rotation_duration_ticks = (relative.abs() / degrees_per_tick).ceil() as i32 + 3;
         data.rotation_progress_ticks = 0;
         data.sequenced_angle_limit = sequence.effective_value(last_speed);
         data.state = State::Turning;

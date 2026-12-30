@@ -347,7 +347,8 @@ fn axis_normal(state: &BlockState) -> Option<[f32; 3]> {
 }
 
 fn is_create_sail(block: &Block) -> bool {
-    block.name.starts_with("create:") && block.name.ends_with("_sail")
+    block.name == "create:sail_frame"
+        || (block.name.starts_with("create:") && block.name.ends_with("_sail"))
 }
 
 /// The direction opposite to the one a block's `facing` property names:

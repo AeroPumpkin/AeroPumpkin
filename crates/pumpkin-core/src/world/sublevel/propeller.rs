@@ -32,7 +32,6 @@ const NOZZLE_RAY_STEP: f64 = 0.25;
 /// in the world, the way it pushes in the world, and the sub-level it
 /// stands on.
 struct Found {
-    sublevel: u32,
     at: Vector3<f64>,
     direction: Vector3<f64>,
 }
@@ -54,18 +53,34 @@ impl World {
                     if !propeller.active(self) {
                         continue;
                     }
-                    let Some(found) = self.found_propeller(propeller) else {
+                    let pos = propeller.position();
+                    let Some((sublevel, pivot)) = ({
+                        let manager = self.lock_sublevels();
+                        manager
+                            .containing(&pos)
+                            .and_then(|id| Some((id, manager.pivot_of(id)?)))
+                    }) else {
                         continue;
                     };
-                    let scaled = self.scaled_thrust(propeller, &found);
+                    let centre = pos.to_centered_f64();
+                    let local_point = [
+                        (centre.x - pivot.x) as f32,
+                        (centre.y - pivot.y) as f32,
+                        (centre.z - pivot.z) as f32,
+                    ];
+                    let dir = propeller.thrust_direction(self);
+                    let local_dir = [dir.x as f32, dir.y as f32, dir.z as f32];
+                    let base_thrust = -propeller.thrust(self) as f32;
+                    let airflow = propeller.airflow(self) as f32;
                     thrusts.push(Thrust {
-                        sublevel: found.sublevel,
-                        point: [found.at.x as f32, found.at.y as f32, found.at.z as f32],
+                        sublevel,
+                        point: local_point,
                         force: [
-                            (found.direction.x * scaled) as f32,
-                            (found.direction.y * scaled) as f32,
-                            (found.direction.z * scaled) as f32,
+                            local_dir[0] * base_thrust,
+                            local_dir[1] * base_thrust,
+                            local_dir[2] * base_thrust,
                         ],
+                        substep_airflow: Some((local_dir, airflow)),
                     });
                 } else if let Some(nozzle) = entity.as_any().downcast_ref::<NozzleBlockEntity>()
                     && let Some(thrust) = self.nozzle_thrust(nozzle)
@@ -143,6 +158,7 @@ impl World {
                 total_force.y as f32,
                 total_force.z as f32,
             ],
+            substep_airflow: None,
         })
     }
 
@@ -155,34 +171,7 @@ impl World {
         let centre = position.to_centered_f64();
         let at = manager.parked_to_world(centre).unwrap_or(centre);
         let direction = turned(&manager, sublevel, propeller.thrust_direction(self));
-        Some(Found {
-            sublevel,
-            at,
-            direction,
-        })
-    }
-
-    /// `BlockEntityPropeller.getScaledThrust`: the thrust along the way it
-    /// pushes, less what the moving sub-level's wind takes
-    /// (`getAirflowScaling`), by the air pressure where it is.
-    fn scaled_thrust(self: &Arc<Self>, propeller: &dyn Propeller, found: &Found) -> f64 {
-        let airflow = propeller.airflow(self);
-        let scaling = self.airflow_scaling(airflow, found);
-        let pressure = f64::from(self.lock_sublevels().air_pressure_at(found.at.y as f32));
-        -propeller.thrust(self) * scaling * pressure
-    }
-
-    /// `getAirflowScaling`: the share of its airflow a sub-level moving
-    /// with the wind still feels; 1 in the world or standing still.
-    fn airflow_scaling(self: &Arc<Self>, airflow: f64, found: &Found) -> f64 {
-        let manager = self.lock_sublevels();
-        if airflow.abs() <= 0.001 {
-            return 1.0;
-        }
-        let Some(velocity) = manager.velocity_of(found.sublevel) else {
-            return 1.0;
-        };
-        ((airflow + velocity.dot(&found.direction)) / airflow).clamp(0.0, 1.0)
+        Some(Found { at, direction })
     }
 
     /// `PropellerActorBehaviour.pushEntities` for every propeller: what

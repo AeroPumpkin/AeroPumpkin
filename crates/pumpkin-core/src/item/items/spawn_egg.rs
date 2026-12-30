@@ -17,9 +17,9 @@ use pumpkin_data::data_component_impl::{
     WolfVariantImpl, ZombieNautilusVariantImpl,
 };
 use pumpkin_data::entity::EntityType;
-use pumpkin_data::game_event::GameEvent;
 use pumpkin_data::entity::entity_from_egg;
 use pumpkin_data::fluid::Fluid;
+use pumpkin_data::game_event::GameEvent;
 use pumpkin_data::item::Item;
 use pumpkin_data::item_stack::ItemStack;
 use pumpkin_data::{Block, BlockDirection};
@@ -268,6 +268,10 @@ impl ItemBehaviour for SpawnEggItem {
                 f64::from(spawn_block_pos.0.y),
                 f64::from(spawn_block_pos.0.z) + 0.5,
             );
+            // Sable keeps mobs in world space (`EntitySubLevelUtil.shouldKick`)
+            // so they collide with both sub-levels and world terrain instead of
+            // falling into the empty plotyard void when leaving a sub-level.
+            let pos = world.lock_sublevels().parked_to_world(pos).unwrap_or(pos);
             let yaw = wrap_degrees(rand::random::<f32>() * 360.0) % 360.0;
 
             let mob = from_type(entity_type, pos, &world, Uuid::new_v4());

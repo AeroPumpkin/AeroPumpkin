@@ -2555,7 +2555,10 @@ impl World {
         }
 
         if self.has_sublevels.load(Ordering::Relaxed) {
-            collisions.extend(self.sublevel_block_collisions(bounding_box));
+            for (shape, pos) in self.sublevel_block_collisions(bounding_box) {
+                collisions.push(shape);
+                positions.push((collisions.len(), pos));
+            }
         }
 
         (collisions, positions)

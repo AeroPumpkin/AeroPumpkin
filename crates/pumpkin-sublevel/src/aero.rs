@@ -45,7 +45,7 @@ const PROPELLER_SPOOL: f32 = 0.15;
 const PROPELLER_IDLE: f32 = 0.03;
 /// Sable's `directionlessDragScalar` on a lift surface: the least drag that
 /// keeps a surface from gaining speed from the air.
-const SURFACE_DRAG: f32 = 0.068_882;
+const SURFACE_DRAG: f32 = 0.068_882_026;
 /// Air pressure thins by this fraction per block above sea level.
 const PRESSURE_FALLOFF: f32 = 0.004;
 /// Air pressure stops growing this far below sea level.
@@ -1143,6 +1143,7 @@ pub fn apply_forces(
             &rotation,
             &inverse_rotation,
             air,
+            dt,
             surface.centre,
             surface.normal,
             surface.parallel_drag,
@@ -1154,7 +1155,8 @@ pub fn apply_forces(
 }
 
 /// Applies aerodynamic drag and lift from one surface expressed in `body`'s
-/// local frame (used for both hull sails and mounted bearing contraption flaps).
+/// local frame (used for both hull sails and mounted bearing contraption flaps),
+/// matching Sable's `BlockSubLevelLiftProvider.sable$contributeLiftAndDrag`.
 #[expect(clippy::too_many_arguments)]
 pub fn apply_lift_surface(
     body: &mut RigidBody,
@@ -1162,6 +1164,7 @@ pub fn apply_lift_surface(
     rotation: &rapier3d::math::Rotation<Real>,
     inverse_rotation: &rapier3d::math::Rotation<Real>,
     air: Air,
+    dt: f32,
     centre: [f32; 3],
     normal: [f32; 3],
     parallel_drag: f32,
@@ -1169,13 +1172,15 @@ pub fn apply_lift_surface(
 ) {
     let point = position.transform_point(&point_of(centre));
     let normal = vector_of(normal);
+    let pressure = air.pressure(point.y);
     let velocity = inverse_rotation.transform_vector(&body.velocity_at_point(&point));
     let along = normal.dot(&velocity);
-    let across = (velocity - normal * along).magnitude();
-    // Drag opposes the motion and lift follows the normal, both in step
-    // with the speed of the air past the surface.
-    let force = -(velocity * SURFACE_DRAG + normal * (along * parallel_drag + across * lift))
-        * air.pressure(point.y);
+    let parallel_drag_impulse = normal * (along * parallel_drag * pressure * dt);
+    let lift_speed = (velocity - parallel_drag_impulse).magnitude();
+    // Drag opposes the motion and lift follows the normal, matching
+    // `LIFT_VELO.sub(DRAG).length() * liftScalar`.
+    let force = -(velocity * SURFACE_DRAG + normal * (along * parallel_drag + lift_speed * lift))
+        * pressure;
     body.add_force_at_point(rotation.transform_vector(&force), point, true);
 }
 
@@ -1696,5 +1701,44 @@ mod tests {
             previous = pressure;
         }
         assert!(air.pressure(100.0) < 0.9 && air.pressure(100.0) > 0.8);
+    }
+
+    #[test]
+    fn apply_lift_surface_matches_sable_lift_with_normal_velocity() {
+        use rapier3d::prelude::RigidBodyBuilder;
+
+        let air = Air::new(63, 320);
+        let mut body = RigidBodyBuilder::dynamic()
+            .translation(rapier3d::math::Vector::new(0.0, 63.0, 0.0))
+            .linvel(rapier3d::math::Vector::new(10.0, 10.0, 0.0))
+            .build();
+        let position = *body.position();
+        let rotation = *body.rotation();
+        let inverse = rotation.inverse();
+        let dt = 0.01;
+        apply_lift_surface(
+            &mut body,
+            &position,
+            &rotation,
+            &inverse,
+            air,
+            dt,
+            [0.0, 0.0, 0.0],
+            [0.0, -1.0, 0.0],
+            0.75,
+            0.475,
+        );
+        // Sable uses `(v - normal * (along * parallel_drag * pressure * dt)).magnitude()`.
+        // Here `along = -10`, `parallel_drag_impulse = (0, 0.075, 0)`, so
+        // `lift_speed = |(10, 9.925, 0)| ≈ 14.089` (whereas dropping `along`
+        // completely would only give `10.0`).
+        let expected_lift_speed = (10.0_f32.powi(2) + (10.0 - 0.075_f32).powi(2)).sqrt();
+        let expected_fy = -(10.0 * SURFACE_DRAG - (-10.0 * 0.75 + expected_lift_speed * 0.475));
+        assert!(
+            (body.user_force().y - expected_fy).abs() < 1.0e-3,
+            "got {} expected {}",
+            body.user_force().y,
+            expected_fy
+        );
     }
 }

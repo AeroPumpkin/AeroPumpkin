@@ -2054,19 +2054,31 @@ impl SubLevelManager {
             .map(|body| pose_from_body(&body, &level.pivot))
     }
 
-    /// Converts a position reported in a sub-level's parked coordinates to
-    /// its world position. Sable clients standing on a sub-level send
-    /// positions in that sub-level's local frame; without this the server
-    /// would place the player millions of blocks away.
+    /// Projects a parked plot position to world space along with its
+    /// sub-level's orientation and world-space linear velocity (blocks/s).
     #[must_use]
-    pub fn parked_to_world(&self, position: Vector3<f64>) -> Option<Vector3<f64>> {
+    pub fn parked_transform(
+        &self,
+        position: Vector3<f64>,
+    ) -> Option<(Vector3<f64>, [f32; 4], Vector3<f64>)> {
         let chunk = Vector2::new(
             (position.x.floor() as i32).div_euclid(16),
             (position.z.floor() as i32).div_euclid(16),
         );
         let plot = Self::plot_of_chunk(chunk)?;
         let level = self.levels.iter().find(|level| level.plot == plot)?;
-        Some(place(&level.last_pose, level.pivot, position))
+        let world_pos = place(&level.last_pose, level.pivot, position);
+        let vel = self.velocity_of(level.id).unwrap_or_default();
+        Some((world_pos, level.last_pose.orientation, vel))
+    }
+
+    /// Converts a position reported in a sub-level's parked coordinates to
+    /// its world position. Sable clients standing on a sub-level send
+    /// positions in that sub-level's local frame; without this the server
+    /// would place the player millions of blocks away.
+    #[must_use]
+    pub fn parked_to_world(&self, position: Vector3<f64>) -> Option<Vector3<f64>> {
+        self.parked_transform(position).map(|(pos, _, _)| pos)
     }
 
     /// Where the block `block` of a sub-level's parked content is in the
@@ -2625,6 +2637,84 @@ fn place(pose: &sable::Pose, pivot: Vector3<f64>, position: Vector3<f64>) -> Vec
     )
 }
 
+/// World-space AABB enclosing a sub-level's parked `bounds` under `pose`.
+fn sublevel_world_aabb(
+    bounds: [i32; 6],
+    pose: &sable::Pose,
+    pivot: Vector3<f64>,
+) -> pumpkin_util::math::boundingbox::BoundingBox {
+    let [x0, y0, z0, x1, y1, z1] = bounds;
+    let mut wmin = [f64::INFINITY; 3];
+    let mut wmax = [f64::NEG_INFINITY; 3];
+    for corner in 0..8 {
+        let p = Vector3::new(
+            f64::from(if corner & 1 == 0 { x0 } else { x1 + 1 }),
+            f64::from(if corner & 2 == 0 { y0 } else { y1 + 1 }),
+            f64::from(if corner & 4 == 0 { z0 } else { z1 + 1 }),
+        );
+        let w = place(pose, pivot, p);
+        wmin[0] = wmin[0].min(w.x);
+        wmin[1] = wmin[1].min(w.y);
+        wmin[2] = wmin[2].min(w.z);
+        wmax[0] = wmax[0].max(w.x);
+        wmax[1] = wmax[1].max(w.y);
+        wmax[2] = wmax[2].max(w.z);
+    }
+    pumpkin_util::math::boundingbox::BoundingBox::new(
+        Vector3::new(wmin[0], wmin[1], wmin[2]),
+        Vector3::new(wmax[0], wmax[1], wmax[2]),
+    )
+}
+
+/// Horizontal yaw angle (in Minecraft degrees) of unit quaternion `(x, y, z, w)`.
+fn pose_yaw_degrees(orientation: [f32; 4]) -> f32 {
+    let forward = rotate(orientation, Vector3::new(0.0, 0.0, 1.0));
+    (-forward.x).atan2(forward.z).to_degrees() as f32
+}
+
+/// Sable's `#sable:retain_in_sub_level` (`EntitySubLevelUtil.shouldKick`):
+/// structural entities (contraptions, glue, seats, displays, minecarts, etc.)
+/// and mounted passengers stay inside the sub-level plot; free mobs and items
+/// live in world space.
+fn is_retained_in_sublevel(entity: &crate::entity::Entity) -> bool {
+    if entity.has_vehicle() {
+        return true;
+    }
+    let name = entity
+        .entity_type
+        .resource_name
+        .strip_prefix("minecraft:")
+        .unwrap_or(entity.entity_type.resource_name);
+    matches!(
+        name,
+        "create:stationary_contraption"
+            | "create:controlled_contraption"
+            | "create:gantry_contraption"
+            | "create:carriage_contraption"
+            | "aeronautics:propeller_bearing_contraption"
+            | "aeronautics:gust"
+            | "create:super_glue"
+            | "create:seat"
+            | "painting"
+            | "item_frame"
+            | "glow_item_frame"
+            | "leash_knot"
+            | "armor_stand"
+            | "snow_golem"
+            | "minecart"
+            | "hopper_minecart"
+            | "chest_minecart"
+            | "furnace_minecart"
+            | "tnt_minecart"
+            | "command_block_minecart"
+            | "spawner_minecart"
+            | "block_display"
+            | "item_display"
+            | "text_display"
+            | "marker"
+    )
+}
+
 /// A block of a sub-level in the world, now and a tick ago, with the
 /// sub-level's orientation as a quaternion `(x, y, z, w)`.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -3132,7 +3222,13 @@ impl World {
             let Some(pivot) = manager.pivot_of(sublevel) else {
                 continue;
             };
-            let (boxes, surfaces) = boxes_of(&mut boxes_cache, &snap);
+            let (boxes, mut surfaces) = boxes_of(&mut boxes_cache, &snap);
+            if snap.is_propeller {
+                // Aeronautics `PropellerBearingContraptionEntityMixin`:
+                // propeller blades keep their mass/inertia on the parent body
+                // without providing lift or snagging on terrain.
+                surfaces.clear();
+            }
             if boxes.is_empty() && surfaces.is_empty() {
                 continue;
             }
@@ -3163,6 +3259,7 @@ impl World {
                 local_linvel: [0.0; 3],
                 boxes,
                 surfaces,
+                collides: !snap.is_propeller,
             });
         }
         mounted
@@ -3238,6 +3335,8 @@ impl World {
             springs.stepped(&step.snapping);
         }
         let tracking_changes = self.lock_sublevels().sync(self, &step.bodies);
+        self.kick_plotyard_entities();
+        self.carry_sublevel_entities();
         if !tracking_changes.is_empty() {
             let players = self.players.load();
             for (uuid, plot) in tracking_changes {
@@ -5304,7 +5403,7 @@ impl World {
                 continue;
             }
             let entity = entity.get_entity();
-            if entity.entity_type == &EntityType::PLAYER {
+            if entity.entity_type == &EntityType::PLAYER || !is_retained_in_sublevel(entity) {
                 continue;
             }
             let pos = entity.pos.load();
@@ -5920,14 +6019,12 @@ impl World {
     }
 
     /// World-space collision boxes contributed by active Sable sub-levels
-    /// intersecting `world_bb`, so dropped items and entities rest on sub-level
-    /// decks instead of falling through them.
+    /// intersecting `world_bb`, paired with each parked block position so
+    /// `Entity::adjust_movement_for_collisions` checks them on the Y-axis as well.
     pub(crate) fn sublevel_block_collisions(
         &self,
         world_bb: pumpkin_util::math::boundingbox::BoundingBox,
-    ) -> Vec<pumpkin_util::math::boundingbox::BoundingBox> {
-        use pumpkin_util::math::boundingbox::BoundingBox;
-
+    ) -> Vec<(pumpkin_util::math::boundingbox::BoundingBox, BlockPos)> {
         if !self
             .has_sublevels
             .load(std::sync::atomic::Ordering::Relaxed)
@@ -5948,27 +6045,7 @@ impl World {
                 .filter(|level| level.ready)
                 .filter_map(|level| {
                     let pose = level.last_pose;
-                    let [x0, y0, z0, x1, y1, z1] = level.bounds;
-                    let mut wmin = [f64::INFINITY; 3];
-                    let mut wmax = [f64::NEG_INFINITY; 3];
-                    for corner in 0..8 {
-                        let p = Vector3::new(
-                            f64::from(if corner & 1 == 0 { x0 } else { x1 + 1 }),
-                            f64::from(if corner & 2 == 0 { y0 } else { y1 + 1 }),
-                            f64::from(if corner & 4 == 0 { z0 } else { z1 + 1 }),
-                        );
-                        let w = place(&pose, level.pivot, p);
-                        wmin[0] = wmin[0].min(w.x);
-                        wmin[1] = wmin[1].min(w.y);
-                        wmin[2] = wmin[2].min(w.z);
-                        wmax[0] = wmax[0].max(w.x);
-                        wmax[1] = wmax[1].max(w.y);
-                        wmax[2] = wmax[2].max(w.z);
-                    }
-                    let level_bb = BoundingBox::new(
-                        Vector3::new(wmin[0], wmin[1], wmin[2]),
-                        Vector3::new(wmax[0], wmax[1], wmax[2]),
-                    );
+                    let level_bb = sublevel_world_aabb(level.bounds, &pose, level.pivot);
                     level_bb
                         .intersects(&world_bb)
                         .then_some((level.bounds, pose, level.pivot))
@@ -5978,97 +6055,288 @@ impl World {
 
         let mut out = Vec::new();
         for (bounds, pose, pivot) in candidates {
-            let [qx, qy, qz, qw] = pose.orientation;
-            let inv_q = [-qx, -qy, -qz, qw];
-            let pose_pos = Vector3::new(pose.position[0], pose.position[1], pose.position[2]);
-            let mut lmin = [f64::INFINITY; 3];
-            let mut lmax = [f64::NEG_INFINITY; 3];
-            for corner in 0..8 {
-                let c = Vector3::new(
-                    if corner & 1 == 0 {
-                        world_bb.min.x
-                    } else {
-                        world_bb.max.x
-                    },
-                    if corner & 2 == 0 {
-                        world_bb.min.y
-                    } else {
-                        world_bb.max.y
-                    },
-                    if corner & 4 == 0 {
-                        world_bb.min.z
-                    } else {
-                        world_bb.max.z
-                    },
-                );
-                let lp = pivot + rotate(inv_q, c - pose_pos);
-                lmin[0] = lmin[0].min(lp.x);
-                lmin[1] = lmin[1].min(lp.y);
-                lmin[2] = lmin[2].min(lp.z);
-                lmax[0] = lmax[0].max(lp.x);
-                lmax[1] = lmax[1].max(lp.y);
-                lmax[2] = lmax[2].max(lp.z);
-            }
-            let min_x = (lmin[0].floor() as i32).max(bounds[0]);
-            let min_y = ((lmin[1] - 0.50001).floor() as i32).max(bounds[1]);
-            let min_z = (lmin[2].floor() as i32).max(bounds[2]);
-            let max_x = (lmax[0].floor() as i32).min(bounds[3]);
-            let max_y = (lmax[1].floor() as i32).min(bounds[4]);
-            let max_z = (lmax[2].floor() as i32).min(bounds[5]);
-            if min_x > max_x || min_y > max_y || min_z > max_z {
-                continue;
-            }
-            for bx in min_x..=max_x {
-                for by in min_y..=max_y {
-                    for bz in min_z..=max_z {
-                        let pos = BlockPos(Vector3::new(bx, by, bz));
-                        let state = self.get_block_state(&pos);
-                        if state.is_air() {
-                            continue;
-                        }
-                        for shape in state.get_block_collision_shapes_at(&pos) {
-                            let local_box = shape.at_pos(pos);
-                            let mut smin = [f64::INFINITY; 3];
-                            let mut smax = [f64::NEG_INFINITY; 3];
-                            for corner in 0..8 {
-                                let p = Vector3::new(
-                                    if corner & 1 == 0 {
-                                        local_box.min.x
-                                    } else {
-                                        local_box.max.x
-                                    },
-                                    if corner & 2 == 0 {
-                                        local_box.min.y
-                                    } else {
-                                        local_box.max.y
-                                    },
-                                    if corner & 4 == 0 {
-                                        local_box.min.z
-                                    } else {
-                                        local_box.max.z
-                                    },
-                                );
-                                let w = place(&pose, pivot, p);
-                                smin[0] = smin[0].min(w.x);
-                                smin[1] = smin[1].min(w.y);
-                                smin[2] = smin[2].min(w.z);
-                                smax[0] = smax[0].max(w.x);
-                                smax[1] = smax[1].max(w.y);
-                                smax[2] = smax[2].max(w.z);
-                            }
-                            let world_shape = BoundingBox::new(
-                                Vector3::new(smin[0], smin[1], smin[2]),
-                                Vector3::new(smax[0], smax[1], smax[2]),
+            self.collect_sublevel_block_collisions(world_bb, bounds, &pose, pivot, &mut out);
+        }
+        out
+    }
+
+    fn collect_sublevel_block_collisions(
+        &self,
+        world_bb: pumpkin_util::math::boundingbox::BoundingBox,
+        bounds: [i32; 6],
+        pose: &sable::Pose,
+        pivot: Vector3<f64>,
+        out: &mut Vec<(pumpkin_util::math::boundingbox::BoundingBox, BlockPos)>,
+    ) {
+        use pumpkin_util::math::boundingbox::BoundingBox;
+
+        let [qx, qy, qz, qw] = pose.orientation;
+        let inv_q = [-qx, -qy, -qz, qw];
+        let pose_pos = Vector3::new(pose.position[0], pose.position[1], pose.position[2]);
+        let mut lmin = [f64::INFINITY; 3];
+        let mut lmax = [f64::NEG_INFINITY; 3];
+        for corner in 0..8 {
+            let c = Vector3::new(
+                if corner & 1 == 0 {
+                    world_bb.min.x
+                } else {
+                    world_bb.max.x
+                },
+                if corner & 2 == 0 {
+                    world_bb.min.y
+                } else {
+                    world_bb.max.y
+                },
+                if corner & 4 == 0 {
+                    world_bb.min.z
+                } else {
+                    world_bb.max.z
+                },
+            );
+            let lp = pivot + rotate(inv_q, c - pose_pos);
+            lmin[0] = lmin[0].min(lp.x);
+            lmin[1] = lmin[1].min(lp.y);
+            lmin[2] = lmin[2].min(lp.z);
+            lmax[0] = lmax[0].max(lp.x);
+            lmax[1] = lmax[1].max(lp.y);
+            lmax[2] = lmax[2].max(lp.z);
+        }
+        let min_x = (lmin[0].floor() as i32).max(bounds[0]);
+        let min_y = ((lmin[1] - 0.50001).floor() as i32).max(bounds[1]);
+        let min_z = (lmin[2].floor() as i32).max(bounds[2]);
+        let max_x = (lmax[0].floor() as i32).min(bounds[3]);
+        let max_y = (lmax[1].floor() as i32).min(bounds[4]);
+        let max_z = (lmax[2].floor() as i32).min(bounds[5]);
+        if min_x > max_x || min_y > max_y || min_z > max_z {
+            return;
+        }
+        for bx in min_x..=max_x {
+            for by in min_y..=max_y {
+                for bz in min_z..=max_z {
+                    let pos = BlockPos(Vector3::new(bx, by, bz));
+                    let state = self.get_block_state(&pos);
+                    if state.is_air() {
+                        continue;
+                    }
+                    for shape in state.get_block_collision_shapes_at(&pos) {
+                        let local_box = shape.at_pos(pos);
+                        let mut smin = [f64::INFINITY; 3];
+                        let mut smax = [f64::NEG_INFINITY; 3];
+                        for corner in 0..8 {
+                            let p = Vector3::new(
+                                if corner & 1 == 0 {
+                                    local_box.min.x
+                                } else {
+                                    local_box.max.x
+                                },
+                                if corner & 2 == 0 {
+                                    local_box.min.y
+                                } else {
+                                    local_box.max.y
+                                },
+                                if corner & 4 == 0 {
+                                    local_box.min.z
+                                } else {
+                                    local_box.max.z
+                                },
                             );
-                            if world_shape.intersects(&world_bb) {
-                                out.push(world_shape);
-                            }
+                            let w = place(pose, pivot, p);
+                            smin[0] = smin[0].min(w.x);
+                            smin[1] = smin[1].min(w.y);
+                            smin[2] = smin[2].min(w.z);
+                            smax[0] = smax[0].max(w.x);
+                            smax[1] = smax[1].max(w.y);
+                            smax[2] = smax[2].max(w.z);
+                        }
+                        let world_shape = BoundingBox::new(
+                            Vector3::new(smin[0], smin[1], smin[2]),
+                            Vector3::new(smax[0], smax[1], smax[2]),
+                        );
+                        if world_shape.intersects(&world_bb) {
+                            out.push((world_shape, pos));
                         }
                     }
                 }
             }
         }
-        out
+    }
+
+    /// Sable `EntitySubLevelUtil.shouldKick` / `kickEntity`: projects any
+    /// non-retained entity (mobs, items, projectiles) that ended up inside a
+    /// plotyard chunk back into world space so it collides with both sub-levels
+    /// and world terrain rather than falling into the empty plotyard void.
+    fn kick_plotyard_entities(&self) {
+        if !self
+            .has_sublevels
+            .load(std::sync::atomic::Ordering::Relaxed)
+        {
+            return;
+        }
+        for entity_base in self.entities.load().iter() {
+            let entity = entity_base.get_entity();
+            if entity.is_removed()
+                || entity.entity_type == &EntityType::PLAYER
+                || is_retained_in_sublevel(entity)
+            {
+                continue;
+            }
+            let pos = entity.pos.load();
+            let chunk = BlockPos::floored_v(pos).chunk_position();
+            if !SubLevelManager::is_plot_chunk(chunk) {
+                continue;
+            }
+            let transform = self.lock_sublevels().parked_transform(pos);
+            let Some((world_pos, orientation, body_vel)) = transform else {
+                continue;
+            };
+            let vel = entity.velocity.load();
+            let rotated_vel = rotate(orientation, vel) + body_vel * 0.05;
+            entity.set_pos(world_pos);
+            entity.set_velocity(rotated_vel);
+            let yaw_delta = pose_yaw_degrees(orientation);
+            if yaw_delta.abs() > 1e-4 {
+                let new_yaw = (entity.yaw.load() + yaw_delta).rem_euclid(360.0);
+                entity.set_rotation(new_yaw, entity.pitch.load());
+            }
+        }
+    }
+
+    /// Carries world-space non-player entities (items, mobs) resting on or
+    /// overlapping a moving sub-level by `last_pose * previous_pose^-1` and
+    /// nudges them above rising decks (`SubLevelEntityCollision`).
+    fn carry_sublevel_entities(&self) {
+        use pumpkin_util::math::boundingbox::BoundingBox;
+
+        if !self
+            .has_sublevels
+            .load(std::sync::atomic::Ordering::Relaxed)
+        {
+            return;
+        }
+        let moving: Vec<(
+            [i32; 6],
+            Vector3<f64>,
+            sable::Pose,
+            sable::Pose,
+            BoundingBox,
+        )> = {
+            let manager = self.lock_sublevels();
+            manager
+                .levels
+                .iter()
+                .filter(|level| level.ready && level.last_pose.moved_beyond(&level.previous_pose))
+                .map(|level| {
+                    let prev_bb =
+                        sublevel_world_aabb(level.bounds, &level.previous_pose, level.pivot);
+                    let curr_bb = sublevel_world_aabb(level.bounds, &level.last_pose, level.pivot);
+                    let expanded = BoundingBox::new(
+                        Vector3::new(
+                            prev_bb.min.x.min(curr_bb.min.x) - 0.5,
+                            prev_bb.min.y.min(curr_bb.min.y) - 0.5,
+                            prev_bb.min.z.min(curr_bb.min.z) - 0.5,
+                        ),
+                        Vector3::new(
+                            prev_bb.max.x.max(curr_bb.max.x) + 0.5,
+                            prev_bb.max.y.max(curr_bb.max.y) + 0.5,
+                            prev_bb.max.z.max(curr_bb.max.z) + 0.5,
+                        ),
+                    );
+                    (
+                        level.bounds,
+                        level.pivot,
+                        level.previous_pose,
+                        level.last_pose,
+                        expanded,
+                    )
+                })
+                .collect()
+        };
+        if moving.is_empty() {
+            return;
+        }
+
+        let mut scratch = Vec::new();
+        for entity_base in self.entities.load().iter() {
+            let entity = entity_base.get_entity();
+            if entity.is_removed()
+                || entity.entity_type == &EntityType::PLAYER
+                || entity.has_vehicle()
+            {
+                continue;
+            }
+            let pos = entity.pos.load();
+            if SubLevelManager::is_plot_chunk(BlockPos::floored_v(pos).chunk_position()) {
+                continue;
+            }
+            let bb = entity.bounding_box.load();
+            for &(bounds, pivot, prev_pose, curr_pose, expanded) in &moving {
+                if !bb.intersects(&expanded) {
+                    continue;
+                }
+                let probe =
+                    BoundingBox::new(Vector3::new(bb.min.x, bb.min.y - 0.15, bb.min.z), bb.max);
+                scratch.clear();
+                self.collect_sublevel_block_collisions(
+                    probe,
+                    bounds,
+                    &prev_pose,
+                    pivot,
+                    &mut scratch,
+                );
+                let mut carried = !scratch.is_empty();
+                if !carried {
+                    scratch.clear();
+                    self.collect_sublevel_block_collisions(
+                        bb,
+                        bounds,
+                        &curr_pose,
+                        pivot,
+                        &mut scratch,
+                    );
+                    carried = !scratch.is_empty();
+                }
+                if !carried {
+                    continue;
+                }
+
+                let [pqx, pqy, pqz, pqw] = prev_pose.orientation;
+                let prev_pos = Vector3::new(
+                    prev_pose.position[0],
+                    prev_pose.position[1],
+                    prev_pose.position[2],
+                );
+                let local = pivot + rotate([-pqx, -pqy, -pqz, pqw], pos - prev_pos);
+                let mut new_pos = place(&curr_pose, pivot, local);
+
+                let shift = new_pos - pos;
+                let shifted_bb = BoundingBox::new(bb.min + shift, bb.max + shift);
+                scratch.clear();
+                self.collect_sublevel_block_collisions(
+                    shifted_bb,
+                    bounds,
+                    &curr_pose,
+                    pivot,
+                    &mut scratch,
+                );
+                let mut lift_y = new_pos.y;
+                for (box_bb, _) in &scratch {
+                    let overlap = box_bb.max.y - shifted_bb.min.y;
+                    if overlap > 0.0 && overlap <= 0.75 {
+                        lift_y = lift_y.max(new_pos.y + overlap);
+                    }
+                }
+                new_pos.y = lift_y;
+
+                entity.set_pos(new_pos);
+                let yaw_delta = pose_yaw_degrees(curr_pose.orientation)
+                    - pose_yaw_degrees(prev_pose.orientation);
+                if yaw_delta.abs() > 1e-4 {
+                    let new_yaw = (entity.yaw.load() + yaw_delta).rem_euclid(360.0);
+                    entity.set_rotation(new_yaw, entity.pitch.load());
+                }
+                break;
+            }
+        }
     }
 
     /// Whether `player` tracks the sub-level whose plot contains `chunk`.
@@ -6923,6 +7191,7 @@ mod tests {
             axis: Axis::X,
             angle_deg: 0.0,
             angle_delta_deg: 0.0,
+            is_propeller: false,
             blocks: vec![(
                 BlockPos(Vector3::new(0, 0, 0)),
                 Block::STONE.default_state.id,

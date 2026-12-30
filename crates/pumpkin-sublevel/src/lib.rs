@@ -627,10 +627,16 @@ const OPPOSITE_GRID: [[f32; 4]; 6] = [
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Thrust {
     pub sublevel: u32,
-    /// The middle of the propeller's block, in the world.
+    /// Application point: in the sub-level's local body frame when
+    /// `substep_airflow.is_some()`, or in world coordinates otherwise.
     pub point: [f32; 3],
-    /// `getScaledThrust` along the way the propeller faces, in the world.
+    /// Unscaled local thrust vector (`-thrust * local_dir`) when
+    /// `substep_airflow.is_some()`, or pre-scaled world-space force otherwise.
     pub force: [f32; 3],
+    /// When `Some((local_dir, airflow))`, thrust is evaluated each substep at
+    /// the live body pose with live air pressure and airflow velocity scaling,
+    /// matching Sable's `BlockEntitySubLevelPropellerActor.sable$physicsTick`.
+    pub substep_airflow: Option<([f32; 3], f32)>,
 }
 /// `redstoneMagnetLinearAccelerationClamping` and
 /// `redstoneMagnetAngularAccelerationClamping`: the most a pair may speed
@@ -671,6 +677,9 @@ pub struct MountedContraption {
     pub boxes: Vec<ContraptionBox>,
     /// Aerodynamic lift surfaces (sails, flaps) in contraption-local coordinates.
     pub surfaces: Vec<LiftSurface>,
+    /// Whether this contraption's boxes collide with terrain and other bodies
+    /// (`false` for mass-only propeller bearing contraptions).
+    pub collides: bool,
 }
 
 /// What a collider is: a box of a sub-level's content, a mounted contraption's
@@ -718,6 +727,7 @@ struct LiveContraption {
     max_radius: f32,
     boxes: Vec<ContraptionBox>,
     surfaces: Vec<LiftSurface>,
+    collides: bool,
     colliders: Vec<(ColliderHandle, Vector<f32>)>,
 }
 
@@ -2154,6 +2164,7 @@ impl SubLevelSystem {
                     || existing.body != body_handle
                     || existing.boxes != item.boxes
                     || existing.surfaces != item.surfaces
+                    || existing.collides != item.collides
             });
 
             if needs_rebuild {
@@ -2230,6 +2241,11 @@ impl SubLevelSystem {
             let extents = Vector::from(boxed.half_extents);
             max_radius = max_radius.max(centre.norm() + extents.norm());
             let rel_pos = local_anchor + local_rotation * centre;
+            let groups = if item.collides {
+                content_groups()
+            } else {
+                InteractionGroups::none()
+            };
             let collider = ColliderBuilder::cuboid(
                 boxed.half_extents[0],
                 boxed.half_extents[1],
@@ -2244,8 +2260,12 @@ impl SubLevelSystem {
             .friction_combine_rule(CoefficientCombineRule::Multiply)
             .restitution(boxed.restitution)
             .restitution_combine_rule(CoefficientCombineRule::Max)
-            .collision_groups(content_groups())
-            .active_hooks(ActiveHooks::MODIFY_SOLVER_CONTACTS)
+            .collision_groups(groups)
+            .active_hooks(if item.collides {
+                ActiveHooks::MODIFY_SOLVER_CONTACTS
+            } else {
+                ActiveHooks::empty()
+            })
             .user_data(
                 Tag::Contraption {
                     sublevel: item.sublevel,
@@ -2269,6 +2289,7 @@ impl SubLevelSystem {
             max_radius,
             boxes: item.boxes.clone(),
             surfaces: item.surfaces.clone(),
+            collides: item.collides,
             colliders,
         }
     }
@@ -2322,6 +2343,7 @@ impl SubLevelSystem {
     /// `applyAndRecordPointForce` at the propeller, an impulse over the step.
     /// The point is already in the world.
     fn apply_thrusts(&mut self) {
+        let air = self.air;
         for thrust in &self.thrusts {
             if !self.is_active(thrust.sublevel) {
                 continue;
@@ -2332,11 +2354,26 @@ impl SubLevelSystem {
             else {
                 continue;
             };
-            body.apply_impulse_at_point(
-                Vector::from(thrust.force) * SUBSTEP_DT,
-                Point::from(thrust.point),
-                true,
-            );
+            if let Some((local_dir, airflow)) = thrust.substep_airflow {
+                let world_point = body.position().transform_point(&Point::from(thrust.point));
+                let rotation = *body.rotation();
+                let world_dir = rotation.transform_vector(&Vector::from(local_dir));
+                let scaling = if airflow.abs() <= 0.001 {
+                    1.0
+                } else {
+                    ((airflow + body.linvel().dot(&world_dir)) / airflow).clamp(0.0, 1.0)
+                };
+                let pressure = air.pressure(world_point.y);
+                let world_force =
+                    rotation.transform_vector(&Vector::from(thrust.force)) * (scaling * pressure);
+                body.apply_impulse_at_point(world_force * SUBSTEP_DT, world_point, true);
+            } else {
+                body.apply_impulse_at_point(
+                    Vector::from(thrust.force) * SUBSTEP_DT,
+                    Point::from(thrust.point),
+                    true,
+                );
+            }
         }
     }
 
@@ -2924,6 +2961,7 @@ impl SubLevelSystem {
                         &rotation,
                         &inverse_rotation,
                         air,
+                        SUBSTEP_DT,
                         centre.into(),
                         normal.into(),
                         surface.parallel_drag,
@@ -4109,9 +4147,7 @@ mod tests {
         let mut system = SubLevelSystem::new(Air::default());
         // A slack 11-block rope anchored 1.5 blocks above a flat floor at y = 64.0
         // (`flat_ground(request, 64)` fills y < 64). Without ground it would sag to y ~ 60.5.
-        let points: Vec<[f32; 3]> = (0..12)
-            .map(|i| [i as f32 * 0.4, 65.5, 0.0])
-            .collect();
+        let points: Vec<[f32; 3]> = (0..12).map(|i| [i as f32 * 0.4, 65.5, 0.0]).collect();
         let strand = RopeStrand {
             id: 42,
             points,
@@ -4141,11 +4177,7 @@ mod tests {
         assert_eq!(settled.len(), 12);
         // Interior rope points must rest on top of the y=64.0 floor (radius 0.125), never fall underground.
         for pt in &settled[1..settled.len() - 1] {
-            assert!(
-                pt[1] >= 64.0,
-                "rope point fell through ground: y={}",
-                pt[1]
-            );
+            assert!(pt[1] >= 64.0, "rope point fell through ground: y={}", pt[1]);
         }
 
         // Removing the rope releases its static surroundings cells cleanly.
@@ -5179,6 +5211,7 @@ mod tests {
             sublevel: pushed,
             point: at,
             force: [0.0, 50.0, 0.0],
+            substep_airflow: None,
         }]);
         system.step();
         let bodies = system.snapshots();
@@ -5539,6 +5572,7 @@ mod tests {
                     local_linvel: [0.0; 3],
                     boxes: wheel_boxes.clone(),
                     surfaces: Vec::new(),
+                    collides: true,
                 })
                 .collect();
             system.set_contraptions(&wheels);
@@ -5593,6 +5627,45 @@ mod tests {
             resumed.position[1] < 19.5,
             "resumed sublevel should fall after surroundings arrive, got y={}",
             resumed.position[1]
+        );
+    }
+
+    #[test]
+    fn substep_local_thrust_follows_body_without_phantom_torque() {
+        let mut system = SubLevelSystem::new(Air::new(63, 320));
+        let id = system.spawn([0.0, 63.0, 0.0]);
+        system.set_content(
+            id,
+            Content {
+                pivot_offset: [0.5; 3],
+                voxels: vec![Voxel::cube([0, 0, 0], 10.0)],
+            },
+        );
+        serve(&mut system, 0);
+        system.set_velocities(id, [30.0, 0.0, 0.0], [0.0, 0.0, 0.0]);
+        system.set_thrusts(&[Thrust {
+            sublevel: id,
+            point: [0.0, 0.0, 0.0],
+            force: [100.0, 0.0, 0.0],
+            substep_airflow: Some(([-1.0, 0.0, 0.0], 60.0)),
+        }]);
+        let step = system.step();
+        let snap = &step.bodies[0];
+        assert!(
+            snap.linear_velocity[0] > 30.0,
+            "thrust should accelerate along +X: {:?}",
+            snap.linear_velocity
+        );
+        let ang_mag = snap
+            .angular_velocity
+            .iter()
+            .map(|v| v * v)
+            .sum::<f32>()
+            .sqrt();
+        assert!(
+            ang_mag < 1.0e-4,
+            "local substep thrust through COM should not create phantom torque: {:?}",
+            snap.angular_velocity
         );
     }
 }

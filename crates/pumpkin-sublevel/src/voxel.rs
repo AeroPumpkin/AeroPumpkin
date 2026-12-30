@@ -240,16 +240,19 @@ impl Voxel {
     }
 }
 
-/// Whether `at` holds a cube of `material` that no box has taken yet.
+/// Whether `at` holds a cube of `material` and `mass` that no box has taken yet.
 fn free_cube(
     cubes: &HashMap<[i32; 3], &Voxel>,
     merged: &HashSet<[i32; 3]>,
     at: [i32; 3],
     material: Material,
+    mass: f32,
 ) -> bool {
-    cubes
-        .get(&at)
-        .is_some_and(|voxel| voxel.material == material && !merged.contains(&at))
+    cubes.get(&at).is_some_and(|voxel| {
+        voxel.material == material
+            && voxel.mass.to_bits() == mass.to_bits()
+            && !merged.contains(&at)
+    })
 }
 
 /// Every collision box of a grid of voxels, in the frame whose origin sits
@@ -301,21 +304,26 @@ fn merge_cubes(voxels: &[Voxel], origin: [f32; 3]) -> Vec<MaterialBox> {
             continue;
         }
         let material = cubes[start].material;
+        let unit_mass = cubes[start].mass;
         let [x, y, z] = *start;
         // Along x, then the whole row along z, then the whole rectangle in y.
+        // Only cubes with the same per-block mass merge so centre of mass and
+        // inertia are preserved when light and heavy blocks sit side by side.
         let mut x1 = x;
-        while free_cube(&cubes, &merged, [x1 + 1, y, z], material) {
+        while free_cube(&cubes, &merged, [x1 + 1, y, z], material, unit_mass) {
             x1 += 1;
         }
-        let row_fits =
-            |at_z: i32| (x..=x1).all(|at_x| free_cube(&cubes, &merged, [at_x, y, at_z], material));
+        let row_fits = |at_z: i32| {
+            (x..=x1).all(|at_x| free_cube(&cubes, &merged, [at_x, y, at_z], material, unit_mass))
+        };
         let mut z1 = z;
         while row_fits(z1 + 1) {
             z1 += 1;
         }
         let layer_fits = |at_y: i32| {
             (z..=z1).all(|at_z| {
-                (x..=x1).all(|at_x| free_cube(&cubes, &merged, [at_x, at_y, at_z], material))
+                (x..=x1)
+                    .all(|at_x| free_cube(&cubes, &merged, [at_x, at_y, at_z], material, unit_mass))
             })
         };
         let mut y1 = y;
@@ -493,5 +501,19 @@ mod tests {
         ];
         assert_eq!(solid_bounds(&voxels), Some([[2, 5, 4], [3, 7, 6]]));
         assert_eq!(solid_bounds(&[Voxel::liquid([0, 0, 0])]), None);
+    }
+
+    #[test]
+    fn different_mass_cubes_do_not_merge() {
+        let voxels = [Voxel::cube([0, 0, 0], 4.0), Voxel::cube([1, 0, 0], 0.25)];
+        let boxes = collision_boxes(&voxels, [0.0; 3]);
+        assert_eq!(boxes.len(), 2);
+        let com_x = boxes.iter().map(|b| b.centre[0] * b.mass).sum::<f32>()
+            / boxes.iter().map(|b| b.mass).sum::<f32>();
+        let expected = (0.5 * 4.0 + 1.5 * 0.25) / 4.25;
+        assert!(
+            (com_x - expected).abs() < 1.0e-5,
+            "com_x {com_x} != {expected}"
+        );
     }
 }

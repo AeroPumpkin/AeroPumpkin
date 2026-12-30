@@ -98,6 +98,7 @@ pub(crate) struct SublevelContraptionSnapshot {
     pub axis: Axis,
     pub angle_deg: f32,
     pub angle_delta_deg: f32,
+    pub is_propeller: bool,
     pub blocks: Vec<(BlockPos, BlockStateId)>,
 }
 
@@ -2769,12 +2770,10 @@ impl ControlledContraptionEntity {
             .data
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if data.disassembled
-            || data.blocks.is_empty()
-            || matches!(data.kind, ContraptionKind::PropellerBearing)
-        {
+        if data.disassembled || data.blocks.is_empty() {
             return None;
         }
+        let is_propeller = matches!(data.kind, ContraptionKind::PropellerBearing);
         let origin = contraption_origin(&data, self.entity.pos.load());
         let (angle_deg, angle_delta_deg) = if data.kind.is_translating() {
             (0.0, 0.0)
@@ -2796,6 +2795,7 @@ impl ControlledContraptionEntity {
             axis: data.rotation_axis,
             angle_deg,
             angle_delta_deg,
+            is_propeller,
             blocks,
         })
     }

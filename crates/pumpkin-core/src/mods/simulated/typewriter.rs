@@ -701,9 +701,16 @@ pub(crate) fn key_interaction(player: &Arc<Player>, mut data: &[u8]) {
     ) else {
         return;
     };
+    // GLFW_RELEASE = 0, GLFW_PRESS = 1; ignore GLFW_REPEAT (2) so held keys
+    // are not misread as releases.
+    let pressed = match action {
+        GLFW_PRESS => true,
+        0 => false,
+        _ => return,
+    };
     let world = player.world();
     if let Some(typewriter) = typewriter_at(&world, &world_position) {
-        typewriter.on_key_interaction(&world, player, key, action == GLFW_PRESS);
+        typewriter.on_key_interaction(&world, player, key, pressed);
     }
 }
 
