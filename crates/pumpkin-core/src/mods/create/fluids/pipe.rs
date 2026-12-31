@@ -61,12 +61,69 @@ const PUMP_PROPAGATION_DELAY: i64 = 5;
 
 /// Visual fluid flow stored on a pipe BE for client rendering (`FluidTransportBehaviour`).
 #[derive(Default)]
-struct PipeFlowVisual {
+pub(in crate::mods) struct PipeFlowVisual {
     fluid: FluidStack,
     inbound_dir: Option<BlockDirection>,
     outbound_dir: Option<BlockDirection>,
     pressure: f32,
     ttl: i32,
+}
+
+impl PipeFlowVisual {
+    pub(in crate::mods) fn note(
+        &mut self,
+        fluid: &FluidStack,
+        inbound: Option<BlockDirection>,
+        outbound: Option<BlockDirection>,
+        pressure: f32,
+    ) -> bool {
+        let changed = !self.fluid.same_fluid(fluid)
+            || self.inbound_dir != inbound
+            || self.outbound_dir != outbound
+            || (self.pressure - pressure).abs() > 1.0;
+        self.fluid = fluid.clone();
+        self.inbound_dir = inbound;
+        self.outbound_dir = outbound;
+        self.pressure = pressure;
+        self.ttl = 10;
+        changed
+    }
+
+    pub(in crate::mods) fn tick(&mut self) -> bool {
+        if self.ttl > 0 {
+            self.ttl -= 1;
+            if self.ttl == 0 {
+                self.fluid = FluidStack::EMPTY;
+                self.pressure = 0.0;
+                return true;
+            }
+        }
+        false
+    }
+
+    pub(in crate::mods) fn write_nbt(&self, nbt: &mut NbtCompound) {
+        if self.fluid.is_empty() || self.pressure <= 0.0 {
+            return;
+        }
+        for (dir, inbound) in [(self.inbound_dir, true), (self.outbound_dir, false)] {
+            let Some(side) = dir else {
+                continue;
+            };
+            let mut conn = NbtCompound::new();
+            conn.put(
+                "Pressure",
+                NbtTag::List(vec![
+                    NbtTag::Float(if inbound { self.pressure } else { 0.0 }),
+                    NbtTag::Float(if inbound { 0.0 } else { self.pressure }),
+                ]),
+            );
+            let mut flow = NbtCompound::new();
+            flow.put_compound("Fluid", self.fluid.write_nbt());
+            flow.put_bool("In", inbound);
+            conn.put_compound("Flow", flow);
+            nbt.put_compound(direction_name(side), conn);
+        }
+    }
 }
 
 /// Create's `FluidPipeBlockEntity` / `StraightPipeBlockEntity`.
@@ -99,20 +156,11 @@ impl FluidPipeBlockEntity {
         outbound: Option<BlockDirection>,
         pressure: f32,
     ) {
-        let mut v = self
+        let changed = self
             .visual
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let changed = !v.fluid.same_fluid(fluid)
-            || v.inbound_dir != inbound
-            || v.outbound_dir != outbound
-            || (v.pressure - pressure).abs() > 1.0;
-        v.fluid = fluid.clone();
-        v.inbound_dir = inbound;
-        v.outbound_dir = outbound;
-        v.pressure = pressure;
-        v.ttl = 10;
-        drop(v);
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .note(fluid, inbound, outbound, pressure);
         if changed && let Some(be) = world.get_block_entity(&self.position) {
             world.update_block_entity(&be);
         }
@@ -137,55 +185,21 @@ impl BlockEntity for FluidPipeBlockEntity {
     }
 
     fn tick(&self, world: &Arc<World>) {
-        let cleared = {
-            let mut v = self
-                .visual
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if v.ttl > 0 {
-                v.ttl -= 1;
-                if v.ttl == 0 {
-                    v.fluid = FluidStack::EMPTY;
-                    v.pressure = 0.0;
-                    true
-                } else {
-                    false
-                }
-            } else {
-                false
-            }
-        };
+        let cleared = self
+            .visual
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .tick();
         if cleared && let Some(be) = world.get_block_entity(&self.position) {
             world.update_block_entity(&be);
         }
     }
 
     fn write_nbt(&self, nbt: &mut NbtCompound) {
-        let v = self
-            .visual
+        self.visual
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if v.fluid.is_empty() || v.pressure <= 0.0 {
-            return;
-        }
-        for (dir, inbound) in [(v.inbound_dir, true), (v.outbound_dir, false)] {
-            let Some(side) = dir else {
-                continue;
-            };
-            let mut conn = NbtCompound::new();
-            conn.put(
-                "Pressure",
-                NbtTag::List(vec![
-                    NbtTag::Float(if inbound { v.pressure } else { 0.0 }),
-                    NbtTag::Float(if inbound { 0.0 } else { v.pressure }),
-                ]),
-            );
-            let mut flow = NbtCompound::new();
-            flow.put_compound("Fluid", v.fluid.write_nbt());
-            flow.put_bool("In", inbound);
-            conn.put_compound("Flow", flow);
-            nbt.put_compound(direction_name(side), conn);
-        }
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .write_nbt(nbt);
     }
 
     fn from_nbt(nbt: &NbtCompound, position: BlockPos) -> Self
@@ -608,10 +622,15 @@ impl PumpBlockEntity {
 
         // Sync visual fluid flow on traversed pipes.
         for &(pipe_pos, in_dir, out_dir) in in_pipes.iter().chain(out_pipes.iter()) {
-            if let Some(be) = world.get_block_entity(&pipe_pos)
-                && let Some(pipe_be) = be.as_any().downcast_ref::<FluidPipeBlockEntity>()
-            {
-                pipe_be.note_flow(world, &actual, in_dir, out_dir, speed);
+            if let Some(be) = world.get_block_entity(&pipe_pos) {
+                if let Some(pipe_be) = be.as_any().downcast_ref::<FluidPipeBlockEntity>() {
+                    pipe_be.note_flow(world, &actual, in_dir, out_dir, speed);
+                } else if let Some(copycat_be) =
+                    be.as_any()
+                        .downcast_ref::<crate::mods::copycats::CopycatsBlockEntity>()
+                {
+                    copycat_be.note_flow(world, &actual, in_dir, out_dir, speed);
+                }
             }
         }
     }
@@ -1043,7 +1062,7 @@ fn can_connect_pipe(world: &World, pos: &BlockPos, side: BlockDirection) -> bool
     let neighbor = pos.offset(side.to_offset());
     let (block, state) = world.get_block_and_state(&neighbor);
     if is_pipe_like(block) {
-        if block.name == FLUID_PIPE {
+        if matches!(block.name, FLUID_PIPE | "copycats:copycat_fluid_pipe") {
             return true;
         }
         return pipe_open_towards(block, state.id, side.opposite())
@@ -1106,6 +1125,109 @@ fn update_pipe_state(
     set_props(block, state, &props)
 }
 
+/// `FluidPipeBlock.getStateForPlacement` shared by `create:fluid_pipe` and
+/// `copycats:copycat_fluid_pipe`.
+pub(in crate::mods) fn pipe_on_place(args: &OnPlaceArgs<'_>) -> BlockStateId {
+    let base = set_props(
+        args.block,
+        args.block.default_state.id,
+        &[("waterlogged", bool_str(args.replacing.water_source()))],
+    );
+    let looking = args.player.get_entity().get_entity_facing_order()[0].to_block_direction();
+    update_pipe_state(args.world, args.block, base, looking, None, args.position)
+}
+
+/// `FluidPipeBlock.updateShape` shared by `create:fluid_pipe` and
+/// `copycats:copycat_fluid_pipe`.
+pub(in crate::mods) fn pipe_neighbor_update(
+    args: &GetStateForNeighborUpdateArgs<'_>,
+) -> BlockStateId {
+    if args.state_id.is_waterlogged() {
+        args.world.schedule_fluid_tick(
+            &Fluid::WATER,
+            *args.position,
+            Fluid::WATER.flow.tick_delay,
+            TickPriority::Normal,
+        );
+    }
+    update_pipe_state(
+        args.world,
+        args.block,
+        args.state_id,
+        args.direction,
+        Some(args.direction.opposite()),
+        args.position,
+    )
+}
+
+/// `GlassFluidPipeBlock.updateShape` shared by `create:glass_fluid_pipe` and
+/// `copycats:copycat_glass_fluid_pipe`.
+pub(in crate::mods) fn glass_pipe_neighbor_update(
+    args: &GetStateForNeighborUpdateArgs<'_>,
+) -> BlockStateId {
+    if args.state_id.is_waterlogged() {
+        args.world.schedule_fluid_tick(
+            &Fluid::WATER,
+            *args.position,
+            Fluid::WATER.flow.tick_delay,
+            TickPriority::Normal,
+        );
+    }
+    args.state_id
+}
+
+/// `FluidPipeBlock.getAxis`: returns the axis of a straight 2-way pipe, or
+/// `None` if the pipe is an elbow, tee, cross, or closed.
+#[must_use]
+pub(in crate::mods) fn straight_pipe_axis(state: BlockStateId) -> Option<Axis> {
+    let open_count = BlockDirection::all()
+        .iter()
+        .filter(|d| flag(state, direction_name(**d)))
+        .count();
+    if open_count != 2 {
+        return None;
+    }
+    [Axis::X, Axis::Y, Axis::Z].into_iter().find(|&a| {
+        BlockDirection::all()
+            .iter()
+            .filter(|d| d.to_axis() == a)
+            .all(|d| flag(state, direction_name(*d)))
+    })
+}
+
+/// `AxisPipeBlock.toRegularPipe` / `CopycatGlassFluidPipeBlock.toRegularPipe`.
+#[must_use]
+pub(in crate::mods) fn glass_to_regular_pipe_state(
+    world: &World,
+    pos: &BlockPos,
+    pipe: &Block,
+    glass_state: BlockStateId,
+) -> BlockStateId {
+    let axis = match mods::state_prop(glass_state, "axis") {
+        Some("x") => Axis::X,
+        Some("z") => Axis::Z,
+        _ => Axis::Y,
+    };
+    let side = [
+        BlockDirection::East,
+        BlockDirection::Up,
+        BlockDirection::South,
+    ]
+    .into_iter()
+    .find(|d| d.to_axis() == axis)
+    .unwrap_or(BlockDirection::Up);
+    let base_props: Vec<(&str, &str)> = BlockDirection::all()
+        .iter()
+        .map(|d| (direction_name(*d), bool_str(d.to_axis() == axis)))
+        .chain(std::iter::once((
+            "waterlogged",
+            bool_str(flag(glass_state, "waterlogged")),
+        )))
+        .collect();
+    let base = set_props(pipe, pipe.default_state.id, &base_props);
+    update_pipe_state(world, pipe, base, side, None, pos)
+}
+
 // ---------------------------------------------------------------------------
 // Block Behaviours
 // ---------------------------------------------------------------------------
@@ -1125,13 +1247,7 @@ impl BlockBehaviour for FluidPipeBlock {
     /// every side open (Create registers no default), so a pipe in the open
     /// ends up a straight pair along the look, not a six-way cross.
     fn on_place(&self, args: OnPlaceArgs<'_>) -> BlockStateId {
-        let base = set_props(
-            args.block,
-            args.block.default_state.id,
-            &[("waterlogged", bool_str(args.replacing.water_source()))],
-        );
-        let looking = args.player.get_entity().get_entity_facing_order()[0].to_block_direction();
-        update_pipe_state(args.world, args.block, base, looking, None, args.position)
+        pipe_on_place(&args)
     }
 
     fn placed(&self, args: PlacedArgs<'_>) {
@@ -1149,22 +1265,7 @@ impl BlockBehaviour for FluidPipeBlock {
         &self,
         args: GetStateForNeighborUpdateArgs<'_>,
     ) -> BlockStateId {
-        if args.state_id.is_waterlogged() {
-            args.world.schedule_fluid_tick(
-                &Fluid::WATER,
-                *args.position,
-                Fluid::WATER.flow.tick_delay,
-                TickPriority::Normal,
-            );
-        }
-        update_pipe_state(
-            args.world,
-            args.block,
-            args.state_id,
-            args.direction,
-            Some(args.direction.opposite()),
-            args.position,
-        )
+        pipe_neighbor_update(&args)
     }
 
     fn use_with_item(&self, args: UseWithItemArgs<'_>) -> BlockActionResult {
@@ -1195,16 +1296,9 @@ impl BlockBehaviour for FluidPipeBlock {
             if args.player.get_entity().is_sneaking() {
                 return wrench::use_on(&args);
             }
-            if let Some(glass) = Block::from_registry_key(GLASS_FLUID_PIPE) {
-                let axis = [Axis::X, Axis::Y, Axis::Z]
-                    .into_iter()
-                    .find(|&a| {
-                        BlockDirection::all()
-                            .iter()
-                            .filter(|d| d.to_axis() == a)
-                            .all(|d| flag(state, direction_name(*d)))
-                    })
-                    .unwrap_or(Axis::Y);
+            if let Some(axis) = straight_pipe_axis(state)
+                && let Some(glass) = Block::from_registry_key(GLASS_FLUID_PIPE)
+            {
                 let next = set_props(
                     glass,
                     glass.default_state.id,
@@ -1316,15 +1410,7 @@ impl BlockBehaviour for GlassFluidPipeBlock {
         &self,
         args: GetStateForNeighborUpdateArgs<'_>,
     ) -> BlockStateId {
-        if args.state_id.is_waterlogged() {
-            args.world.schedule_fluid_tick(
-                &Fluid::WATER,
-                *args.position,
-                Fluid::WATER.flow.tick_delay,
-                TickPriority::Normal,
-            );
-        }
-        args.state_id
+        glass_pipe_neighbor_update(&args)
     }
 
     fn use_with_item(&self, args: UseWithItemArgs<'_>) -> BlockActionResult {
@@ -1334,31 +1420,7 @@ impl BlockBehaviour for GlassFluidPipeBlock {
             }
             if let Some(pipe) = Block::from_registry_key(FLUID_PIPE) {
                 let state = args.world.get_block_state_id(args.position);
-                // `AxisPipeBlock.toRegularPipe`: the pipe starts open along the
-                // axis's positive way, then `updateBlockState` from there.
-                let axis = match mods::state_prop(state, "axis") {
-                    Some("x") => Axis::X,
-                    Some("z") => Axis::Z,
-                    _ => Axis::Y,
-                };
-                let side = [
-                    BlockDirection::East,
-                    BlockDirection::Up,
-                    BlockDirection::South,
-                ]
-                .into_iter()
-                .find(|d| d.to_axis() == axis)
-                .unwrap_or(BlockDirection::Up);
-                let base_props: Vec<(&str, &str)> = BlockDirection::all()
-                    .iter()
-                    .map(|d| (direction_name(*d), bool_str(d.to_axis() == axis)))
-                    .chain(std::iter::once((
-                        "waterlogged",
-                        bool_str(flag(state, "waterlogged")),
-                    )))
-                    .collect();
-                let base = set_props(pipe, pipe.default_state.id, &base_props);
-                let next = update_pipe_state(args.world, pipe, base, side, None, args.position);
+                let next = glass_to_regular_pipe_state(args.world, args.position, pipe, state);
                 args.world
                     .set_block_state(args.position, next, BlockFlags::NOTIFY_ALL);
                 args.world

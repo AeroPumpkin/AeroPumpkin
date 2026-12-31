@@ -554,6 +554,17 @@ pub fn ported_items(namespace: &str, names: &[&str]) -> Box<[u16]> {
         .collect()
 }
 
+/// The item ids of all block items in `namespace` matching `predicate`; none
+/// when the port is switched off.
+#[must_use]
+pub fn ported_items_matching(namespace: &str, predicate: impl Fn(&str) -> bool) -> Box<[u16]> {
+    ported_blocks_matching(namespace, predicate)
+        .iter()
+        .filter_map(|&block_id| Item::from_registry_key(Block::from_id(block_id).name))
+        .map(|item| item.id)
+        .collect()
+}
+
 /// The server config files to send a modded client: those of the loader and
 /// of Sable,
 /// then those of the installed profile's pack. A client only loads a mod's

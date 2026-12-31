@@ -959,24 +959,31 @@ const fn powered_name(powered: bool) -> &'static str {
 }
 
 /// `RotatedPillarKineticBlock.getStateForPlacement`, as shafts and encased
-/// shafts share it: the axis of the shafts beside the block, or the one
-/// clicked when sneaking, or the way the player looks.
+/// shafts share it: the axis of the shafts beside the block when not sneaking,
+/// the clicked face's axis when sneaking, else the way the player looks.
 pub(crate) fn shaft_on(args: &OnPlaceArgs<'_>) -> BlockStateId {
     let entity = args.player.get_entity();
     let axis = match preferred_axis(args.world, args.position) {
         Some(axis) if !entity.is_sneaking() => axis,
-        Some(_) => args.direction.to_axis(),
-        None => entity.get_entity_facing_order()[0]
+        _ if entity.is_sneaking() => args.direction.to_axis(),
+        _ => entity.get_entity_facing_order()[0]
             .to_block_direction()
             .to_axis(),
     };
-    with(
+    let state = with(
         args.block,
         args.block.default_state.id,
         "axis",
         axis_name(axis),
     )
-    .unwrap_or(args.block.default_state.id)
+    .unwrap_or(args.block.default_state.id);
+    with(
+        args.block,
+        state,
+        "waterlogged",
+        powered_name(args.replacing.water_source()),
+    )
+    .unwrap_or(state)
 }
 
 /// Create's `ShaftBlock`, and the encased shafts with it: a shaft along an axis.
@@ -1034,19 +1041,19 @@ impl BlockBehaviour for ShaftBlock {
     }
 }
 
-/// Create's `CogWheelBlock.getStateForPlacement` by `getAxisForPlacement`:
-/// the axis of the small cog it is placed against, or of the shafts beside
-/// it, or the face clicked when sneaking.
-/// Create's `CogWheelBlock.getStateForPlacement` by `getAxisForPlacement`:
-/// for a large one on a rotation speed controller, across the controller's
-/// shaft; else on the axis of the small cog it is placed against, or of the
-/// shafts beside it, or the face clicked when sneaking.
+/// Create's `CogWheelBlock.getStateForPlacement` by `getAxisForPlacement`
+/// (shared with Copycats+ and Design n' Decor cogwheels): for a large one on a
+/// rotation speed controller, across the controller's shaft; else on the axis
+/// of the small cog it is placed against, or of the shafts beside it, or the
+/// face clicked when sneaking.
 pub(in crate::mods) fn cog_on(args: &OnPlaceArgs<'_>) -> BlockStateId {
     let entity = args.player.get_entity();
     let axis = if entity.is_sneaking() {
         args.direction.to_axis()
     } else {
-        let against = args.position.offset(args.direction.opposite().to_offset());
+        // `args.direction` is `clicked_face.opposite()`, pointing from the new
+        // block back into the block it is being placed against.
+        let against = args.position.offset(args.direction.to_offset());
         let (block, state) = args.world.get_block_and_state(&against);
         let (below_block, below_state) = args.world.get_block_and_state(&args.position.down());
         let controller_below = rotation(below_block, below_state.id)
@@ -1071,13 +1078,20 @@ pub(in crate::mods) fn cog_on(args: &OnPlaceArgs<'_>) -> BlockStateId {
             .or_else(|| preferred_axis(args.world, args.position))
             .unwrap_or(args.direction.to_axis())
     };
-    with(
+    let state = with(
         args.block,
         args.block.default_state.id,
         "axis",
         axis_name(axis),
     )
-    .unwrap_or(args.block.default_state.id)
+    .unwrap_or(args.block.default_state.id);
+    with(
+        args.block,
+        state,
+        "waterlogged",
+        powered_name(args.replacing.water_source()),
+    )
+    .unwrap_or(state)
 }
 
 /// `CogWheelBlock.canSurvive` by `isValidCogwheelPosition`: no cogwheel may
@@ -1228,13 +1242,27 @@ pub(in crate::mods) fn is_replaceable(world: &World, pos: BlockPos) -> bool {
     state.is_air() || state.replaceable()
 }
 
+fn is_dedicated_cogwheel(name: &str) -> bool {
+    matches!(
+        name,
+        "create:cogwheel"
+            | "create:large_cogwheel"
+            | "copycats:copycat_cogwheel"
+            | "copycats:copycat_large_cogwheel"
+            | "simulated:auger_cog"
+    ) || crate::mods::dndecor::is_small_cogwheel(name)
+        || crate::mods::dndecor::is_large_cogwheel(name)
+}
+
 /// `CogwheelBlockItem.onItemUseFirst`'s target lookup on any cogwheel,
-/// dedicated or built into another block: `LargeCogHelper`, `SmallCogHelper`
-/// and `DiagonalCogHelper`; then `SpeedControllerBlock.useItemOn`'s, for a
+/// dedicated or built into another block: `LargeCogHelper`, `SmallCogHelper`,
+/// `DiagonalCogHelper`, `IntegratedSmallCogHelper`, and
+/// `IntegratedLargeCogHelper`; then `SpeedControllerBlock.useItemOn`'s, for a
 /// large one held onto the controller.
 fn cogwheel_helper_target(
     world: &World,
     location: BlockPos,
+    face: BlockDirection,
     cursor: Vector3<f32>,
     large_held: bool,
 ) -> Option<(BlockPos, Axis)> {
@@ -1243,7 +1271,11 @@ fn cogwheel_helper_target(
     if clicked.cog == Cog::None {
         return None;
     }
-    if hit_on_shaft(clicked.axis, cursor) {
+    if is_dedicated_cogwheel(clicked_block.name) {
+        if hit_on_shaft(clicked.axis, cursor) {
+            return None;
+        }
+    } else if face.to_axis() == clicked.axis {
         return None;
     }
     // `SmallCogHelper`: a small one on a small one, in line with it.
@@ -1304,9 +1336,10 @@ fn large_cog_on_controller(world: &World, location: BlockPos) -> Option<(BlockPo
         .then_some((new_pos, new_axis))
 }
 
-/// Create's `CogwheelBlockItem`: right-clicking an existing cogwheel places a
-/// meshing cogwheel diagonally (large on small, small on large), inline
-/// (small on small), or perpendicular (large on large).
+/// Create's `CogwheelBlockItem` (shared with Copycats+ and Design n' Decor
+/// cogwheels): right-clicking an existing cogwheel places a meshing cogwheel
+/// diagonally (large on small, small on large), inline (small on small), or
+/// perpendicular (large on large).
 pub struct CogwheelItem<const LARGE: bool>;
 
 impl<const LARGE: bool> ItemMetadata for CogwheelItem<LARGE> {
@@ -1327,6 +1360,14 @@ impl<const LARGE: bool> ItemMetadata for CogwheelItem<LARGE> {
             } else {
                 "copycats:copycat_cogwheel"
             }],
+        ));
+        ids.extend(crate::mods::ported_items_matching(
+            "dndecor",
+            if LARGE {
+                crate::mods::dndecor::is_large_cogwheel
+            } else {
+                crate::mods::dndecor::is_small_cogwheel
+            },
         ));
         ids.into_boxed_slice()
     }
@@ -1373,7 +1414,8 @@ impl<const LARGE: bool> ItemBehaviour for CogwheelItem<LARGE> {
                 .flatten()
         };
         let Some((new_pos, new_axis)) =
-            cogwheel_helper_target(&world, location, cursor_pos, LARGE).or_else(on_controller)
+            cogwheel_helper_target(&world, location, face, cursor_pos, LARGE)
+                .or_else(on_controller)
         else {
             return BlockActionResult::Pass;
         };
@@ -1428,13 +1470,19 @@ pub(in crate::mods) fn place_by_helper(
 /// `CEquipment.placementAssistRange`.
 pub(in crate::mods) const PLACEMENT_ASSIST_RANGE: i32 = 12;
 
-/// Create's shaft item: a shaft in hand on a shaft goes on at the end of
-/// its line, as `ShaftBlock.PlacementHelper` on `PoleHelper` has it.
+/// Create's shaft item (and `copycats:copycat_shaft`): a shaft in hand on a
+/// shaft goes on at the end of its line, as `ShaftBlock.PlacementHelper` and
+/// `CopycatShaftBlock.PlacementHelper` on `PoleHelper` have it.
 pub struct ShaftItem;
 
 impl ItemMetadata for ShaftItem {
     fn ids() -> Box<[u16]> {
-        crate::mods::ported_items("create", &["create:shaft"])
+        let mut ids = crate::mods::ported_items("create", &["create:shaft"]).into_vec();
+        ids.extend(crate::mods::ported_items(
+            "copycats",
+            &["copycats:copycat_shaft"],
+        ));
+        ids.into_boxed_slice()
     }
 }
 
@@ -1446,14 +1494,27 @@ impl ItemBehaviour for ShaftItem {
         location: BlockPos,
         _face: BlockDirection,
         cursor_pos: Vector3<f32>,
-        _block: &Block,
+        block: &Block,
         _server: &crate::server::Server,
     ) -> BlockActionResult {
         if !player.may_build() || player.get_entity().is_sneaking() {
             return BlockActionResult::Pass;
         }
         let world = player.world();
-        let Some((new_pos, state)) = shaft_helper_target(&world, location, cursor_pos) else {
+        let Some(placed_block) = Block::from_item_id(item.item.id) else {
+            return BlockActionResult::Pass;
+        };
+        // `CopycatShaftBlock.useItemOn`: a regular shaft clicked on an
+        // unpainted copycat shaft paints it instead of extending the line.
+        if placed_block.name == "create:shaft"
+            && block.name == "copycats:copycat_shaft"
+            && crate::mods::copycats::is_unpainted_shaft(&world, &location)
+        {
+            return BlockActionResult::Pass;
+        }
+        let Some((new_pos, state)) =
+            shaft_helper_target(&world, location, cursor_pos, placed_block)
+        else {
             return BlockActionResult::Pass;
         };
         place_by_helper(&world, player, item, new_pos, state, Sound::BlockStonePlace)
@@ -1464,10 +1525,19 @@ impl ItemBehaviour for ShaftItem {
     }
 }
 
+/// Whether `name` is a shaft block matched by `ShaftBlock.PlacementHelper` and
+/// `CopycatShaftBlock.PlacementHelper`.
+fn is_shaft_pole(name: &str) -> bool {
+    matches!(
+        name,
+        "create:shaft" | "create:powered_shaft" | "copycats:copycat_shaft"
+    )
+}
+
 /// Whether the block at `pos` is a shaft along `axis` (`PoleHelper.matchesAxis`).
 fn is_shaft_along(world: &World, pos: &BlockPos, axis: Axis) -> bool {
     let (block, state) = world.get_block_and_state(pos);
-    block.name == "create:shaft" && rotation(block, state.id).is_some_and(|it| it.axis == axis)
+    is_shaft_pole(block.name) && rotation(block, state.id).is_some_and(|it| it.axis == axis)
 }
 
 /// `PoleHelper.getOffset`: of the two ways along the shaft's axis, the one
@@ -1477,14 +1547,19 @@ fn shaft_helper_target(
     world: &World,
     location: BlockPos,
     cursor: Vector3<f32>,
+    placed_block: &'static Block,
 ) -> Option<(BlockPos, BlockStateId)> {
     let (block, state) = world.get_block_and_state(&location);
-    if block.name != "create:shaft" {
+    if !is_shaft_pole(block.name) {
         return None;
     }
     let axis = rotation(block, state.id)?.axis;
-    let shaft = Block::from_registry_key("create:shaft")?;
-    let new_state = with(shaft, shaft.default_state.id, "axis", axis_name(axis))?;
+    let new_state = with(
+        placed_block,
+        placed_block.default_state.id,
+        "axis",
+        axis_name(axis),
+    )?;
     for direction in ordered_by_distance(cursor, |d| d.to_axis() == axis) {
         let mut check = location.offset(direction.to_offset());
         let mut poles = 0;

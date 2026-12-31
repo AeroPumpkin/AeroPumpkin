@@ -170,6 +170,9 @@ fn is_paintable_material_for(block_name: &str, slot: Option<&str>, mat_block: &B
             return false;
         }
     }
+    if PIPE_BLOCKS.contains(&block_name) && mat_block.name.ends_with("_bracket") {
+        return false;
+    }
     if HINGED_DOOR_BLOCKS.contains(&block_name)
         && (mat_block.name.ends_with("_door") || mods::block_has_tag(mat_block, "minecraft:doors"))
     {
@@ -203,6 +206,7 @@ pub struct CopycatsBlockEntity {
     kind: &'static str,
     position: BlockPos,
     data: Mutex<SingleMaterial>,
+    flow: Mutex<crate::mods::create::fluids::pipe::PipeFlowVisual>,
 }
 
 impl CopycatsBlockEntity {
@@ -212,6 +216,28 @@ impl CopycatsBlockEntity {
             kind,
             position,
             data: Mutex::new(SingleMaterial::default()),
+            flow: Mutex::new(crate::mods::create::fluids::pipe::PipeFlowVisual::default()),
+        }
+    }
+
+    pub(in crate::mods) fn note_flow(
+        &self,
+        world: &Arc<World>,
+        fluid: &crate::mods::create::fluids::FluidStack,
+        inbound: Option<BlockDirection>,
+        outbound: Option<BlockDirection>,
+        pressure: f32,
+    ) {
+        if !matches!(self.kind, BE_FLUID_PIPE | BE_GLASS_FLUID_PIPE) {
+            return;
+        }
+        let changed = self
+            .flow
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .note(fluid, inbound, outbound, pressure);
+        if changed {
+            self.sync(world);
         }
     }
 
@@ -284,6 +310,20 @@ impl BlockEntity for CopycatsBlockEntity {
         self.position
     }
 
+    fn tick(&self, world: &Arc<World>) {
+        if !matches!(self.kind, BE_FLUID_PIPE | BE_GLASS_FLUID_PIPE) {
+            return;
+        }
+        let cleared = self
+            .flow
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .tick();
+        if cleared {
+            self.sync(world);
+        }
+    }
+
     fn write_nbt(&self, nbt: &mut NbtCompound) {
         let d = self
             .data
@@ -297,6 +337,13 @@ impl BlockEntity for CopycatsBlockEntity {
         nbt.put_bool("EnableCT", d.enable_ct);
         if let NbtTag::Compound(mat) = block_state_to_nbt(d.material) {
             nbt.put_compound("Material", mat);
+        }
+        drop(d);
+        if matches!(self.kind, BE_FLUID_PIPE | BE_GLASS_FLUID_PIPE) {
+            self.flow
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .write_nbt(nbt);
         }
     }
 
@@ -970,6 +1017,20 @@ pub(in crate::mods) fn cogwheel_slot_from_hit(
     }
 }
 
+/// Whether the copycat shaft at `pos` still holds the default unpainted
+/// material (`CopycatShaftBlock.useItemOn` paints before `ShaftBlock` extends).
+#[must_use]
+pub(in crate::mods) fn is_unpainted_shaft(world: &World, pos: &BlockPos) -> bool {
+    world
+        .get_block_entity(pos)
+        .and_then(|be| {
+            be.as_any()
+                .downcast_ref::<CopycatKineticBlockEntity>()
+                .map(|shaft| !shaft.has_custom_material())
+        })
+        .unwrap_or(false)
+}
+
 /// Whether `slot` of the `CopycatCogwheelBlockEntity` at `pos` still holds the
 /// default `create:copycat_base` material.
 #[must_use]
@@ -1447,6 +1508,43 @@ fn handle_copycat_paint_or_wrench(args: &mut UseWithItemArgs<'_>) -> Option<Bloc
                     }
                     return Some(BlockActionResult::SuccessServer);
                 }
+            }
+        }
+        // `FluidPipeBlockMixin.onWrenched` & `CopycatGlassFluidPipeBlock.toRegularPipe`:
+        // wrenching an unpainted straight copycat pipe toggles to/from copycat glass pipe.
+        if !args.player.get_entity().is_sneaking() {
+            if block_name == "copycats:copycat_fluid_pipe" {
+                if let Some(axis) = crate::mods::create::fluids::pipe::straight_pipe_axis(state)
+                    && let Some(glass) =
+                        Block::from_registry_key("copycats:copycat_glass_fluid_pipe")
+                {
+                    let next = set_props(
+                        glass,
+                        glass.default_state.id,
+                        &[
+                            ("axis", axis_name(axis)),
+                            ("waterlogged", bool_str(flag(state, "waterlogged"))),
+                        ],
+                    );
+                    world.set_block_state(pos, next, BlockFlags::NOTIFY_ALL);
+                    world.add_block_entity(Arc::new(CopycatsBlockEntity::new(
+                        BE_GLASS_FLUID_PIPE,
+                        *pos,
+                    )));
+                    return Some(BlockActionResult::Success);
+                }
+                return Some(BlockActionResult::Pass);
+            }
+            if block_name == "copycats:copycat_glass_fluid_pipe" {
+                if let Some(pipe) = Block::from_registry_key("copycats:copycat_fluid_pipe") {
+                    let next = crate::mods::create::fluids::pipe::glass_to_regular_pipe_state(
+                        world, pos, pipe, state,
+                    );
+                    world.set_block_state(pos, next, BlockFlags::NOTIFY_ALL);
+                    world.add_block_entity(Arc::new(CopycatsBlockEntity::new(BE_FLUID_PIPE, *pos)));
+                    return Some(BlockActionResult::Success);
+                }
+                return Some(BlockActionResult::Pass);
             }
         }
         return Some(wrench::use_on(args));
@@ -1941,15 +2039,7 @@ fn place_copycat_state(args: &OnPlaceArgs<'_>) -> BlockStateId {
                 ],
             )
         }
-        "copycats:copycat_fluid_pipe" => {
-            let axis = clicked_face.to_axis();
-            let props: Vec<(&str, &str)> = BlockDirection::all()
-                .iter()
-                .map(|d| (direction_name(*d), bool_str(d.to_axis() == axis)))
-                .chain(std::iter::once(("waterlogged", wl)))
-                .collect();
-            set_props(block, base, &props)
-        }
+        "copycats:copycat_fluid_pipe" => crate::mods::create::fluids::pipe::pipe_on_place(args),
         "copycats:copycat_fence" | "copycats:copycat_pane" | "copycats:copycat_wall" => {
             set_props(block, base, &[("waterlogged", wl)])
         }
@@ -2081,6 +2171,21 @@ impl BlockBehaviour for CopycatsBlock {
             return BlockActionResult::PassToDefaultBlockAction;
         }
         BlockActionResult::Pass
+    }
+
+    fn get_state_for_neighbor_update(
+        &self,
+        args: GetStateForNeighborUpdateArgs<'_>,
+    ) -> BlockStateId {
+        match args.block.name {
+            "copycats:copycat_fluid_pipe" => {
+                crate::mods::create::fluids::pipe::pipe_neighbor_update(&args)
+            }
+            "copycats:copycat_glass_fluid_pipe" => {
+                crate::mods::create::fluids::pipe::glass_pipe_neighbor_update(&args)
+            }
+            _ => args.state_id,
+        }
     }
 
     fn on_neighbor_update(&self, args: OnNeighborUpdateArgs<'_>) {
@@ -2775,5 +2880,22 @@ mod tests {
             cogwheel_slot_from_hit(state, BlockDirection::North, Vector3::new(0.5, 0.8, 0.3125)),
             "shaft"
         );
+    }
+
+    #[test]
+    fn copycat_pipe_block_entity_writes_flow_nbt_alongside_material() {
+        let pos = BlockPos::new(2, 3, 4);
+        let be = CopycatsBlockEntity::new(BE_GLASS_FLUID_PIPE, pos);
+        be.flow.lock().unwrap().note(
+            &crate::mods::create::fluids::FluidStack::new("minecraft:water", 250),
+            Some(BlockDirection::North),
+            Some(BlockDirection::South),
+            32.0,
+        );
+        let mut nbt = NbtCompound::new();
+        be.write_nbt(&mut nbt);
+        assert!(nbt.get_compound("Material").is_some());
+        assert!(nbt.get_compound("north").is_some());
+        assert!(nbt.get_compound("south").is_some());
     }
 }
