@@ -672,18 +672,19 @@ impl CrushingWheelControllerBlockEntity {
     }
 
     /// `intakeItem`.
-    fn intake_item(&self, world: &Arc<World>, entity: &Arc<dyn EntityBase>, item: &ItemEntity) {
+    fn intake_item(&self, world: &Arc<World>, _entity: &Arc<dyn EntityBase>, item: &ItemEntity) {
         let stack = item
             .get_item_stack()
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone();
+        let taken = stack.item_count;
         let mut inventory = self.lock_inventory();
         inventory.clear();
         inventory.stacks[0] = stack;
         Self::item_inserted(&mut inventory);
         drop(inventory);
-        entity.get_entity().remove();
+        item.consume_or_remove(taken);
         self.send_data(world);
     }
 

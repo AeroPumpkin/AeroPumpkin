@@ -1360,16 +1360,7 @@ impl BeltBlockEntity {
         transported.prev_belt_position = transported.belt_position;
         inventory.to_insert.push(transported);
         drop(inventory);
-        let mut held = item
-            .get_item_stack()
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if held.item_count <= stack.item_count {
-            drop(held);
-            item.get_entity().remove();
-        } else {
-            held.item_count -= stack.item_count;
-        }
+        item.consume_or_remove(stack.item_count);
         self.send_data(world);
         true
     }

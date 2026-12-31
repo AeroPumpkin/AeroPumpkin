@@ -846,12 +846,11 @@ impl BlockBehaviour for GrindstoneDrainBlock {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone();
+        let before = current.item_count;
         let rem = drain.try_insert_stack(&world, current);
-        if rem.is_empty() {
-            item_ent.set_item_stack(ItemStack::EMPTY.clone());
-            base.remove();
-        } else {
-            item_ent.set_item_stack(rem);
+        let taken = before.saturating_sub(rem.item_count);
+        if taken > 0 {
+            item_ent.consume_or_remove(taken);
         }
     }
 }

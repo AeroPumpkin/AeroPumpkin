@@ -1233,11 +1233,12 @@ impl BlockBehaviour for BasinBlock {
         let Some(item) = args.entity.cast_any().downcast_ref::<ItemEntity>() else {
             return;
         };
-        let mut stack = item
+        let taken = item
             .get_item_stack()
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let taken = stack.clone();
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        let before = taken.item_count;
         let remainder = insert_into_basin(
             &mut basin
                 .state
@@ -1247,11 +1248,9 @@ impl BlockBehaviour for BasinBlock {
             &taken,
             false,
         );
-        if remainder.is_empty() {
-            drop(stack);
-            args.entity.get_entity().remove();
-        } else {
-            *stack = remainder;
+        let inserted = before.saturating_sub(remainder.item_count);
+        if inserted > 0 {
+            item.consume_or_remove(inserted);
         }
         basin.contents_changed();
         basin.changed.store(true, Ordering::Relaxed);

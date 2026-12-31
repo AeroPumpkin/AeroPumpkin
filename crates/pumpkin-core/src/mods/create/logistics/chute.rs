@@ -845,17 +845,21 @@ fn item_lands(world: &Arc<World>, entity: &dyn EntityBase) {
     if !belt::can_insert_from_side(&input, world, BlockDirection::Up) {
         return;
     }
-    let mut stack = item
-        .get_item_stack()
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let taken = std::mem::replace(&mut *stack, ItemStack::EMPTY.clone());
+    let taken = {
+        let stack = item
+            .get_item_stack()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if stack.is_empty() {
+            return;
+        }
+        stack.clone()
+    };
+    let before = taken.item_count;
     let remainder = belt::insert_from_side(&input, world, &taken, BlockDirection::Up);
-    if remainder.is_empty() {
-        drop(stack);
-        base.remove();
-    } else {
-        *stack = remainder;
+    let inserted = before.saturating_sub(remainder.item_count);
+    if inserted > 0 {
+        item.consume_or_remove(inserted);
     }
 }
 

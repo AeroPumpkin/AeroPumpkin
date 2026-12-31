@@ -1192,23 +1192,21 @@ impl BlockBehaviour for FunnelBlock {
             return;
         }
 
-        let mut stack = item
-            .get_item_stack()
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if stack.is_empty() {
-            return;
-        }
-        let before_count = stack.item_count;
-        let to_insert = stack.clone();
+        let to_insert = {
+            let stack = item
+                .get_item_stack()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if stack.is_empty() {
+                return;
+            }
+            stack.clone()
+        };
+        let before_count = to_insert.item_count;
         let remainder = try_insert(args.world, args.position, &to_insert, false);
-        if remainder.is_empty() {
-            *stack = ItemStack::EMPTY.clone();
-            drop(stack);
-            base.remove();
-        } else if remainder.item_count < before_count {
-            drop(stack);
-            item.set_item_stack(remainder);
+        let taken = before_count.saturating_sub(remainder.item_count);
+        if taken > 0 {
+            item.consume_or_remove(taken);
         }
     }
 

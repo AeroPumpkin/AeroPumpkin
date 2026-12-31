@@ -5647,7 +5647,53 @@ impl World {
         }
     }
 
-    pub fn drop_stack(self: &Arc<Self>, pos: &BlockPos, stack: ItemStack) {
+    /// Attempts to absorb `stack` into a compatible nearby `ItemEntity` when
+    /// `[world.item_merge]` `enabled` and `merge_on_spawn` are active.
+    /// Returns the absorbing `ItemEntity` once `stack` is completely absorbed.
+    fn try_merge_dropped_stack(
+        &self,
+        pos: Vector3<f64>,
+        stack: &mut ItemStack,
+        pickup_delay: u8,
+    ) -> Option<Arc<ItemEntity>> {
+        let cfg = self
+            .server
+            .upgrade()
+            .map(|server| server.advanced_config.world.item_merge)
+            .unwrap_or_default();
+        if !cfg.enabled || !cfg.merge_on_spawn || stack.is_empty() {
+            return None;
+        }
+        if self.server.upgrade().is_some_and(|server| {
+            server
+                .plugin_manager
+                .has_handlers::<crate::plugin::api::events::entity::item_spawn::ItemSpawnEvent>()
+        }) {
+            return None;
+        }
+        let hr = cfg.effective_horizontal_radius();
+        let vr = cfg.effective_vertical_radius();
+        let half = f64::from(EntityType::ITEM.dimension[0]) / 2.0;
+        let area = BoundingBox::new(
+            Vector3::new(pos.x - half - hr, pos.y - vr, pos.z - half - hr),
+            Vector3::new(
+                pos.x + half + hr,
+                pos.y + f64::from(EntityType::ITEM.dimension[1]) + vr,
+                pos.z + half + hr,
+            ),
+        );
+        for entity in self.get_entities_of_type_at_box(&area, |t| t.id == EntityType::ITEM.id) {
+            let Ok(item_entity) = Arc::downcast::<ItemEntity>(entity) else {
+                continue;
+            };
+            if item_entity.try_absorb_stack(stack, pickup_delay) && stack.is_empty() {
+                return Some(item_entity);
+            }
+        }
+        None
+    }
+
+    pub fn drop_stack(self: &Arc<Self>, pos: &BlockPos, mut stack: ItemStack) {
         if stack.is_empty() {
             return;
         }
@@ -5661,6 +5707,13 @@ impl World {
                 f64::from(pos.0.z) + 0.5 + r.random_range(-0.25..0.25),
             )
         };
+
+        if self
+            .try_merge_dropped_stack(spawn_pos, &mut stack, ItemEntity::DEFAULT_PICKUP_DELAY)
+            .is_some()
+        {
+            return;
+        }
 
         let entity = Entity::new(self.clone(), spawn_pos, &EntityType::ITEM);
         let mut item_event = crate::plugin::api::events::entity::item_spawn::ItemSpawnEvent::new(
@@ -5756,7 +5809,7 @@ impl World {
         self: &Arc<Self>,
         position: Vector3<f64>,
         velocity: Vector3<f64>,
-        stack: ItemStack,
+        mut stack: ItemStack,
     ) -> Option<Arc<ItemEntity>> {
         if stack.is_empty() {
             return None;
@@ -5783,6 +5836,12 @@ impl World {
                 self, position, velocity, &stack,
             );
             return None;
+        }
+
+        if let Some(merged) =
+            self.try_merge_dropped_stack(position, &mut stack, ItemEntity::DEFAULT_PICKUP_DELAY)
+        {
+            return Some(merged);
         }
 
         let entity = Entity::new(self.clone(), position, &EntityType::ITEM);

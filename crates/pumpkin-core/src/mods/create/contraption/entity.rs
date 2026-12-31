@@ -4740,27 +4740,24 @@ fn funnel_actor_succ(
         if !item.get_entity().is_alive() {
             continue;
         }
-        let mut stack = item
-            .get_item_stack()
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if stack.is_empty() {
-            continue;
-        }
-        if has_filter && !actor.funnel_filtering.test(&stack) {
-            continue;
-        }
+        let stack = {
+            let guard = item
+                .get_item_stack()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if guard.is_empty() {
+                continue;
+            }
+            if has_filter && !actor.funnel_filtering.test(&guard) {
+                continue;
+            }
+            guard.clone()
+        };
         let before = stack.item_count;
-        let remainder = insert_into_storages(storages, stack.clone());
-        if remainder.item_count == before {
-            continue;
-        }
-        if remainder.is_empty() {
-            *stack = ItemStack::EMPTY.clone();
-            drop(stack);
-            item.get_entity().remove();
-        } else {
-            *stack = remainder;
+        let remainder = insert_into_storages(storages, stack);
+        let taken = before.saturating_sub(remainder.item_count);
+        if taken > 0 {
+            item.consume_or_remove(taken);
         }
     }
 }

@@ -93,16 +93,7 @@ impl HopperMinecart {
                 (stack.clone(), stack.split(1))
             };
             if HopperBlockEntity::add_one_item(inventory.as_ref(), inventory.as_ref(), &one) {
-                let is_empty = {
-                    let stack = item
-                        .get_item_stack()
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    stack.is_empty()
-                };
-                if is_empty {
-                    item.get_entity().remove();
-                }
+                item.refill_or_remove();
                 return true;
             }
             let mut stack = item

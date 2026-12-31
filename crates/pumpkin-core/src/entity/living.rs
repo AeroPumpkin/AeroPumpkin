@@ -746,7 +746,7 @@ impl LivingEntity {
             return None;
         }
 
-        let (before, kept, taken, emptied) = {
+        let (before, kept, taken) = {
             let mut ground = item
                 .get_item_stack()
                 .lock()
@@ -765,7 +765,7 @@ impl LivingEntity {
                 ground.item_count
             };
             let taken = before.item_count.saturating_sub(left);
-            (before, kept, taken, ground.is_empty())
+            (before, kept, taken)
         };
         if taken == 0 {
             return None;
@@ -781,9 +781,7 @@ impl LivingEntity {
                 VarInt(i32::from(taken)),
             ),
         );
-        if emptied {
-            item.get_entity().remove();
-        }
+        item.refill_or_remove();
         Some(kept)
     }
 

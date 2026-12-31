@@ -380,19 +380,24 @@ fn try_process_in_world(world: &Arc<World>, item: &ItemEntity) -> bool {
     };
     let position = item.get_entity().pos.load();
     let velocity = item.get_entity().velocity.load();
-    if BULK_PRESSING || stack.item_count == 1 {
+    if BULK_PRESSING || (stack.item_count == 1 && !item.has_extra()) {
         // `RecipeApplier.applyRecipeOn(ItemEntity, ...)`: the first result
-        // takes the entity's place, the others fly on with it.
+        // takes the entity's place when no overflow remains; otherwise drop all
+        // outputs and consume this batch so the remaining raw items stay intact.
         let mut outputs = apply_recipe_on(&stack, recipe);
+        if item.has_extra() {
+            for out in outputs {
+                world.drop_stack_at(position, velocity, out);
+            }
+            item.consume_or_remove(stack.item_count);
+            return true;
+        }
         if outputs.is_empty() {
             item.get_entity().remove();
             return true;
         }
         let first = outputs.remove(0);
-        *item
-            .get_item_stack()
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = first;
+        item.set_item_stack(first);
         for stack in outputs {
             world.drop_stack_at(position, velocity, stack);
         }
@@ -402,11 +407,7 @@ fn try_process_in_world(world: &Arc<World>, item: &ItemEntity) -> bool {
     for stack in apply_recipe_on(&one, recipe) {
         world.drop_stack_at(position, offset_randomly(Vector3::default(), 0.05), stack);
     }
-    let mut held = item
-        .get_item_stack()
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    held.decrement(1);
+    item.consume_or_remove(1);
     true
 }
 

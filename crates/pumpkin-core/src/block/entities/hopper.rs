@@ -287,7 +287,7 @@ impl HopperBlockEntity {
                         if pickup_event.cancelled {
                             continue;
                         }
-                        let (backup, one_item, is_empty) = {
+                        let (backup, one_item) = {
                             let mut stack = item_entity
                                 .get_item_stack()
                                 .lock()
@@ -297,13 +297,10 @@ impl HopperBlockEntity {
                             }
                             let backup = stack.clone();
                             let one_item = stack.split(1);
-                            let is_empty = stack.is_empty();
-                            (backup, one_item, is_empty)
+                            (backup, one_item)
                         };
                         if Self::add_one_item(self, self, &one_item) {
-                            if is_empty {
-                                item_entity.get_entity().remove();
-                            }
+                            item_entity.refill_or_remove();
                             return true;
                         }
                         let mut stack = item_entity

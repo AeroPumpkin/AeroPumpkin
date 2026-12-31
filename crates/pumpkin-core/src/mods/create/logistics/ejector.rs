@@ -991,22 +991,15 @@ impl BlockBehaviour for WeightedEjectorBlock {
             return;
         };
         if let Some(item_entity) = args.entity.get_item_entity() {
-            let mut stack = item_entity
+            let stack = item_entity
                 .get_item_stack()
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .clone();
             let rem = ejector.insert(0, &stack, false);
-            if rem.item_count != stack.item_count {
-                stack = rem;
-                if stack.is_empty() {
-                    base.remove();
-                } else {
-                    *item_entity
-                        .get_item_stack()
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner) = stack;
-                }
+            let inserted = stack.item_count.saturating_sub(rem.item_count);
+            if inserted > 0 {
+                item_entity.consume_or_remove(inserted);
                 ejector.sync(&world);
             }
             return;

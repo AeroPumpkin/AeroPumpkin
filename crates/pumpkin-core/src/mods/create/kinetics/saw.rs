@@ -278,24 +278,13 @@ impl SawState {
             .item_count
             .min(stack.get_max_stack_size())
             .min(SLOT_LIMIT);
-        let remainder = stack.item_count - accepted;
         stack.item_count = accepted;
         let mut inventory = self.lock_inventory();
         inventory.clear();
         inventory.stacks[0] = stack.clone();
         drop(inventory);
         self.start(world, saw, &stack);
-        let mut held = item
-            .get_item_stack()
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if remainder == 0 {
-            drop(held);
-            item.get_entity().remove();
-        } else {
-            stack.item_count = remainder;
-            *held = stack;
-        }
+        item.consume_or_remove(accepted);
     }
 
     /// `useItemOn` with nothing in the hand: what the saw holds goes to the

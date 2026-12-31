@@ -438,14 +438,25 @@ fn apply_item_entity(world: &Arc<World>, item: &ItemEntity, kind: FanProcessingT
     let Some(mut outputs) = kind.process(world, &stack) else {
         return false;
     };
+    let pos = item.get_entity().pos.load();
+    let vel = item.get_entity().velocity.load();
+    if item.has_extra() {
+        *item
+            .fan_processing()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+        for out in outputs {
+            world.drop_stack_at(pos, vel, out);
+        }
+        item.consume_or_remove(stack.item_count);
+        return true;
+    }
     if outputs.is_empty() {
         item.get_entity().remove();
         return false;
     }
     let first = outputs.remove(0);
     item.set_item_stack(first);
-    let pos = item.get_entity().pos.load();
-    let vel = item.get_entity().velocity.load();
     for extra in outputs {
         world.drop_stack_at(pos, vel, extra);
     }

@@ -708,27 +708,28 @@ fn on_landed(world: &Arc<World>, position: &BlockPos, entity: &dyn EntityBase) {
     let Some(item) = entity.cast_any().downcast_ref::<ItemEntity>() else {
         return;
     };
-    let mut stack = item
-        .get_item_stack()
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if stack.is_empty() {
-        return;
-    }
+    let taken = {
+        let stack = item
+            .get_item_stack()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if stack.is_empty() {
+            return;
+        }
+        stack.clone()
+    };
     let Some(depot) = depot_at(world, position) else {
         return;
     };
-    let taken = std::mem::replace(&mut *stack, ItemStack::EMPTY.clone());
+    let before = taken.item_count;
     let remainder = depot.try_inserting_from_side(
         &TransportedItemStack::new(taken),
         BlockDirection::Down,
         false,
     );
-    if remainder.is_empty() {
-        drop(stack);
-        entity.get_entity().remove();
-    } else {
-        *stack = remainder;
+    let inserted = before.saturating_sub(remainder.item_count);
+    if inserted > 0 {
+        item.consume_or_remove(inserted);
     }
 }
 

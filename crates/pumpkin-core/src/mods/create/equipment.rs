@@ -1515,11 +1515,8 @@ impl ItemBehaviour for SandPaperItem {
                 if !ground.is_empty() && sandpaper_polish_result(ground.item).is_some() {
                     let single = ground.copy_with_count(1);
                     ground.decrement(1);
-                    let empty = ground.is_empty();
                     drop(ground);
-                    if empty {
-                        ent.get_entity().remove();
-                    }
+                    item_ent.refill_or_remove();
                     picked = Some(single);
                     break;
                 }
