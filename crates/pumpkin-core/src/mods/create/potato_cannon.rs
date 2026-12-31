@@ -892,7 +892,6 @@ impl EntityBase for PotatoProjectileEntity {
         data.extend_from_slice(&payload);
         Some(data)
     }
-
 }
 
 /// Fires a volley (`ammo.split` projectiles) from `origin` along unit vector `direction`.

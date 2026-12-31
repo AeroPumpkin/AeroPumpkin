@@ -65,10 +65,8 @@ impl<'a> EnvironmentAttributes<'a> {
             }
             EnvironmentAttribute::GameplayCatWakingUpGiftChance => {
                 if self.world.dimension.has_skylight && !self.world.dimension.has_fixed_time {
-                    const CAT_GIFT_KEYFRAMES: &[FloatKeyframe] = &[
-                        FloatKeyframe::new(362, 0.0),
-                        FloatKeyframe::new(23667, 0.7),
-                    ];
+                    const CAT_GIFT_KEYFRAMES: &[FloatKeyframe] =
+                        &[FloatKeyframe::new(362, 0.0), FloatKeyframe::new(23667, 0.7)];
                     sample_step_float_track(
                         CAT_GIFT_KEYFRAMES,
                         DayTimeline::PERIOD_TICKS,

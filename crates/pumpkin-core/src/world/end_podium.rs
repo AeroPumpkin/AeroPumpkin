@@ -61,7 +61,11 @@ pub fn place(world: &Arc<World>, origin: BlockPos, active: bool) {
         if previous == block {
             return;
         }
-        if !state.is_air() && world.break_block(pos, None, BlockFlags::NOTIFY_ALL).is_none() {
+        if !state.is_air()
+            && world
+                .break_block(pos, None, BlockFlags::NOTIFY_ALL)
+                .is_none()
+        {
             protected.push(*pos);
             return;
         }

@@ -77,7 +77,10 @@ impl Player {
     }
 
     pub fn update_bossbar_health(&self, uuid: &Uuid, health: f32) {
-        self.try_send_client_packet(&CBossEvent::new(uuid, BosseventAction::UpdateHealth(health)));
+        self.try_send_client_packet(&CBossEvent::new(
+            uuid,
+            BosseventAction::UpdateHealth(health),
+        ));
     }
 
     pub fn update_bossbar_title(&self, uuid: &Uuid, title: TextComponent) {

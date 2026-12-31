@@ -250,9 +250,13 @@ impl World {
 
             let up_pos = pos.up();
             let (up_block, up_state) = self.get_block_and_state(&up_pos);
-            let brake_strength =
-                f64::from(get_redstone_power(up_block, up_state, self, &up_pos, BlockDirection::Up))
-                    / 15.0;
+            let brake_strength = f64::from(get_redstone_power(
+                up_block,
+                up_state,
+                self,
+                &up_pos,
+                BlockDirection::Up,
+            )) / 15.0;
 
             let speed = f64::from(mount.speed());
             let kinetic_speed = if facing.to_axis() == Axis::X {

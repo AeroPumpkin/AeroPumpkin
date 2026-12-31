@@ -4,9 +4,7 @@
 //! See vanilla `EnderDragonFight` and `DragonRespawnStage`.
 
 use super::generation_cache::WorldGenerationCache;
-use crate::entity::{
-    ai::brain::memory::codec::{block_pos_from_tag, block_pos_to_tag},
-};
+use crate::entity::ai::brain::memory::codec::{block_pos_from_tag, block_pos_to_tag};
 use pumpkin_data::fluid::Fluid;
 use pumpkin_nbt::{compound::NbtCompound, tag::NbtTag};
 use pumpkin_util::{

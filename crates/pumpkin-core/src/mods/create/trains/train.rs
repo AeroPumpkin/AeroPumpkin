@@ -840,7 +840,6 @@ impl EntityBase for CarriageContraptionEntity {
         }
         client.enqueue_entity_spawn(&self.entity, packets);
     }
-
 }
 
 #[expect(clippy::too_many_lines)]

@@ -809,7 +809,8 @@ impl FlapDisplayBlockEntity {
         for _ in 0..MAX_BOARD_SIZE {
             let up = cursor.up();
             let (ub, us) = world.get_block_and_state(&up);
-            if is_display_board(ub.name) && facing_of(us.id) == Some(facing) && flag(us.id, "down") {
+            if is_display_board(ub.name) && facing_of(us.id) == Some(facing) && flag(us.id, "down")
+            {
                 cursor = up;
             } else {
                 break;
