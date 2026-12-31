@@ -34,6 +34,7 @@ use crate::block::{
     BlockBehaviour, BlockMetadata, GetComparatorOutputArgs, NormalUseArgs, OnPlaceArgs,
     OnShortInteractArgs, PathComputationType, SetValueSettingsArgs, UseWithItemArgs,
 };
+use crate::entity::EntityBase;
 use crate::entity::player::Player;
 use crate::mods::create::decoration::{horizontal_facing, set_props};
 use crate::mods::create::fluids::{FluidHandler, FluidStack, FluidTank};
@@ -1468,6 +1469,78 @@ impl BlockMetadata for ClassicBlazeEnchanterBlock {
     }
 }
 
+/// `ClassicBlazeEnchanterBlockEntity.EnchanterTransform`: centered on each
+/// horizontal side at `(8, 8, 13.5)`.
+fn classic_enchanter_slot_hit(side: BlockDirection, cursor_pos: &Vector3<f32>) -> bool {
+    filter::offset_for_horizontal(side, 8.0, 8.0, 13.5)
+        .is_some_and(|offset| filter::hit_within(cursor_pos, offset))
+}
+
+/// `ClassicEnchanterBehaviour.setFilter`: accepts only an enchanted
+/// `EnchantingTemplate` / `SuperEnchantingTemplate` (or empty hand to clear).
+/// Because `isCountVisible() == false`, the Create client sends a normal
+/// right-click (`use_with_item` / `normal_use`) rather than `ValueSettingsPacket`.
+fn interact_classic_enchanter_filter(
+    world: &Arc<World>,
+    position: &BlockPos,
+    side: BlockDirection,
+    held: &ItemStack,
+) -> BlockActionResult {
+    if side.to_axis() == Axis::Y {
+        return BlockActionResult::Pass;
+    }
+    let Some(be) = world.get_block_entity(position) else {
+        return BlockActionResult::Pass;
+    };
+    let Some(enc) = be
+        .as_any()
+        .downcast_ref::<ClassicBlazeEnchanterBlockEntity>()
+    else {
+        return BlockActionResult::Pass;
+    };
+    if !filter::can_short_interact(held) {
+        return BlockActionResult::Pass;
+    }
+    if held.is_empty() {
+        *enc.filter
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = ItemStack::EMPTY.clone();
+        enc.sync(world);
+        world.play_sound_fine(
+            Sound::EntityItemFrameRemoveItem,
+            SoundCategory::Blocks,
+            &position.to_centered_f64(),
+            0.25,
+            0.1,
+        );
+        return BlockActionResult::Success;
+    }
+    if !is_template(held) || read_enchantments(held).is_empty() {
+        play_named_sound(
+            world,
+            "create:deny",
+            SoundCategory::Blocks,
+            &position.to_centered_f64(),
+            1.0,
+            1.0,
+            None,
+        );
+        return BlockActionResult::Success;
+    }
+    *enc.filter
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = held.copy_with_count(1);
+    enc.sync(world);
+    world.play_sound_fine(
+        Sound::EntityItemFrameAddItem,
+        SoundCategory::Blocks,
+        &position.to_centered_f64(),
+        0.25,
+        0.1,
+    );
+    BlockActionResult::Success
+}
+
 impl BlockBehaviour for ClassicBlazeEnchanterBlock {
     fn on_place(&self, args: OnPlaceArgs<'_>) -> BlockStateId {
         let facing = horizontal_facing(args.player).opposite();
@@ -1478,66 +1551,26 @@ impl BlockBehaviour for ClassicBlazeEnchanterBlock {
         )
     }
 
-    /// `ClassicEnchanterBehaviour.setFilter`: accepts only an enchanted
-    /// `EnchantingTemplate` / `SuperEnchantingTemplate` (or empty hand to clear).
     fn on_short_interact(&self, args: OnShortInteractArgs<'_>) -> BlockActionResult {
-        if args.side.to_axis() == Axis::Y {
-            return BlockActionResult::Pass;
-        }
-        let Some(be) = args.world.get_block_entity(args.position) else {
-            return BlockActionResult::Pass;
-        };
-        let Some(enc) = be
-            .as_any()
-            .downcast_ref::<ClassicBlazeEnchanterBlockEntity>()
-        else {
-            return BlockActionResult::Pass;
-        };
         let held = args.player.inventory().get_stack_in_hand(args.hand);
-        if !filter::can_short_interact(&held) {
-            return BlockActionResult::Pass;
-        }
-        if held.is_empty() {
-            *enc.filter
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner) = ItemStack::EMPTY.clone();
-            enc.sync(args.world);
-            args.world.play_sound_fine(
-                Sound::EntityItemFrameRemoveItem,
-                SoundCategory::Blocks,
-                &args.position.to_centered_f64(),
-                0.25,
-                0.1,
-            );
-            return BlockActionResult::Success;
-        }
-        if !is_template(&held) || read_enchantments(&held).is_empty() {
-            play_named_sound(
-                args.world,
-                "create:deny",
-                SoundCategory::Blocks,
-                &args.position.to_centered_f64(),
-                1.0,
-                1.0,
-                None,
-            );
-            return BlockActionResult::Success;
-        }
-        *enc.filter
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = held.copy_with_count(1);
-        enc.sync(args.world);
-        args.world.play_sound_fine(
-            Sound::EntityItemFrameAddItem,
-            SoundCategory::Blocks,
-            &args.position.to_centered_f64(),
-            0.25,
-            0.1,
-        );
-        BlockActionResult::Success
+        interact_classic_enchanter_filter(args.world, args.position, args.side, &held)
     }
 
     fn normal_use(&self, args: NormalUseArgs<'_>) -> BlockActionResult {
+        if !args.player.get_entity().is_sneaking()
+            && args.player.may_build()
+            && classic_enchanter_slot_hit(*args.hit.face, args.hit.cursor_pos)
+        {
+            let res = interact_classic_enchanter_filter(
+                args.world,
+                args.position,
+                *args.hit.face,
+                ItemStack::EMPTY,
+            );
+            if res != BlockActionResult::Pass {
+                return res;
+            }
+        }
         if let Some(be) = args.world.get_block_entity(args.position)
             && let Some(enc) = be
                 .as_any()
@@ -1565,6 +1598,20 @@ impl BlockBehaviour for ClassicBlazeEnchanterBlock {
     fn use_with_item(&self, args: UseWithItemArgs<'_>) -> BlockActionResult {
         if wrench::is_wrench(args.item_stack) {
             return wrench::use_on(&args);
+        }
+        if !args.player.get_entity().is_sneaking()
+            && args.player.may_build()
+            && classic_enchanter_slot_hit(*args.hit.face, args.hit.cursor_pos)
+        {
+            let res = interact_classic_enchanter_filter(
+                args.world,
+                args.position,
+                *args.hit.face,
+                args.item_stack,
+            );
+            if res != BlockActionResult::Pass {
+                return res;
+            }
         }
         let Some(be) = args.world.get_block_entity(args.position) else {
             return BlockActionResult::PassToDefaultBlockAction;

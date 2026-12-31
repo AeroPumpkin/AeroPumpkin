@@ -1058,6 +1058,21 @@ impl Level {
         }
     }
 
+    /// Writes every dirty entity chunk currently in memory and flushes staged
+    /// entity region files so autosaves and `/save-all` persist entities to disk.
+    pub async fn save_dirty_entity_chunks(&self) {
+        let chunks_to_write: Vec<_> = self
+            .loaded_entity_chunks
+            .iter()
+            .filter(|entry| entry.value().is_dirty())
+            .map(|entry| (*entry.key(), entry.value().clone()))
+            .collect();
+        if !chunks_to_write.is_empty() {
+            self.write_entity_chunks(chunks_to_write).await;
+        }
+        self.entity_saver.flush_all().await;
+    }
+
     pub fn is_chunk_loaded(&self, coordinates: &Vector2<i32>) -> bool {
         self.loaded_chunks.contains_key(coordinates)
     }
@@ -1344,6 +1359,42 @@ mod tests {
         let cached = level.get_entity_chunk(pos).await;
         assert!(Arc::ptr_eq(&first, &cached));
         assert_eq!(cached.data.lock().unwrap().len(), 1);
+        level.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn save_dirty_entity_chunks_persists_live_chunks_without_shutdown() {
+        use pumpkin_nbt::compound::NbtCompound;
+
+        let folder = TempDir::new().unwrap();
+        let level = Level::from_root_folder(
+            &LevelConfig::default(),
+            folder.path().to_path_buf(),
+            0,
+            Dimension::OVERWORLD,
+        );
+        let pos = Vector2::new(1280064, 1280064);
+        let chunk = level.get_entity_chunk(pos).await;
+        let mut record = NbtCompound::new();
+        record.put_string("id", "simulated:honey_glue".to_owned());
+        chunk.data.lock().unwrap().push(record);
+        chunk.live.store(true, Ordering::Release);
+        chunk.mark_dirty(true);
+
+        level.save_dirty_entity_chunks().await;
+
+        let reopened = Level::from_root_folder(
+            &LevelConfig::default(),
+            folder.path().to_path_buf(),
+            0,
+            Dimension::OVERWORLD,
+        );
+        let saved = reopened.get_entity_chunk(pos).await;
+        let records = saved.data.lock().unwrap();
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].get_string("id"), Some("simulated:honey_glue"));
+        drop(records);
+        reopened.shutdown().await;
         level.shutdown().await;
     }
 }

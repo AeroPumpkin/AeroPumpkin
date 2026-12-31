@@ -12,12 +12,13 @@ use pumpkin_data::data_component_impl::{CustomNameImpl, WrittenBookContentImpl};
 use pumpkin_data::item::Item;
 use pumpkin_data::item_stack::ItemStack;
 use pumpkin_data::sound::{Sound, SoundCategory};
-use pumpkin_data::{BlockId, BlockState, BlockStateId, mods};
+use pumpkin_data::{BlockDirection, BlockId, BlockState, BlockStateId, mods};
 use pumpkin_inventory::screen_handler::offer_or_drop_stack;
 use pumpkin_nbt::compound::NbtCompound;
-use pumpkin_util::GameMode;
 use pumpkin_util::math::position::BlockPos;
+use pumpkin_util::math::vector3::Vector3;
 use pumpkin_util::text::color::{Color, RGBColor};
+use pumpkin_util::{GameMode, Hand};
 
 use super::{
     ENCHANTING_TEMPLATE, EXPERIENCE_FLUID, MOD_ID, PRINTER, SUPER_ENCHANTING_TEMPLATE,
@@ -26,9 +27,11 @@ use super::{
 use crate::block::entities::BlockEntity;
 use crate::block::registry::BlockActionResult;
 use crate::block::{
-    BlockBehaviour, BlockMetadata, GetComparatorOutputArgs, OnPlaceArgs, OnShortInteractArgs,
-    PathComputationType, UseWithItemArgs,
+    BlockBehaviour, BlockMetadata, GetComparatorOutputArgs, NormalUseArgs, OnPlaceArgs,
+    OnShortInteractArgs, PathComputationType, UseWithItemArgs,
 };
+use crate::entity::EntityBase;
+use crate::entity::player::Player;
 use crate::mods::create::decoration::{horizontal_facing, set_props};
 use crate::mods::create::fluids::{self, FluidHandler, FluidStack, FluidTank, canonical_fluid};
 use crate::mods::create::kinetics::belt::TransportedItemStack;
@@ -614,6 +617,89 @@ impl BlockMetadata for PrinterBlock {
     }
 }
 
+/// `PrinterBlockEntity.PrinterFilterSlot`: centered on the front face at `(8, 8, 16)`.
+fn printer_slot_hit(side: BlockDirection, cursor_pos: &Vector3<f32>) -> bool {
+    filter::offset_for_horizontal(side, 8.0, 8.0, 16.0)
+        .is_some_and(|offset| filter::hit_within(cursor_pos, offset))
+}
+
+/// `PrinterBehaviour.onShortInteract`: sets or clears `PrintingTemplate` on the
+/// front filter slot. Because `PrinterBehaviour.isCountVisible() == false`, the
+/// Create client sends a normal right-click (`use_with_item` / `normal_use`)
+/// rather than `ValueSettingsPacket`.
+fn interact_printer_filter(
+    world: &Arc<World>,
+    position: &BlockPos,
+    player: &Arc<Player>,
+    side: BlockDirection,
+    held_mut: Option<&mut ItemStack>,
+    hand: Option<Hand>,
+) -> BlockActionResult {
+    let state = world.get_block_state_id(position);
+    if facing(state) != Some(side) {
+        return BlockActionResult::Pass;
+    }
+    let Some(be) = world.get_block_entity(position) else {
+        return BlockActionResult::Pass;
+    };
+    let Some(printer) = be.as_any().downcast_ref::<PrinterBlockEntity>() else {
+        return BlockActionResult::Pass;
+    };
+    let held_snapshot = match (&held_mut, hand) {
+        (Some(stack), _) => (*stack).clone(),
+        (None, Some(h)) => player.inventory().get_stack_in_hand(h),
+        (None, None) => ItemStack::EMPTY.clone(),
+    };
+    if !filter::can_short_interact(&held_snapshot) {
+        return BlockActionResult::Pass;
+    }
+    let existing = printer.template();
+    if filter::is_filter_item(&existing) && player.gamemode.load() != GameMode::Creative {
+        offer_or_drop_stack(player.as_ref(), existing);
+    }
+    if held_snapshot.is_empty() {
+        printer.set_template(world, ItemStack::EMPTY.clone());
+        world.play_sound_fine(
+            Sound::EntityItemFrameRemoveItem,
+            SoundCategory::Blocks,
+            &position.to_centered_f64(),
+            0.25,
+            0.1,
+        );
+        return BlockActionResult::Success;
+    }
+    if !is_valid_template(&held_snapshot) {
+        play_named_sound(
+            world,
+            "create:deny",
+            SoundCategory::Blocks,
+            &position.to_centered_f64(),
+            1.0,
+            1.0,
+            None,
+        );
+        return BlockActionResult::Success;
+    }
+    printer.set_template(world, held_snapshot.copy_with_count(1));
+    if filter::is_filter_item(&held_snapshot) && player.gamemode.load() != GameMode::Creative {
+        if let Some(stack) = held_mut {
+            stack.decrement(1);
+        } else if let Some(h) = hand {
+            let mut next = held_snapshot;
+            next.decrement(1);
+            player.inventory().set_stack_in_hand(h, next);
+        }
+    }
+    world.play_sound_fine(
+        Sound::EntityItemFrameAddItem,
+        SoundCategory::Blocks,
+        &position.to_centered_f64(),
+        0.25,
+        0.1,
+    );
+    BlockActionResult::Success
+}
+
 impl BlockBehaviour for PrinterBlock {
     fn on_place(&self, args: OnPlaceArgs<'_>) -> BlockStateId {
         let facing = horizontal_facing(args.player).opposite();
@@ -624,69 +710,53 @@ impl BlockBehaviour for PrinterBlock {
         )
     }
 
-    /// `PrinterBehaviour.onShortInteract`: sets or clears `PrintingTemplate` on
-    /// the front filter slot.
     fn on_short_interact(&self, args: OnShortInteractArgs<'_>) -> BlockActionResult {
-        let state = args.world.get_block_state_id(args.position);
-        if facing(state) != Some(args.side) {
+        interact_printer_filter(
+            args.world,
+            args.position,
+            args.player,
+            args.side,
+            None,
+            Some(args.hand),
+        )
+    }
+
+    fn normal_use(&self, args: NormalUseArgs<'_>) -> BlockActionResult {
+        if args.player.get_entity().is_sneaking()
+            || !args.player.may_build()
+            || !printer_slot_hit(*args.hit.face, args.hit.cursor_pos)
+        {
             return BlockActionResult::Pass;
         }
-        let Some(be) = args.world.get_block_entity(args.position) else {
-            return BlockActionResult::Pass;
-        };
-        let Some(printer) = be.as_any().downcast_ref::<PrinterBlockEntity>() else {
-            return BlockActionResult::Pass;
-        };
-        let held = args.player.inventory().get_stack_in_hand(args.hand);
-        if !filter::can_short_interact(&held) {
-            return BlockActionResult::Pass;
-        }
-        let existing = printer.template();
-        if filter::is_filter_item(&existing) && args.player.gamemode.load() != GameMode::Creative {
-            offer_or_drop_stack(args.player.as_ref(), existing);
-        }
-        if held.is_empty() {
-            printer.set_template(args.world, ItemStack::EMPTY.clone());
-            args.world.play_sound_fine(
-                Sound::EntityItemFrameRemoveItem,
-                SoundCategory::Blocks,
-                &args.position.to_centered_f64(),
-                0.25,
-                0.1,
-            );
-            return BlockActionResult::Success;
-        }
-        if !is_valid_template(&held) {
-            play_named_sound(
-                args.world,
-                "create:deny",
-                SoundCategory::Blocks,
-                &args.position.to_centered_f64(),
-                1.0,
-                1.0,
-                None,
-            );
-            return BlockActionResult::Success;
-        }
-        printer.set_template(args.world, held.copy_with_count(1));
-        if filter::is_filter_item(&held) && args.player.gamemode.load() != GameMode::Creative {
-            let mut next = held;
-            next.decrement(1);
-            args.player.inventory().set_stack_in_hand(args.hand, next);
-        }
-        args.world.play_sound_fine(
-            Sound::EntityItemFrameAddItem,
-            SoundCategory::Blocks,
-            &args.position.to_centered_f64(),
-            0.25,
-            0.1,
-        );
-        BlockActionResult::Success
+        interact_printer_filter(
+            args.world,
+            args.position,
+            args.player,
+            *args.hit.face,
+            None,
+            None,
+        )
     }
 
     fn use_with_item(&self, args: UseWithItemArgs<'_>) -> BlockActionResult {
         if wrench::is_wrench(args.item_stack) {
             return wrench::use_on(&args);
+        }
+        if !args.player.get_entity().is_sneaking()
+            && args.player.may_build()
+            && printer_slot_hit(*args.hit.face, args.hit.cursor_pos)
+        {
+            let res = interact_printer_filter(
+                args.world,
+                args.position,
+                args.player,
+                *args.hit.face,
+                Some(args.item_stack),
+                None,
+            );
+            if res != BlockActionResult::Pass {
+                return res;
+            }
         }
         BlockActionResult::PassToDefaultBlockAction
     }
@@ -768,5 +838,38 @@ mod tests {
             }
             _ => panic!("expected Ready for custom name printing"),
         }
+    }
+
+    #[test]
+    fn printer_slot_hit_accepts_front_face_center_including_spout_inset() {
+        // Full block face and `AllShapes.SPOUT` inset (`2..14`, i.e. 0.125..0.875).
+        assert!(printer_slot_hit(
+            BlockDirection::South,
+            &Vector3::new(0.5, 0.5, 1.0),
+        ));
+        assert!(printer_slot_hit(
+            BlockDirection::South,
+            &Vector3::new(0.5, 0.5, 0.875),
+        ));
+        assert!(printer_slot_hit(
+            BlockDirection::North,
+            &Vector3::new(0.5, 0.5, 0.125),
+        ));
+        assert!(printer_slot_hit(
+            BlockDirection::East,
+            &Vector3::new(0.875, 0.5, 0.5),
+        ));
+        assert!(printer_slot_hit(
+            BlockDirection::West,
+            &Vector3::new(0.125, 0.5, 0.5),
+        ));
+        assert!(!printer_slot_hit(
+            BlockDirection::Up,
+            &Vector3::new(0.5, 1.0, 0.5),
+        ));
+        assert!(!printer_slot_hit(
+            BlockDirection::South,
+            &Vector3::new(0.1, 0.1, 0.875),
+        ));
     }
 }

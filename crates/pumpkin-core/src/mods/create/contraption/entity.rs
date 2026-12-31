@@ -5699,6 +5699,42 @@ pub fn disassemble_contraptions_at<S: std::hash::BuildHasher>(
     (placed_blocks, restored_glue)
 }
 
+/// Re-attaches any loaded contraption entity whose controller sits inside
+/// `bounds` so bearings restored from disk hold their contraption before their
+/// first tick runs.
+pub fn attach_contraptions_in_bounds(world: &Arc<World>, bounds: [i32; 6]) {
+    let targets: Vec<(Arc<ControlledContraptionEntity>, BlockPos)> = world
+        .entities
+        .load()
+        .iter()
+        .filter_map(|entity| {
+            let cce = entity
+                .cast_any()
+                .downcast_ref::<ControlledContraptionEntity>()?;
+            let controller = cce.controller_pos()?;
+            let in_bounds = controller.0.x >= bounds[0]
+                && controller.0.x <= bounds[3]
+                && controller.0.y >= bounds[1]
+                && controller.0.y <= bounds[4]
+                && controller.0.z >= bounds[2]
+                && controller.0.z <= bounds[5];
+            if !in_bounds {
+                return None;
+            }
+            let shared = cce.shared.upgrade()?;
+            Some((shared, controller))
+        })
+        .collect();
+    for (contraption, controller) in targets {
+        if let Some(be) = world.get_block_entity(&controller)
+            && super::is_controller(be.as_ref())
+            && !super::holds_contraption(be.as_ref(), contraption.as_ref())
+        {
+            super::attach_contraption(world, be.as_ref(), &contraption);
+        }
+    }
+}
+
 /// Disassembles running contraptions whose controller sits inside `bounds`.
 ///
 /// Mirrors `SimAssemblyHelper.disassembleAndAddCreateContraptions` over a

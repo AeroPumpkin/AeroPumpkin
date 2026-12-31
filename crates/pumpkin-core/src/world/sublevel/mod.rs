@@ -2526,13 +2526,14 @@ impl SubLevelManager {
     }
 
     /// Tells players the sub-level is gone, lets its terrain go, then
-    /// removes it. Returns the removed plot and previously tracking players so
-    /// the caller can unpair parked entities after releasing the lock.
+    /// removes it. Returns the removed plot, previously tracking players, and
+    /// plot chunks that became unwatched so the caller can unpair and flush
+    /// parked entities after releasing the lock.
     pub fn remove_and_notify(
         &mut self,
         world: &World,
         id: u32,
-    ) -> Option<(Vector2<i32>, Vec<Uuid>)> {
+    ) -> Option<(Vector2<i32>, Vec<Uuid>, Vec<Vector2<i32>>)> {
         let tracking = self.tracking_players(id);
         let (plot, plot_long) = self
             .levels
@@ -2556,9 +2557,10 @@ impl SubLevelManager {
         }
         // Its plot, and the chunks a disassembly under way kept: nobody
         // needs them loaded for it any more.
+        let mut unwatched = Vec::new();
         if let Some(level) = self.levels.iter().find(|level| level.id == id) {
             if level.ready {
-                let _ = world.level.mark_chunks_as_not_watched(&level.chunks);
+                unwatched = world.level.mark_chunks_as_not_watched(&level.chunks);
             }
             for chunk in level
                 .chunks
@@ -2568,7 +2570,7 @@ impl SubLevelManager {
                 unticket_chunk(&world.level, *chunk);
             }
         }
-        self.remove(id).then_some((plot, tracking))
+        self.remove(id).then_some((plot, tracking, unwatched))
     }
 }
 
@@ -3858,6 +3860,17 @@ impl World {
                 from_anchor.z as f32,
             ];
             if let Some(voxels) = self.content_from_plot(id, anchor) {
+                // Mark plot chunks watched and activate their entity chunks
+                // before marking the sub-level ready so parked glue and
+                // contraptions (`aeronautics:propeller_bearing_contraption`,
+                // `create:super_glue`, `simulated:honey_glue`) are live and
+                // attached to their bearings before the first tick or
+                // disassembly runs.
+                self.level.mark_chunks_as_newly_watched(&rec.chunks);
+                self.activate_plot_entity_chunks(&rec.chunks).await;
+                crate::mods::create::contraption::entity::attach_contraptions_in_bounds(
+                    &self, rec.bounds,
+                );
                 let mut manager = self.lock_sublevels();
                 manager.tighten_bounds(id, rec.bounds);
                 manager.set_content(
@@ -3876,14 +3889,49 @@ impl World {
                 manager.pending_disk_snapshots.remove(&id);
                 manager.mark_ready(id);
                 drop(manager);
-                // Mark plot chunks watched so parked entities (`create:super_glue`,
-                // `create:stationary_contraption`) in `entities/*.mca` activate and
-                // remain live while this sub-level exists.
-                self.level.mark_chunks_as_newly_watched(&rec.chunks);
                 hydrated += 1;
             }
         }
         info!("hydrated {hydrated} Sable sub-levels from disk");
+    }
+
+    /// Loads and activates the entity chunks of a sub-level's plot so parked
+    /// glue and contraptions are live in `World::entities` before the
+    /// sub-level starts ticking or disassembles.
+    pub(super) async fn activate_plot_entity_chunks(self: &Arc<Self>, chunks: &[Vector2<i32>]) {
+        for &chunk in chunks {
+            let entity_chunk = self.level.get_entity_chunk(chunk).await;
+            self.activate_entity_chunk(&entity_chunk);
+        }
+    }
+
+    /// Clears any stale disk or live entities from plot `chunks` before a
+    /// freshly assembled sub-level parks its own entities there.
+    async fn clear_parked_entities(self: &Arc<Self>, chunks: &[Vector2<i32>]) {
+        use pumpkin_world::chunk::io::Dirtiable;
+
+        let chunk_set: FxHashSet<Vector2<i32>> = chunks.iter().copied().collect();
+        for &chunk in chunks {
+            let entity_chunk = self.level.get_entity_chunk(chunk).await;
+            let mut data = entity_chunk
+                .data
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            data.clear();
+            entity_chunk
+                .live
+                .store(true, std::sync::atomic::Ordering::Release);
+            entity_chunk.mark_dirty(true);
+        }
+        for entity_base in self.entities.load().iter() {
+            let entity = entity_base.get_entity();
+            if entity.is_removed() || entity.entity_type == &EntityType::PLAYER {
+                continue;
+            }
+            if chunk_set.contains(&entity.chunk_pos.load()) {
+                entity.remove();
+            }
+        }
     }
 
     /// Saves every active Sable sub-level in this world to
@@ -3997,8 +4045,9 @@ impl World {
     }
 
     /// Removes a sub-level, telling every client that tracked it.
-    pub fn remove_sublevel(&self, id: u32) -> bool {
-        let Some((plot, tracking)) = self.lock_sublevels().remove_and_notify(self, id) else {
+    pub fn remove_sublevel(self: &Arc<Self>, id: u32) -> bool {
+        let Some((plot, tracking, unwatched)) = self.lock_sublevels().remove_and_notify(self, id)
+        else {
             return false;
         };
         if !tracking.is_empty() {
@@ -4011,6 +4060,14 @@ impl World {
                         });
                 }
             }
+        }
+        if !unwatched.is_empty() {
+            let world = Arc::clone(self);
+            let level = self.level.clone();
+            self.level.spawn_task(async move {
+                world.remove_entities_in_chunks(&unwatched).await;
+                level.clean_entity_chunks(&unwatched);
+            });
         }
         true
     }
@@ -4659,6 +4716,7 @@ impl World {
         for chunk in &chunks {
             self.clear_parked_chunk(*chunk);
         }
+        self.clear_parked_entities(&chunks).await;
         let center = plot_center_block(center_chunk);
         let ParkedCopy { bounds } = match self.copy_blocks_into_plot(
             min,
@@ -5994,6 +6052,9 @@ impl World {
             self.let_chunks_go(&target);
             return;
         }
+        // Ensure parked glue and contraptions in the plot's entity chunks are
+        // live before disassembling contraptions or unparking glue/entities.
+        self.activate_plot_entity_chunks(&chunks).await;
         let framed = {
             let manager = self.lock_sublevels();
             manager

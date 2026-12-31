@@ -7052,6 +7052,7 @@ impl World {
 
     pub async fn save(&self) -> Result<(), String> {
         let result = self.save_dimension_data(true).await;
+        self.level.save_dirty_entity_chunks().await;
 
         let chunks: Vec<Vector2<i32>> = self
             .block_entities

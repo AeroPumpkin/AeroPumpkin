@@ -49,12 +49,13 @@ impl World {
             )
             .0
         };
-        let (bounds, held) = {
+        let (bounds, from_chunks, held) = {
             let manager = self.lock_sublevels();
             let Some(bounds) = manager.bounds_of(from) else {
                 return;
             };
-            let mut held = manager.chunks_of(from).unwrap_or_default();
+            let from_chunks = manager.chunks_of(from).unwrap_or_default();
+            let mut held = from_chunks.clone();
             match into {
                 Into::SubLevel(id) => held.extend(manager.chunks_of(id).unwrap_or_default()),
                 // The destination's chunks, for the copy to write into.
@@ -63,12 +64,13 @@ impl World {
                     landed_bounds([bounds[3], bounds[4], bounds[5]]),
                 )),
             }
-            (bounds, held)
+            (bounds, from_chunks, held)
         };
         if !self.await_chunks(&held).await {
             warn!("sublevel {from}: its plot chunks never loaded; its blocks stay put");
             return;
         }
+        self.activate_plot_entity_chunks(&from_chunks).await;
         let gas = {
             let manager = self.lock_sublevels();
             let Some(from_anchor) = manager.anchor_of(from) else {
