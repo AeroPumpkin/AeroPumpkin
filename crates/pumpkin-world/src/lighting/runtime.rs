@@ -1,9 +1,9 @@
 use crate::chunk::io::Dirtiable;
-use crate::chunk::palette::BlockPalette;
+use crate::chunk::palette::{BlockPalette, PalettedContainer};
 use crate::level::Level;
 use crossbeam::queue::SegQueue;
 use pumpkin_config::lighting::LightingEngineConfig;
-use pumpkin_data::BlockDirection;
+use pumpkin_data::{BlockDirection, BlockState};
 use pumpkin_util::math::position::BlockPos;
 use std::sync::Arc;
 
@@ -33,20 +33,52 @@ impl DynamicLightEngine {
 impl DynamicLightEngine {
     /// Checks if there is an open sky above the given position (no opaque blocks blocking sky light).
     fn has_open_sky_above(&self, level: &Arc<Level>, pos: &BlockPos) -> bool {
-        let max_y = self.max_y - 1;
-        let mut current_pos = *pos;
-
-        // Scan upward until we hit sky or an opaque block
-        while current_pos.0.y < max_y {
-            current_pos.0.y += 1;
-
-            let state = level.get_block_state(&current_pos).to_state();
-            if state.can_occlude() || state.opacity > 0 {
-                return false; // Hit an opaque or occluding block before reaching sky
-            }
+        let (chunk_pos, rel) = pos.chunk_and_chunk_relative_position();
+        let rx = rel.x as usize;
+        let rz = rel.z as usize;
+        let start_y = pos.0.y + 1;
+        let end_y = self.max_y - 1;
+        if start_y >= end_y {
+            return true;
         }
-
-        true // Reached sky without hitting opaque blocks
+        level
+            .read_chunk_sync(&chunk_pos, |chunk| {
+                let min_y = chunk.section.min_y;
+                let sections = chunk
+                    .section
+                    .block_sections
+                    .read()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let first_sec = ((start_y - min_y).max(0) as usize) / BlockPalette::SIZE;
+                let last_sec = (((end_y - 1 - min_y).max(0) as usize) / BlockPalette::SIZE)
+                    .min(sections.len().saturating_sub(1));
+                for (sec_idx, section) in sections.iter().enumerate().take(last_sec + 1).skip(first_sec) {
+                    match section {
+                        PalettedContainer::Homogeneous(state_id) => {
+                            if section.is_empty() {
+                                continue;
+                            }
+                            let state = BlockState::from_id(*state_id);
+                            if state.can_occlude() || state.opacity > 0 {
+                                return false;
+                            }
+                        }
+                        PalettedContainer::Heterogeneous(_) => {
+                            let sec_base_y = min_y + (sec_idx * BlockPalette::SIZE) as i32;
+                            let y_lo = (start_y - sec_base_y).max(0) as usize;
+                            let y_hi = (end_y - sec_base_y).min(BlockPalette::SIZE as i32) as usize;
+                            for local_y in y_lo..y_hi {
+                                let state = BlockState::from_id(section.get(rx, local_y, rz));
+                                if state.can_occlude() || state.opacity > 0 {
+                                    return false;
+                                }
+                            }
+                        }
+                    }
+                }
+                true
+            })
+            .unwrap_or(true)
     }
 
     /// Handles all lighting updates triggered by a block change (placement/break).
@@ -58,6 +90,22 @@ impl DynamicLightEngine {
 
         // Sky Light
         self.check_sky_light_updates(level, pos);
+        self.perform_sky_light_updates(level);
+    }
+
+    /// Processes a batch of changed positions in a single block-light and sky-light pass.
+    pub fn update_lighting_batch(&self, level: &Arc<Level>, positions: &[BlockPos]) {
+        if positions.is_empty() {
+            return;
+        }
+        for &pos in positions {
+            self.check_block_light_updates(level, pos);
+        }
+        self.perform_block_light_updates(level);
+
+        for &pos in positions {
+            self.check_sky_light_updates(level, pos);
+        }
         self.perform_sky_light_updates(level);
     }
 
@@ -120,6 +168,9 @@ impl DynamicLightEngine {
     }
 
     fn propagate_block_light_increase(&self, level: &Arc<Level>, pos: &BlockPos, light_level: u8) {
+        if light_level <= 1 {
+            return;
+        }
         for dir in BlockDirection::all() {
             let neighbor_pos = pos.offset(dir.to_offset());
 
@@ -127,20 +178,42 @@ impl DynamicLightEngine {
                 continue;
             }
 
-            if let Some(neighbor_light) = self.get_block_light_level(level, &neighbor_pos) {
-                let neighbor_state = level.get_block_state(&neighbor_pos).to_state();
+            let (chunk_pos, rel) = neighbor_pos.chunk_and_chunk_relative_position();
+            let next = level.read_chunk_sync(&chunk_pos, |chunk| {
+                let rel_y = rel.y - chunk.section.min_y;
+                if rel_y < 0 {
+                    return None;
+                }
+                let section_idx = rel_y as usize / BlockPalette::SIZE;
+                let local_y = rel_y as usize % BlockPalette::SIZE;
+                let (rx, rz) = (rel.x as usize, rel.z as usize);
+                let mut light_engine = chunk.light_engine.lock().ok()?;
+                let neighbor_light = light_engine
+                    .block_light
+                    .get(section_idx)?
+                    .get(rx, local_y, rz);
+                if neighbor_light + 1 >= light_level {
+                    return None;
+                }
+                let neighbor_state = chunk
+                    .section
+                    .get_block_absolute_y(rx, neighbor_pos.0.y, rz)?
+                    .to_state();
                 let opacity = neighbor_state.opacity.max(1);
                 let new_light = light_level.saturating_sub(opacity);
-
-                // Only propagate if new light is brighter than current light
-                if new_light > neighbor_light
-                    && self
-                        .set_block_light_level(level, &neighbor_pos, new_light)
-                        .is_ok()
-                    && new_light > 1
-                {
-                    self.queue_block_light_increase(neighbor_pos, new_light);
+                if new_light > neighbor_light {
+                    light_engine
+                        .block_light
+                        .get_mut(section_idx)?
+                        .set(rx, local_y, rz, new_light);
+                    drop(light_engine);
+                    chunk.mark_dirty(true);
+                    return (new_light > 1).then_some(new_light);
                 }
+                None
+            });
+            if let Some(Some(new_light)) = next {
+                self.queue_block_light_increase(neighbor_pos, new_light);
             }
         }
     }
@@ -165,32 +238,52 @@ impl DynamicLightEngine {
                     continue;
                 }
 
-                if let Some(neighbor_light) = self.get_block_light_level(level, &neighbor_pos) {
-                    if neighbor_light == 0 {
-                        continue; // Skip if already 0
+                let (chunk_pos, rel) = neighbor_pos.chunk_and_chunk_relative_position();
+                let action = level.read_chunk_sync(&chunk_pos, |chunk| {
+                    let rel_y = rel.y - chunk.section.min_y;
+                    if rel_y < 0 {
+                        return None;
                     }
-
-                    let neighbor_state = level.get_block_state(&neighbor_pos).to_state();
+                    let section_idx = rel_y as usize / BlockPalette::SIZE;
+                    let local_y = rel_y as usize % BlockPalette::SIZE;
+                    let (rx, rz) = (rel.x as usize, rel.z as usize);
+                    let mut light_engine = chunk.light_engine.lock().ok()?;
+                    let neighbor_light = light_engine
+                        .block_light
+                        .get(section_idx)?
+                        .get(rx, local_y, rz);
+                    if neighbor_light == 0 {
+                        return None;
+                    }
+                    let neighbor_state = chunk
+                        .section
+                        .get_block_absolute_y(rx, neighbor_pos.0.y, rz)?
+                        .to_state();
                     let opacity = neighbor_state.opacity.max(1);
-
                     let expected_from_removed_source = removed_light_level.saturating_sub(opacity);
 
                     if neighbor_light <= expected_from_removed_source {
                         let neighbor_luminance = neighbor_state.luminance;
-
+                        light_engine
+                            .block_light
+                            .get_mut(section_idx)?
+                            .set(rx, local_y, rz, neighbor_luminance);
+                        drop(light_engine);
+                        chunk.mark_dirty(true);
                         if neighbor_luminance == 0 {
-                            // No self-emission, darken it completely and continue propagation
-                            self.set_block_light_level(level, &neighbor_pos, 0).ok();
-                            self.queue_block_light_decrease(neighbor_pos, neighbor_light);
+                            Some((false, neighbor_light))
                         } else {
-                            // Has self-emission, set to its own light and re-propagate from it
-                            self.set_block_light_level(level, &neighbor_pos, neighbor_luminance)
-                                .ok();
-                            self.queue_block_light_increase(neighbor_pos, neighbor_luminance);
+                            Some((true, neighbor_luminance))
                         }
                     } else {
-                        // This neighbor has brighter light from another source, re-propagate from it
-                        self.queue_block_light_increase(neighbor_pos, neighbor_light);
+                        Some((true, neighbor_light))
+                    }
+                });
+                if let Some(Some((is_increase, lvl))) = action {
+                    if is_increase {
+                        self.queue_block_light_increase(neighbor_pos, lvl);
+                    } else {
+                        self.queue_block_light_decrease(neighbor_pos, lvl);
                     }
                 }
             }
@@ -286,6 +379,9 @@ impl DynamicLightEngine {
     }
 
     fn propagate_sky_light_increase(&self, level: &Arc<Level>, pos: &BlockPos, light_level: u8) {
+        if light_level == 0 {
+            return;
+        }
         for dir in BlockDirection::all() {
             let neighbor_pos = pos.offset(dir.to_offset());
 
@@ -293,50 +389,68 @@ impl DynamicLightEngine {
                 continue;
             }
 
-            // Never propagate into an unloaded chunk. Writes to an unloaded
-            // chunk are dropped silently, so the "brighter than neighbor" check
-            // below would stay true forever and keep re-queuing the same
-            // position, spinning this loop indefinitely at the border between
-            // loaded and unloaded chunks.
-            let (neighbor_chunk, _) = neighbor_pos.chunk_and_chunk_relative_position();
-            if !level.is_chunk_loaded(&neighbor_chunk) {
-                continue;
-            }
-
-            let neighbor_light = self.get_sky_light_level(level, &neighbor_pos);
-            let neighbor_state = level.get_block_state(&neighbor_pos).to_state();
-            let opacity = if neighbor_state.can_occlude() {
-                neighbor_state.opacity.max(1)
-            } else {
-                neighbor_state.opacity
-            };
-
-            // Calculate new light level for neighbor
-            let new_light = if light_level == 15
-                && dir == BlockDirection::Down
-                && opacity == 0
-                && !neighbor_state.can_occlude()
-            {
-                // Special case: Sky light at 15 propagates down as 15 through transparent blocks
-                15
-            } else {
-                // Normal propagation: reduce by 1 for distance, then by opacity
-                light_level.saturating_sub(1).saturating_sub(opacity)
-            };
-
-            // Only propagate if new light is brighter than current light
-            if new_light > neighbor_light {
-                self.set_sky_light_level(level, &neighbor_pos, new_light)
-                    .ok();
-
-                if new_light > 0 {
-                    self.queue_sky_light_increase(neighbor_pos, new_light);
+            // Never propagate into an unloaded chunk: read_chunk_sync returns
+            // None for unloaded chunks, avoiding redundant DashMap lookups.
+            let (neighbor_chunk, rel) = neighbor_pos.chunk_and_chunk_relative_position();
+            let next = level.read_chunk_sync(&neighbor_chunk, |chunk| {
+                let rel_y = rel.y - chunk.section.min_y;
+                if rel_y < 0 {
+                    return None;
                 }
+                let section_idx = rel_y as usize / BlockPalette::SIZE;
+                let local_y = rel_y as usize % BlockPalette::SIZE;
+                let (rx, rz) = (rel.x as usize, rel.z as usize);
+                let mut light_engine = chunk.light_engine.lock().ok()?;
+                let neighbor_light = light_engine
+                    .sky_light
+                    .get(section_idx)
+                    .map_or(15, |s| s.get(rx, local_y, rz));
+                let max_possible = if light_level == 15 && dir == BlockDirection::Down {
+                    15
+                } else {
+                    light_level.saturating_sub(1)
+                };
+                if neighbor_light >= max_possible {
+                    return None;
+                }
+                let neighbor_state = chunk
+                    .section
+                    .get_block_absolute_y(rx, neighbor_pos.0.y, rz)?
+                    .to_state();
+                let opacity = if neighbor_state.can_occlude() {
+                    neighbor_state.opacity.max(1)
+                } else {
+                    neighbor_state.opacity
+                };
+                let new_light = if light_level == 15
+                    && dir == BlockDirection::Down
+                    && opacity == 0
+                    && !neighbor_state.can_occlude()
+                {
+                    15
+                } else {
+                    light_level.saturating_sub(1).saturating_sub(opacity)
+                };
+                if new_light > neighbor_light {
+                    if let Some(sec) = light_engine.sky_light.get_mut(section_idx) {
+                        sec.set(rx, local_y, rz, new_light);
+                    }
+                    drop(light_engine);
+                    chunk.mark_dirty(true);
+                    return (new_light > 0).then_some(new_light);
+                }
+                None
+            });
+            if let Some(Some(new_light)) = next {
+                self.queue_sky_light_increase(neighbor_pos, new_light);
             }
         }
     }
 
     fn propagate_sky_light_decrease(&self, level: &Arc<Level>, pos: &BlockPos, removed_light: u8) {
+        if removed_light == 0 {
+            return;
+        }
         for dir in BlockDirection::all() {
             let neighbor_pos = pos.offset(dir.to_offset());
 
@@ -344,44 +458,60 @@ impl DynamicLightEngine {
                 continue;
             }
 
-            // See `propagate_sky_light_increase`: skip unloaded chunks so sky
-            // light updates never spin at loaded/unloaded chunk borders.
-            let (neighbor_chunk, _) = neighbor_pos.chunk_and_chunk_relative_position();
-            if !level.is_chunk_loaded(&neighbor_chunk) {
-                continue;
-            }
-
-            let neighbor_light = self.get_sky_light_level(level, &neighbor_pos);
-            if neighbor_light == 0 {
-                continue; // Already dark
-            }
-
-            let neighbor_state = level.get_block_state(&neighbor_pos).to_state();
-            let opacity = if neighbor_state.can_occlude() {
-                neighbor_state.opacity.max(1)
-            } else {
-                neighbor_state.opacity
-            };
-
-            // Calculate what we would have given this neighbor
-            let expected = if removed_light == 15
-                && dir == BlockDirection::Down
-                && opacity == 0
-                && !neighbor_state.can_occlude()
-            {
-                15
-            } else {
-                removed_light.saturating_sub(1).saturating_sub(opacity)
-            };
-
-            if neighbor_light == expected || neighbor_light < removed_light {
-                // This neighbor was lit by us, darken it
-                self.set_sky_light_level(level, &neighbor_pos, 0).ok();
-                self.queue_sky_light_decrease(neighbor_pos, neighbor_light);
-            } else if neighbor_light > removed_light {
-                // Neighbor has brighter light from another source
-                // Re-propagate from it to fill in the gap we left
-                self.queue_sky_light_increase(neighbor_pos, neighbor_light);
+            let (neighbor_chunk, rel) = neighbor_pos.chunk_and_chunk_relative_position();
+            let action = level.read_chunk_sync(&neighbor_chunk, |chunk| {
+                let rel_y = rel.y - chunk.section.min_y;
+                if rel_y < 0 {
+                    return None;
+                }
+                let section_idx = rel_y as usize / BlockPalette::SIZE;
+                let local_y = rel_y as usize % BlockPalette::SIZE;
+                let (rx, rz) = (rel.x as usize, rel.z as usize);
+                let mut light_engine = chunk.light_engine.lock().ok()?;
+                let neighbor_light = light_engine
+                    .sky_light
+                    .get(section_idx)
+                    .map_or(15, |s| s.get(rx, local_y, rz));
+                if neighbor_light == 0 {
+                    return None;
+                }
+                let neighbor_state = chunk
+                    .section
+                    .get_block_absolute_y(rx, neighbor_pos.0.y, rz)?
+                    .to_state();
+                let opacity = if neighbor_state.can_occlude() {
+                    neighbor_state.opacity.max(1)
+                } else {
+                    neighbor_state.opacity
+                };
+                let expected = if removed_light == 15
+                    && dir == BlockDirection::Down
+                    && opacity == 0
+                    && !neighbor_state.can_occlude()
+                {
+                    15
+                } else {
+                    removed_light.saturating_sub(1).saturating_sub(opacity)
+                };
+                if neighbor_light == expected || neighbor_light < removed_light {
+                    if let Some(sec) = light_engine.sky_light.get_mut(section_idx) {
+                        sec.set(rx, local_y, rz, 0);
+                    }
+                    drop(light_engine);
+                    chunk.mark_dirty(true);
+                    Some((false, neighbor_light))
+                } else if neighbor_light > removed_light {
+                    Some((true, neighbor_light))
+                } else {
+                    None
+                }
+            });
+            if let Some(Some((is_increase, lvl))) = action {
+                if is_increase {
+                    self.queue_sky_light_increase(neighbor_pos, lvl);
+                } else {
+                    self.queue_sky_light_decrease(neighbor_pos, lvl);
+                }
             }
         }
     }

@@ -2952,6 +2952,7 @@ fn send_full_sync(
         ));
     }
     for chunk in &level.chunks {
+        world.flush_dirty_block_entities(*chunk);
         let Some(chunk) = world.level.read_chunk_sync(chunk, Arc::clone) else {
             debug!("sublevel: plot chunk of {} is not readable yet", level.id);
             return;

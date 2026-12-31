@@ -8,7 +8,7 @@
 
 use std::any::Any;
 use std::collections::{HashSet, VecDeque};
-use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use pumpkin_data::block_properties::{Axis, BeeNestLikeProperties};
@@ -20,6 +20,7 @@ use pumpkin_data::{
 use pumpkin_nbt::compound::NbtCompound;
 use pumpkin_nbt::tag::NbtTag;
 use pumpkin_util::math::position::BlockPos;
+use pumpkin_util::math::vector2::Vector2;
 use pumpkin_world::tick::TickPriority;
 use pumpkin_world::world::BlockFlags;
 
@@ -131,6 +132,7 @@ pub struct FluidPipeBlockEntity {
     position: BlockPos,
     kind: &'static str,
     visual: Mutex<PipeFlowVisual>,
+    has_visual: AtomicBool,
 }
 
 impl FluidPipeBlockEntity {
@@ -140,6 +142,7 @@ impl FluidPipeBlockEntity {
             position,
             kind: static_pipe_kind(kind),
             visual: Mutex::new(PipeFlowVisual::default()),
+            has_visual: AtomicBool::new(false),
         }
     }
 
@@ -156,6 +159,7 @@ impl FluidPipeBlockEntity {
         outbound: Option<BlockDirection>,
         pressure: f32,
     ) {
+        self.has_visual.store(true, Ordering::Relaxed);
         let changed = self
             .visual
             .lock()
@@ -184,12 +188,22 @@ impl BlockEntity for FluidPipeBlockEntity {
         self.position
     }
 
+    fn needs_tick(&self) -> bool {
+        self.has_visual.load(Ordering::Relaxed)
+    }
+
     fn tick(&self, world: &Arc<World>) {
-        let cleared = self
-            .visual
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .tick();
+        let (cleared, active) = {
+            let mut v = self
+                .visual
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let cleared = v.tick();
+            (cleared, v.ttl > 0)
+        };
+        if !active {
+            self.has_visual.store(false, Ordering::Relaxed);
+        }
         if cleared && let Some(be) = world.get_block_entity(&self.position) {
             world.update_block_entity(&be);
         }
@@ -437,6 +451,18 @@ impl BlockEntity for FluidValveBlockEntity {
     }
 }
 
+/// Cached pipe-network discovery for [`PumpBlockEntity`], invalidated
+/// only when one of the visited pipe/endpoint blocks actually changes state.
+struct CachedPumpTopology {
+    facing: BlockDirection,
+    chunk_versions: Vec<(Vector2<i32>, u64)>,
+    watched: Vec<(BlockPos, BlockStateId)>,
+    sources: Vec<Endpoint>,
+    targets: Vec<Endpoint>,
+    in_pipes: Vec<PipeTrace>,
+    out_pipes: Vec<PipeTrace>,
+}
+
 /// Create's `PumpBlockEntity`: drives fluid flow through connected pipes at
 /// `max(1, floor(|speed| / 2))` mB/tick up to `MAX_PUMP_RANGE` (16) blocks.
 pub struct PumpBlockEntity {
@@ -449,6 +475,8 @@ pub struct PumpBlockEntity {
     ready_tick: AtomicI64,
     /// Last seen `[front, back]` block IDs at this pump's open faces.
     end_blocks: Mutex<Option<[BlockId; 2]>>,
+    /// Cached upstream/downstream pipe-network endpoints.
+    topology: Mutex<Option<Arc<CachedPumpTopology>>>,
 }
 
 impl PumpBlockEntity {
@@ -460,6 +488,7 @@ impl PumpBlockEntity {
             open_end_buffer: Mutex::new(FluidStack::EMPTY),
             ready_tick: AtomicI64::new(0),
             end_blocks: Mutex::new(None),
+            topology: Mutex::new(None),
         }
     }
 
@@ -520,6 +549,7 @@ impl PumpBlockEntity {
 
     /// Runs Layer I–III fluid transfer along pipes attached to this pump's pull
     /// (`facing.opposite()`) and push (`facing`) sides.
+    #[expect(clippy::too_many_lines)]
     fn tick_pump(&self, world: &Arc<World>) {
         let state = world.get_block_state_id(&self.position);
         let Some(facing) = crate::mods::create::decoration::facing_of(state) else {
@@ -549,9 +579,92 @@ impl PumpBlockEntity {
         }
         let flow_rate = ((speed / 2.0) as i32).max(1);
 
-        // Discover upstream sources (pull side) and downstream targets (push side).
-        let (sources, in_pipes) = discover_endpoints(world, self.position, facing.opposite(), true);
-        let (targets, out_pipes) = discover_endpoints(world, self.position, facing, false);
+        // Reuse cached pipe-network endpoints. Fast path checks per-chunk block
+        // versions in O(1); if an unrelated block in a touched chunk changed,
+        // verify only the watched pipe/endpoint positions before re-running BFS.
+        let cached = {
+            let mut guard = self
+                .topology
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.as_mut().and_then(|topo| {
+                if topo.facing != facing {
+                    return None;
+                }
+                if topo
+                    .chunk_versions
+                    .iter()
+                    .all(|&(c, v)| world.chunk_block_version(c) == v)
+                {
+                    return Some(Arc::clone(topo));
+                }
+                if topo
+                    .watched
+                    .iter()
+                    .all(|&(p, s)| world.get_block_state_id(&p) == s)
+                {
+                    let refreshed = Arc::new(CachedPumpTopology {
+                        facing: topo.facing,
+                        chunk_versions: topo
+                            .chunk_versions
+                            .iter()
+                            .map(|&(c, _)| (c, world.chunk_block_version(c)))
+                            .collect(),
+                        watched: topo.watched.clone(),
+                        sources: topo.sources.clone(),
+                        targets: topo.targets.clone(),
+                        in_pipes: topo.in_pipes.clone(),
+                        out_pipes: topo.out_pipes.clone(),
+                    });
+                    *topo = Arc::clone(&refreshed);
+                    return Some(refreshed);
+                }
+                None
+            })
+        };
+        let topo = cached.unwrap_or_else(|| {
+            let mut touched_chunks = Vec::with_capacity(4);
+            let mut watched = Vec::with_capacity(16);
+            let mut record_block = |pos: BlockPos, state: BlockStateId| {
+                let c = pos.chunk_position();
+                if !touched_chunks.contains(&c) {
+                    touched_chunks.push(c);
+                }
+                watched.push((pos, state));
+            };
+            record_block(self.position, state);
+            let (sources, in_pipes) = discover_endpoints(
+                world,
+                self.position,
+                facing.opposite(),
+                true,
+                &mut record_block,
+            );
+            let (targets, out_pipes) =
+                discover_endpoints(world, self.position, facing, false, &mut record_block);
+            let chunk_versions: Vec<_> = touched_chunks
+                .into_iter()
+                .map(|c| (c, world.chunk_block_version(c)))
+                .collect();
+            let topo = Arc::new(CachedPumpTopology {
+                facing,
+                chunk_versions,
+                watched,
+                sources,
+                targets,
+                in_pipes,
+                out_pipes,
+            });
+            *self
+                .topology
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Arc::clone(&topo));
+            topo
+        });
+        let sources = &topo.sources;
+        let targets = &topo.targets;
+        let in_pipes = &topo.in_pipes;
+        let out_pipes = &topo.out_pipes;
         if sources.is_empty() || targets.is_empty() {
             return;
         }
@@ -559,13 +672,13 @@ impl PumpBlockEntity {
         // Try draining up to `flow_rate` from the first available upstream source.
         let mut drained = FluidStack::EMPTY;
         let mut used_source: Option<&Endpoint> = None;
-        for src in &sources {
+        for src in sources {
             let preview = drain_endpoint(world, src, &self.open_end_buffer, flow_rate, true);
             if preview.is_empty() {
                 continue;
             }
-            if !pipes_allow_fluid(world, &in_pipes, &preview)
-                || !pipes_allow_fluid(world, &out_pipes, &preview)
+            if !pipes_allow_fluid(world, in_pipes, &preview)
+                || !pipes_allow_fluid(world, out_pipes, &preview)
             {
                 continue;
             }
@@ -580,7 +693,7 @@ impl PumpBlockEntity {
         // Check open-ended pipe spill collisions (`FluidReactions.handlePipeSpillCollision`):
         // pouring fluid onto a different fluid in world reacts immediately without
         // draining the upstream tank.
-        for dst in &targets {
+        for dst in targets {
             if let Endpoint::OpenEnd(pos) = dst {
                 try_open_end_spill_collision(world, *pos, &drained);
             }
@@ -591,7 +704,7 @@ impl PumpBlockEntity {
         let n = targets.len() as i32;
         let per = (drained.amount / n).max(1);
         let mut rem = drained.amount;
-        for dst in &targets {
+        for dst in targets {
             if rem <= 0 {
                 break;
             }
@@ -611,7 +724,7 @@ impl PumpBlockEntity {
         }
         let mut to_give = actual.amount;
         let per_exec = (to_give / n).max(1);
-        for dst in &targets {
+        for dst in targets {
             if to_give <= 0 {
                 break;
             }
@@ -689,6 +802,7 @@ impl BlockEntity for PumpBlockEntity {
     }
 }
 
+#[derive(Clone)]
 enum Endpoint {
     Handler(Arc<dyn FluidHandler>),
     OpenEnd(BlockPos),
@@ -715,6 +829,7 @@ fn discover_endpoints(
     pump_pos: BlockPos,
     start_dir: BlockDirection,
     pulling: bool,
+    record_block: &mut impl FnMut(BlockPos, BlockStateId),
 ) -> (Vec<Endpoint>, Vec<PipeTrace>) {
     let mut endpoints = Vec::new();
     let mut pipes = Vec::new();
@@ -727,11 +842,12 @@ fn discover_endpoints(
         if dist > MAX_PUMP_RANGE {
             continue;
         }
+        let (block, state) = world.get_block_and_state(&pos);
+        record_block(pos, state.id);
         if let Some(handler) = fluid_handler_at(world, &pos, Some(entered_from)) {
             endpoints.push(Endpoint::Handler(handler));
             continue;
         }
-        let (block, state) = world.get_block_and_state(&pos);
         if is_pipe_like(block) {
             if !pipe_open_towards(block, state.id, entered_from) {
                 continue;

@@ -1135,20 +1135,24 @@ pub fn apply_forces(
         let push = thrust * air.pressure(point.y) * remaining;
         body.add_force_at_point(along * push, point, true);
     }
-    let inverse_rotation = rotation.inverse();
-    for surface in &analysed.surfaces {
-        apply_lift_surface(
-            body,
-            &position,
-            &rotation,
-            &inverse_rotation,
-            air,
-            dt,
-            surface.centre,
-            surface.normal,
-            surface.parallel_drag,
-            surface.lift,
-        );
+    if !analysed.surfaces.is_empty()
+        && (body.linvel().norm_squared() >= 1.0e-6 || body.angvel().norm_squared() >= 1.0e-6)
+    {
+        let inverse_rotation = rotation.inverse();
+        for surface in &analysed.surfaces {
+            apply_lift_surface(
+                body,
+                &position,
+                &rotation,
+                &inverse_rotation,
+                air,
+                dt,
+                surface.centre,
+                surface.normal,
+                surface.parallel_drag,
+                surface.lift,
+            );
+        }
     }
     apply_balloons(body, analysed, air);
     apply_floating(body, analysed, air, dt);

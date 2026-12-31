@@ -2376,6 +2376,9 @@ impl Player {
         });
 
         if let Some(batch) = prepared_batch {
+            for candidate in &batch.chunks {
+                world.flush_dirty_block_entities(candidate.position);
+            }
             let encoded = crate::net::ChunkSender::encode_batch_shared(
                 &batch,
                 &world.encoded_chunk_cache,

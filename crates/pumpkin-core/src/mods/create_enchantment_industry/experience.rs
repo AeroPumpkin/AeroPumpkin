@@ -439,16 +439,13 @@ impl ExperienceLanternBlockEntity {
         }
 
         // 2. Absorb nearby XP orbs inside the lantern's effective AABB.
-        for entity in world.entities.load().iter() {
+        for entity in world.get_entities_at_box(&effective_box) {
             if entity.get_entity().is_removed() {
                 continue;
             }
             let Some(orb) = entity.cast_any().downcast_ref::<ExperienceOrbEntity>() else {
                 continue;
             };
-            if !effective_box.intersects(&entity.get_entity().bounding_box.load()) {
-                continue;
-            }
             let val = orb.amount.load(Ordering::Relaxed) as i32;
             if val <= 0 {
                 continue;
@@ -482,7 +479,7 @@ impl ExperienceLanternBlockEntity {
                 LANTERN_PULL_RADIUS,
                 LANTERN_PULL_RADIUS,
             );
-        for entity in world.entities.load().iter() {
+        for entity in world.get_entities_at_box(&pull_box) {
             if entity.get_entity().is_removed() {
                 continue;
             }
@@ -490,9 +487,6 @@ impl ExperienceLanternBlockEntity {
                 continue;
             }
             let base = entity.get_entity();
-            if !pull_box.intersects(&base.bounding_box.load()) {
-                continue;
-            }
             let vel = base.velocity.load();
             if vel.length_squared() > 0.25 {
                 continue;

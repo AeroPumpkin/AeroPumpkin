@@ -1210,6 +1210,7 @@ impl MobEntity {
             route,
             changes_blocks: goals.changes_blocks,
             global: false,
+            pushable: true,
             links,
         };
         reach.scan_contact_blocks(&world);

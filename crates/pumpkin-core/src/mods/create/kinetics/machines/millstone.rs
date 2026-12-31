@@ -140,8 +140,8 @@ impl MillstoneBlockEntity {
             self.timer.store(next, Ordering::Relaxed);
             if next <= 0 {
                 self.process();
+                self.changed.store(true, Ordering::Relaxed);
             }
-            self.changed.store(true, Ordering::Relaxed);
             return;
         }
         let input = self.input.stack_in_slot(0);

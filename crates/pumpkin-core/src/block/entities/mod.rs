@@ -73,6 +73,11 @@ pub trait BlockEntity: Any + Send + Sync {
     where
         Self: Sized;
     fn tick(&self, _world: &Arc<World>) {}
+    /// Whether this block entity has work to run in [`Self::tick`] on this tick.
+    /// Returning `false` skips cloning, sorting, and invoking `tick()`.
+    fn needs_tick(&self) -> bool {
+        true
+    }
     fn resource_location(&self) -> &'static str;
     fn get_position(&self) -> BlockPos;
 

@@ -119,6 +119,7 @@ impl CommandExecutor for FillBiomeExecutor {
 
             if let Some((count, Some(chunk))) = result {
                 changed_count += count;
+                world.flush_dirty_block_entities(chunk_pos);
                 world.broadcast_to_chunk_except(chunk_pos, &[], &CChunkData(&chunk));
             }
         }

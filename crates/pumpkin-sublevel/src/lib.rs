@@ -793,8 +793,10 @@ impl PhysicsHooks for ContraptionHooks<'_> {
 struct SubLevel {
     id: u32,
     body: RigidBodyHandle,
-    /// Colliders carrying the body's mass, one per box of content.
+    /// Colliders carrying the body's mass, one compound collider per material group.
     colliders: Vec<ColliderHandle>,
+    /// Maps `(group_index, subshape_index)` back to the index in `content.boxes`.
+    collider_boxes: Vec<Vec<u32>>,
     content: Option<Analysed>,
     /// The pivot's offset from the content grid's corner, in blocks.
     pivot_offset: [f32; 3],
@@ -830,6 +832,8 @@ pub(crate) struct Surroundings {
     pub(crate) cells: Vec<[i32; 3]>,
     /// The world blocks holding liquid, which the body floats in.
     pub(crate) liquids: HashSet<[i32; 3]>,
+    /// Tight inclusive world-block bounds of `liquids`, for O(1) dry early-out.
+    pub(crate) liquid_bounds: Option<[[i32; 3]; 2]>,
 }
 
 /// One cell of the shared static world: the colliders of its blocks, the
@@ -855,6 +859,8 @@ struct ImpactCollector {
 struct RecordedManifold {
     first: ColliderHandle,
     second: ColliderHandle,
+    /// Subshape indices inside compound colliders (`0` for single cuboids).
+    subshape: [u32; 2],
     /// World-space contact points on the faces that met.
     points: Vec<[f32; 3]>,
     /// World-space contact normal, pointing out of the first collider.
@@ -893,12 +899,7 @@ impl EventHandler for ImpactCollector {
         // hit's speed anywhere on the colliders is left unrecorded, before
         // the work of describing it; the exact speed is still decided per
         // block from what the bodies brought to the step.
-        let reach = |collider: &Collider| {
-            collider
-                .shape()
-                .as_cuboid()
-                .map_or(f32::INFINITY, |cuboid| cuboid.half_extents.norm())
-        };
+        let reach = |collider: &Collider| collider.compute_aabb().half_extents().norm();
         let (reach_a, reach_b) = (reach(first), reach(second));
         // By the time this runs the solver has already stilled the bodies,
         // so the speed of the hit comes from what they brought to the step.
@@ -938,6 +939,7 @@ impl EventHandler for ImpactCollector {
             manifolds.push(RecordedManifold {
                 first: contact_pair.collider1,
                 second: contact_pair.collider2,
+                subshape: [manifold.subshape1, manifold.subshape2],
                 points,
                 normal: [
                     manifold.data.normal.x,
@@ -1012,6 +1014,16 @@ impl Default for SubLevelSystem {
     }
 }
 
+type CompoundShapes = Vec<(Isometry<Real>, SharedShape)>;
+
+struct MaterialGroupBuild {
+    friction: f32,
+    restitution: f32,
+    shapes: CompoundShapes,
+    box_indices: Vec<u32>,
+    mprops: MassProperties,
+}
+
 impl SubLevelSystem {
     #[must_use]
     pub fn new(air: Air) -> Self {
@@ -1077,6 +1089,7 @@ impl SubLevelSystem {
             id,
             body: body_handle,
             colliders: Vec::new(),
+            collider_boxes: Vec::new(),
             content: None,
             pivot_offset: [0.0; 3],
             surroundings: None,
@@ -1122,6 +1135,7 @@ impl SubLevelSystem {
     /// Gives sub-level `id` its content: the body takes the mass and shape
     /// of the blocks, and their balloons, thrusters and lift surfaces start
     /// acting on it once its surroundings arrive.
+    #[expect(clippy::too_many_lines)]
     pub fn set_content(&mut self, id: u32, content: Content) -> bool {
         let Some(index) = self.sublevels.iter().position(|s| s.id == id) else {
             return false;
@@ -1138,34 +1152,87 @@ impl SubLevelSystem {
             analysed.inherit(previous);
         }
         let body = self.sublevels[index].body;
-        let mut colliders = Vec::with_capacity(analysed.boxes.len());
+        // Group boxes by `(friction, restitution)` into one compound collider
+        // per material so Rapier's global broad phase tracks ~1-3 colliders per
+        // sub-level instead of hundreds, while preserving exact mass, centre of
+        // mass, inertia tensor, and subshape->box impact mapping.
+        let mut groups: Vec<MaterialGroupBuild> = Vec::new();
+        let mut group_key_to_idx: HashMap<(u32, u32), usize> = HashMap::new();
         for (index_of_box, boxed) in analysed.boxes.iter().enumerate() {
-            let collider = ColliderBuilder::cuboid(
+            let key = (
+                boxed.material.friction.to_bits(),
+                boxed.material.restitution.to_bits(),
+            );
+            let group_idx = *group_key_to_idx.entry(key).or_insert_with(|| {
+                let idx = groups.len();
+                groups.push(MaterialGroupBuild {
+                    friction: boxed.material.friction,
+                    restitution: boxed.material.restitution,
+                    shapes: Vec::new(),
+                    box_indices: Vec::new(),
+                    mprops: MassProperties::default(),
+                });
+                idx
+            });
+            let iso = Isometry::translation(boxed.centre[0], boxed.centre[1], boxed.centre[2]);
+            let half = vector![
                 boxed.half_extents[0],
                 boxed.half_extents[1],
-                boxed.half_extents[2],
-            )
-            .translation(vector![boxed.centre[0], boxed.centre[1], boxed.centre[2]])
-            .mass(boxed.mass)
-            .friction(self.content_friction_factor * boxed.material.friction)
-            .friction_combine_rule(CoefficientCombineRule::Multiply)
-            .restitution(boxed.material.restitution)
-            .restitution_combine_rule(CoefficientCombineRule::Max)
-            .collision_groups(content_groups())
-            .active_events(ActiveEvents::CONTACT_FORCE_EVENTS)
-            .contact_force_event_threshold(0.0)
-            .user_data(
-                Tag::Content {
-                    sublevel: id,
-                    index: index_of_box as u32,
-                }
-                .encode(),
-            )
-            .build();
+                boxed.half_extents[2]
+            ];
+            let vol = 8.0 * boxed.half_extents[0] * boxed.half_extents[1] * boxed.half_extents[2];
+            let density = if vol > 0.0 { boxed.mass / vol } else { 0.0 };
+            let box_mprops = MassProperties::from_cuboid(density, half).transform_by(&iso);
+            let g = &mut groups[group_idx];
+            g.mprops += box_mprops;
+            g.shapes.push((
+                iso,
+                SharedShape::cuboid(
+                    boxed.half_extents[0],
+                    boxed.half_extents[1],
+                    boxed.half_extents[2],
+                ),
+            ));
+            g.box_indices.push(index_of_box as u32);
+        }
+
+        let mut colliders = Vec::with_capacity(groups.len());
+        let mut collider_boxes = Vec::with_capacity(groups.len());
+        for (group_idx, g) in groups.into_iter().enumerate() {
+            let builder = if g.shapes.len() == 1 {
+                let (iso, shape) = g.shapes.into_iter().next().unwrap_or_else(|| {
+                    (Isometry::identity(), SharedShape::cuboid(0.5, 0.5, 0.5))
+                });
+                // Transform mass properties back into the single cuboid's local frame
+                // because ColliderBuilder::position(iso) transforms local mprops by iso.
+                let local_mprops = g.mprops.transform_by(&iso.inverse());
+                ColliderBuilder::new(shape)
+                    .position(iso)
+                    .mass_properties(local_mprops)
+            } else {
+                ColliderBuilder::compound(g.shapes).mass_properties(g.mprops)
+            };
+            let collider = builder
+                .friction(self.content_friction_factor * g.friction)
+                .friction_combine_rule(CoefficientCombineRule::Multiply)
+                .restitution(g.restitution)
+                .restitution_combine_rule(CoefficientCombineRule::Max)
+                .collision_groups(content_groups())
+                .active_events(ActiveEvents::CONTACT_FORCE_EVENTS)
+                .contact_force_event_threshold(0.0)
+                .user_data(
+                    Tag::Content {
+                        sublevel: id,
+                        index: group_idx as u32,
+                    }
+                    .encode(),
+                )
+                .build();
             let handle = self
                 .colliders
                 .insert_with_parent(collider, body, &mut self.bodies);
             colliders.push(handle);
+            collider_boxes.push(g.box_indices);
         }
         // Keep the mass current before the next step; the air forces read
         // it against the body's weight.
@@ -1191,6 +1258,7 @@ impl SubLevelSystem {
         }
         let sublevel = &mut self.sublevels[index];
         sublevel.colliders = colliders;
+        sublevel.collider_boxes = collider_boxes;
         sublevel.pivot_offset = pivot_offset;
         sublevel.content = Some(analysed);
         self.activate(index);
@@ -1558,10 +1626,21 @@ impl SubLevelSystem {
         cells: Vec<[i32; 3]>,
         liquids: HashSet<[i32; 3]>,
     ) {
+        let mut liquid_bounds: Option<[[i32; 3]; 2]> = None;
+        for &l in &liquids {
+            liquid_bounds = Some(match liquid_bounds {
+                None => [l, l],
+                Some([lo, hi]) => [
+                    [lo[0].min(l[0]), lo[1].min(l[1]), lo[2].min(l[2])],
+                    [hi[0].max(l[0]), hi[1].max(l[1]), hi[2].max(l[2])],
+                ],
+            });
+        }
         self.sublevels[index].surroundings = Some(Surroundings {
             region: request,
             cells,
             liquids,
+            liquid_bounds,
         });
         // Set going again, if it had to wait past the edge of the old ones;
         // a body being turned about its pivot stays where the turn keeps it.
@@ -1577,33 +1656,59 @@ impl SubLevelSystem {
     }
 
     /// The colliders of a cell of the static world, from its blocks counted
-    /// from the cell's corner.
+    /// from the cell's corner. Boxes sharing friction and restitution are
+    /// combined into a single `SharedShape::compound` BVH so the global broad
+    /// phase tracks a few cell colliders instead of hundreds of cuboids.
     fn insert_static_boxes(&mut self, voxels: &[Voxel], cell: [i32; 3]) -> Vec<ColliderHandle> {
         let origin = [cell[0] as f32, cell[1] as f32, cell[2] as f32];
-        voxel::collision_boxes(voxels, origin)
+        let boxes = voxel::collision_boxes(voxels, origin);
+        if boxes.is_empty() {
+            return Vec::new();
+        }
+        let mut by_material: HashMap<(u32, u32), CompoundShapes> = HashMap::new();
+        for boxed in boxes {
+            let key = (
+                boxed.material.friction.to_bits(),
+                boxed.material.restitution.to_bits(),
+            );
+            let iso = Isometry::translation(boxed.centre[0], boxed.centre[1], boxed.centre[2]);
+            let shape = SharedShape::cuboid(
+                boxed.half_extents[0],
+                boxed.half_extents[1],
+                boxed.half_extents[2],
+            );
+            by_material.entry(key).or_default().push((iso, shape));
+        }
+        by_material
             .into_iter()
             .enumerate()
-            .map(|(index_of_box, boxed)| {
-                let collider = ColliderBuilder::cuboid(
-                    boxed.half_extents[0],
-                    boxed.half_extents[1],
-                    boxed.half_extents[2],
-                )
-                .translation(vector![boxed.centre[0], boxed.centre[1], boxed.centre[2]])
-                .friction(self.static_friction_factor * boxed.material.friction)
-                .friction_combine_rule(CoefficientCombineRule::Multiply)
-                .restitution(boxed.material.restitution)
-                .restitution_combine_rule(CoefficientCombineRule::Max)
-                .collision_groups(static_groups())
-                // A shared cell belongs to no sub-level in particular.
-                .user_data(
-                    Tag::Static {
-                        sublevel: 0,
-                        index: index_of_box as u32,
-                    }
-                    .encode(),
-                )
-                .build();
+            .map(|(index_of_box, ((fric_bits, rest_bits), shapes))| {
+                let friction = f32::from_bits(fric_bits);
+                let restitution = f32::from_bits(rest_bits);
+                let builder = if shapes.len() == 1 {
+                    let (iso, shape) = shapes
+                        .into_iter()
+                        .next()
+                        .unwrap_or_else(|| (Isometry::identity(), SharedShape::cuboid(0.5, 0.5, 0.5)));
+                    ColliderBuilder::new(shape).position(iso)
+                } else {
+                    ColliderBuilder::compound(shapes)
+                };
+                let collider = builder
+                    .friction(self.static_friction_factor * friction)
+                    .friction_combine_rule(CoefficientCombineRule::Multiply)
+                    .restitution(restitution)
+                    .restitution_combine_rule(CoefficientCombineRule::Max)
+                    .collision_groups(static_groups())
+                    // A shared cell belongs to no sub-level in particular.
+                    .user_data(
+                        Tag::Static {
+                            sublevel: 0,
+                            index: index_of_box as u32,
+                        }
+                        .encode(),
+                    )
+                    .build();
                 self.colliders.insert(collider)
             })
             .collect()
@@ -2991,6 +3096,7 @@ impl SubLevelSystem {
     }
 
     /// Advances the simulation by one world tick.
+    #[expect(clippy::too_many_lines)]
     pub fn step(&mut self) -> Step {
         if !self.sublevels.iter().any(|sublevel| sublevel.simulated) && self.ropes.is_empty() {
             return Step {
@@ -3037,12 +3143,19 @@ impl SubLevelSystem {
                 // The liquids' work follows the body as it moves: a thin
                 // raft held to one tick-old forces rocks itself apart.
                 sublevel.persistent.clear();
-                if let Some(liquids) = sublevel
-                    .surroundings
-                    .as_ref()
-                    .map(|surroundings| &surroundings.liquids)
+                if let Some(surroundings) = sublevel.surroundings.as_ref()
+                    && let Some([liq_min, liq_max]) = surroundings.liquid_bounds
                 {
-                    sublevel.persistent = content.buoyancy(body, liquids);
+                    let (b_min, b_max) = world_bounds(body, content, sublevel.pivot_offset);
+                    let overlaps_liquid = b_min[0] <= liq_max[0] as f32 + 1.0
+                        && b_max[0] >= liq_min[0] as f32
+                        && b_min[1] <= liq_max[1] as f32 + 1.0
+                        && b_max[1] >= liq_min[1] as f32
+                        && b_min[2] <= liq_max[2] as f32 + 1.0
+                        && b_max[2] >= liq_min[2] as f32;
+                    if overlaps_liquid {
+                        sublevel.persistent = content.buoyancy(body, &surroundings.liquids);
+                    }
                 }
                 aero::apply_forces(
                     body,
@@ -3055,6 +3168,11 @@ impl SubLevelSystem {
                 if let Some(alignment) = sublevel.alignment {
                     steer_to_alignment(body, alignment);
                 }
+                // Only enable swept CCD when moving fast enough that a 25 ms
+                // substep could tunnel through a block (~2 blocks/s or ~1 rad/s).
+                let fast =
+                    body.linvel().norm_squared() > 4.0 || body.angvel().norm_squared() > 1.0;
+                body.enable_ccd(fast);
             }
             // Sable `KinematicContraption.sable$liftProviders`: sails and flaps
             // mounted on bearing contraptions apply lift and drag at their rotated
@@ -3070,6 +3188,11 @@ impl SubLevelSystem {
                 let Some(body) = self.bodies.get_mut(live.body) else {
                     continue;
                 };
+                if body.linvel().norm_squared() < 1.0e-6
+                    && body.angvel().norm_squared() < 1.0e-6
+                {
+                    continue;
+                }
                 let position = *body.position();
                 let rotation = *body.rotation();
                 let inverse_rotation = rotation.inverse();
@@ -3217,24 +3340,66 @@ impl SubLevelSystem {
             };
             let Tag::Content {
                 sublevel,
-                index: box_index,
+                index: group_index,
             } = content
             else {
                 continue;
             };
+            let Some(box_index) =
+                self.resolve_content_box(sublevel, group_index, manifold.subshape[side])
+            else {
+                continue;
+            };
+            let resolved_other = match other {
+                Tag::Content {
+                    sublevel: o_sub,
+                    index: o_group,
+                } => match self.resolve_content_box(o_sub, o_group, manifold.subshape[1 - side]) {
+                    Some(o_box) => Tag::Content {
+                        sublevel: o_sub,
+                        index: o_box,
+                    },
+                    None => continue,
+                },
+                other => other,
+            };
             // The manifold normal points out of the first collider; make it
             // point out of the sub-level's box.
-            self.describe_impacts(sublevel, box_index, &manifold, side, other, &mut impacts);
+            self.describe_impacts(
+                sublevel,
+                box_index,
+                &manifold,
+                side,
+                resolved_other,
+                &mut impacts,
+            );
             // Two sub-levels meeting hit each other.
             if let Tag::Content {
                 sublevel: other,
                 index: other_box,
-            } = other
+            } = resolved_other
             {
-                self.describe_impacts(other, other_box, &manifold, 1 - side, content, &mut impacts);
+                let resolved_self = Tag::Content {
+                    sublevel,
+                    index: box_index,
+                };
+                self.describe_impacts(
+                    other,
+                    other_box,
+                    &manifold,
+                    1 - side,
+                    resolved_self,
+                    &mut impacts,
+                );
             }
         }
         impacts
+    }
+
+    fn resolve_content_box(&self, sublevel: u32, group_index: u32, subshape: u32) -> Option<u32> {
+        let sub = self.sublevels.get(self.index_of(sublevel)?)?;
+        let boxes = sub.collider_boxes.get(group_index as usize)?;
+        boxes.get(subshape as usize).or_else(|| boxes.first()).copied()
     }
 
     fn body_of(&self, sublevel: u32) -> Option<RigidBodyHandle> {

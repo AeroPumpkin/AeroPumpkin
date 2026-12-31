@@ -969,4 +969,52 @@ impl EntityBase for MinecartEntity {
     fn cast_any(&self) -> &dyn std::any::Any {
         self
     }
+
+    fn audited_reach(&self) -> Option<crate::world::entity_islands::AuditedReach> {
+        if !matches!(self.kind, MinecartKind::Rideable(_)) {
+            return None;
+        }
+        let links = crate::world::entity_islands::links_of(self);
+        if !links.is_empty() {
+            return None;
+        }
+        let entity = &self.vehicle.entity;
+        let world = entity.world.load();
+        if world.server.upgrade().is_some_and(|server| {
+            server
+                .plugin_manager
+                .has_handlers::<crate::plugin::api::events::vehicle::vehicle_update::VehicleUpdateEvent>()
+                || server
+                    .plugin_manager
+                    .has_handlers::<crate::plugin::server::packet::PacketSentEvent>()
+        }) {
+            return None;
+        }
+        let pos = BlockPos::floored_v(entity.pos.load());
+        if !world.level.is_chunk_loaded(&pos.chunk_position()) {
+            return None;
+        }
+        let mut on_detector_rail = false;
+        for check_pos in [pos, pos.down()] {
+            let block = world.get_block(&check_pos);
+            if block.id == Block::DETECTOR_RAIL.id {
+                on_detector_rail = true;
+            }
+        }
+        let vel = entity.velocity.load();
+        let horiz = vel.x.hypot(vel.z).max(0.4) + 0.5;
+        let vert = vel.y.abs() + LAND_GRAVITY + 1.0;
+        Some(crate::world::entity_islands::AuditedReach {
+            bounding_box: entity.bounding_box.load(),
+            motion: (horiz, vert),
+            entities: 0.5,
+            players: 0.5,
+            block_reads: 1.5,
+            route: None,
+            changes_blocks: on_detector_rail,
+            global: false,
+            pushable: true,
+            links,
+        })
+    }
 }

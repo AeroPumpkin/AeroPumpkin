@@ -4062,6 +4062,59 @@ impl EntityBase for ControlledContraptionEntity {
         self
     }
 
+    fn audited_reach(&self) -> Option<crate::world::entity_islands::AuditedReach> {
+        let data = self
+            .data
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if data.disassembled || !data.stabilized_sub_contraptions.is_empty() {
+            return None;
+        }
+        let ContraptionKind::Gantry { .. } = data.kind else {
+            return None;
+        };
+        if data.actors.iter().any(|a| {
+            matches!(
+                a.kind,
+                ActorKind::RedstoneContact
+                    | ActorKind::RockCuttingWheel
+                    | ActorKind::Deployer
+                    | ActorKind::Psi
+                    | ActorKind::FluidPsi
+            )
+        }) {
+            return None;
+        }
+        let anchor = self.entity.pos.load();
+        let [min_x, min_y, min_z, max_x, max_y, max_z] = data.bounds;
+        let bounding_box = BoundingBox::new(
+            Vector3::new(
+                anchor.x + f64::from(min_x) - 1.0,
+                anchor.y + f64::from(min_y) - 1.0,
+                anchor.z + f64::from(min_z) - 1.0,
+            ),
+            Vector3::new(
+                anchor.x + f64::from(max_x) + 1.0,
+                anchor.y + f64::from(max_y) + 1.0,
+                anchor.z + f64::from(max_z) + 1.0,
+            ),
+        );
+        let step = data.gantry.axis_motion.abs().max(1.0) + 1.0;
+        drop(data);
+        Some(crate::world::entity_islands::AuditedReach {
+            bounding_box,
+            motion: (step, step),
+            entities: 2.5,
+            players: 2.5,
+            block_reads: 3.0,
+            route: None,
+            changes_blocks: true,
+            global: false,
+            pushable: false,
+            links: crate::world::entity_islands::links_of(self),
+        })
+    }
+
     /// `ControlledContraptionEntity.tickContraption` / `GantryContraptionEntity.tickContraption`.
     fn tick(&self, _caller: &dyn EntityBase, _server: &Server) {
         let world = self.entity.world.load_full();

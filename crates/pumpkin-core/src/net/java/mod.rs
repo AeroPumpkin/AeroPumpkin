@@ -350,6 +350,11 @@ impl JavaClient {
             let mut event = ChunkSend::new(player.world(), chunk.clone());
             server.plugin_manager.fire(&server, &mut event).await;
             if !event.cancelled {
+                player
+                    .world()
+                    .flush_dirty_block_entities(pumpkin_util::math::vector2::Vector2::new(
+                        chunk.x, chunk.z,
+                    ));
                 valid_chunks.push(chunk.clone());
             }
         }

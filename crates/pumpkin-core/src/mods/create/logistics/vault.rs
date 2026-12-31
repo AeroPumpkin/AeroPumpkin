@@ -127,6 +127,7 @@ pub struct ItemVaultBlockEntity {
     multi: Mutex<MultiState>,
     comparator_dirty: AtomicBool,
     changed: AtomicBool,
+    needs_connectivity_tick: AtomicBool,
 }
 
 impl ItemVaultBlockEntity {
@@ -147,6 +148,7 @@ impl ItemVaultBlockEntity {
             }),
             comparator_dirty: AtomicBool::new(false),
             changed: AtomicBool::new(false),
+            needs_connectivity_tick: AtomicBool::new(true),
         }
     }
 
@@ -231,6 +233,7 @@ impl ItemVaultBlockEntity {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         state.update_connectivity = true;
+        self.needs_connectivity_tick.store(true, Ordering::Relaxed);
         state.controller = None;
         state.radius = 1;
         state.length = 1;
@@ -506,9 +509,18 @@ impl ItemVaultBlockEntity {
 }
 
 impl BlockEntity for ItemVaultBlockEntity {
+    fn needs_tick(&self) -> bool {
+        self.changed.load(Ordering::Relaxed)
+            || self.needs_connectivity_tick.load(Ordering::Relaxed)
+            || self.comparator_dirty.load(Ordering::Relaxed)
+    }
+
     fn tick(&self, world: &Arc<World>) {
         if self.changed.swap(false, Ordering::Relaxed) {
             self.mark_contents_dirty(world);
+        }
+        if !self.needs_connectivity_tick.swap(false, Ordering::Relaxed) {
+            return;
         }
         let state = self.multi();
         if let Some(last) = state.last_known_pos {
@@ -523,6 +535,7 @@ impl BlockEntity for ItemVaultBlockEntity {
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner)
                         .last_known_pos = Some(self.position);
+                    self.needs_connectivity_tick.store(true, Ordering::Relaxed);
                     return;
                 }
             }
@@ -1082,6 +1095,9 @@ impl BlockBehaviour for ItemVaultBlock {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .update_connectivity = true;
+            vault
+                .needs_connectivity_tick
+                .store(true, Ordering::Relaxed);
         }
     }
 

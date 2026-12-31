@@ -53,7 +53,7 @@ impl World {
                 block_min(section_max.z + 1),
             ),
         );
-        for entity in self.entity_index.query(self.entities.load_full(), area) {
+        for entity in self.entity_index.query(&self.entities, area) {
             let Some(mob) = entity.get_mob() else {
                 continue;
             };

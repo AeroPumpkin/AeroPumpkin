@@ -91,18 +91,49 @@ impl World {
         self.tell_block_entity(position, spring.get_id(), &nbt);
     }
 
+    /// Whether any player is currently watching `position` (either directly via
+    /// its chunk or as a parked sub-level block).
+    pub(crate) fn has_block_entity_watchers(&self, position: BlockPos) -> bool {
+        let players = self.players.load();
+        if players.is_empty() {
+            return false;
+        }
+        let chunk_pos = position.chunk_position();
+        if players.iter().any(|p| {
+            p.watched_section
+                .load()
+                .is_within_distance(chunk_pos.x, chunk_pos.y)
+        }) {
+            return true;
+        }
+        if SubLevelManager::is_plot_chunk(chunk_pos) {
+            let manager = self.lock_sublevels();
+            if let Some(id) = manager.containing(&position) {
+                return !manager.tracking_players(id).is_empty();
+            }
+        }
+        false
+    }
+
     /// Tells the clients of a block entity's data at `position`: whoever
     /// watches the chunk and, for a parked block, the players tracking its
     /// sub-level, whose view does not reach the plotyard.
     pub(crate) fn tell_block_entity(&self, position: BlockPos, kind: u32, nbt: &NbtCompound) {
+        let players = self.players.load();
+        if players.is_empty() {
+            return;
+        }
+        let chunk_pos = position.chunk_position();
         let bytes = pumpkin_nbt::Nbt::from(nbt.clone()).write_unnamed();
         let packet = CBlockEntityData::new(position, VarInt(kind as i32), bytes.as_ref().into());
-        self.broadcast_to_chunk(position.chunk_position(), &packet);
+        self.broadcast_to_chunk(chunk_pos, &packet);
+        if !SubLevelManager::is_plot_chunk(chunk_pos) {
+            return;
+        }
         let manager = self.lock_sublevels();
         let Some(id) = manager.containing(&position) else {
             return;
         };
-        let players = self.players.load();
         for uuid in manager.tracking_players(id) {
             if let Some(player) = find_player(&players, uuid) {
                 send_packet(player, &packet);

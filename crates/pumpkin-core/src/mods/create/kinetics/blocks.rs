@@ -3,7 +3,7 @@
 //! entities. `C:` is `com.simibubi.create.content.kinetics`.
 
 use std::any::Any;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use pumpkin_data::block_properties::Axis;
@@ -361,6 +361,9 @@ pub struct KineticBlockEntity {
     pub(super) extra: Mutex<relays::Extra>,
     bracket: Mutex<Option<BlockStateId>>,
     redraw_bracket: AtomicBool,
+    /// Remaining ticks this passive relay can sleep before the next kinetic
+    /// validation pass. Reset to 0 whenever `kinetics::edit` modifies it.
+    skip_ticks: AtomicI32,
 }
 
 impl KineticBlockEntity {
@@ -387,6 +390,7 @@ impl KineticBlockEntity {
             extra: Mutex::new(relays::Extra::default()),
             bracket: Mutex::new(None),
             redraw_bracket: AtomicBool::new(false),
+            skip_ticks: AtomicI32::new(0),
         }
     }
 
@@ -405,6 +409,7 @@ impl KineticBlockEntity {
             extra: Mutex::new(relays::Extra::default()),
             bracket: Mutex::new(bracket),
             redraw_bracket: AtomicBool::new(false),
+            skip_ticks: AtomicI32::new(0),
         };
         entity.read_extra(nbt);
         entity
@@ -448,6 +453,10 @@ impl KineticBlockEntity {
 impl KineticEntity for KineticBlockEntity {
     fn kinetic(&self) -> &KineticCell {
         &self.kinetic
+    }
+
+    fn wake_tick(&self) {
+        self.skip_ticks.store(0, Ordering::Relaxed);
     }
 
     /// `DirectionalShaftHalvesBlockEntity`: the clutch, the gearshift, the
@@ -610,16 +619,46 @@ pub(in crate::mods) const fn count_down(data: &mut KineticData, reactivated: boo
 }
 
 impl BlockEntity for KineticBlockEntity {
+    fn needs_tick(&self) -> bool {
+        if matches!(self.relay, Relay::ChainGearshift | Relay::Sequencer) {
+            return true;
+        }
+        let skip = self.skip_ticks.load(Ordering::Relaxed);
+        if skip > 0 {
+            self.skip_ticks.store(skip - 1, Ordering::Relaxed);
+            return false;
+        }
+        true
+    }
+
     /// `tick`: the relay's own part, then the pass looks at the block when
     /// it has something to do.
     fn tick(&self, world: &Arc<World>) {
         self.tick_relay(world);
-        if count_down(&mut self.lock(), false) {
+        let (attend, can_sleep) = {
+            let mut data = self.lock();
+            let attend = count_down(&mut data, false);
+            let sleep = if !attend
+                && !matches!(self.relay, Relay::ChainGearshift | Relay::Sequencer)
+                && data.flicker_tally == 0
+                && data.validation_countdown > 1
+            {
+                let ticks = data.validation_countdown - 1;
+                data.validation_countdown = 1;
+                ticks
+            } else {
+                0
+            };
+            (attend, sleep)
+        };
+        if attend {
             world
                 .kinetics
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .attend(self.position);
+        } else if can_sleep > 0 {
+            self.skip_ticks.store(can_sleep, Ordering::Relaxed);
         }
     }
 

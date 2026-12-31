@@ -358,6 +358,38 @@ impl GlueBox {
     }
 }
 
+/// Like [`glue_boxes`], restricted to glue entities whose bounds intersect the
+/// cube of radius `radius` around `center` via the spatial entity index.
+#[must_use]
+pub fn glue_boxes_near(world: &World, center: Vector3<i32>, radius: f64) -> Vec<GlueBox> {
+    let area = pumpkin_util::math::boundingbox::BoundingBox::new(
+        Vector3::new(
+            f64::from(center.x) - radius,
+            f64::from(center.y) - radius,
+            f64::from(center.z) - radius,
+        ),
+        Vector3::new(
+            f64::from(center.x) + radius + 1.0,
+            f64::from(center.y) + radius + 1.0,
+            f64::from(center.z) + radius + 1.0,
+        ),
+    );
+    world
+        .get_entities_of_type_at_box(&area, |t| {
+            t.resource_name == "create:super_glue" || t.resource_name == "simulated:honey_glue"
+        })
+        .into_iter()
+        .filter_map(|entity| {
+            let glue = entity.cast_any().downcast_ref::<GlueEntity>()?;
+            Some(GlueBox {
+                entity_id: glue.id(),
+                kind: glue.kind,
+                bounds: glue.bounds(),
+            })
+        })
+        .collect()
+}
+
 /// Every glue box in the world.
 #[must_use]
 pub fn glue_boxes(world: &World) -> Vec<GlueBox> {
@@ -382,7 +414,9 @@ pub fn with_glue_by_id<R>(
     id: i32,
     with: impl FnOnce(&GlueEntity) -> R,
 ) -> Option<R> {
-    with_glue(world, |glue| glue.id() == id, with)
+    let entity = world.get_entity_by_id(id)?;
+    let glue = entity.cast_any().downcast_ref::<GlueEntity>()?;
+    Some(with(glue))
 }
 
 /// What `with` makes of the glue entity with the uuid `uuid`, if there is one.
@@ -391,22 +425,9 @@ pub fn with_glue_by_uuid<R>(
     uuid: uuid::Uuid,
     with: impl FnOnce(&GlueEntity) -> R,
 ) -> Option<R> {
-    with_glue(world, |glue| glue.uuid() == uuid, with)
-}
-
-fn with_glue<R>(
-    world: &World,
-    found: impl Fn(&GlueEntity) -> bool,
-    with: impl FnOnce(&GlueEntity) -> R,
-) -> Option<R> {
-    let mut with = Some(with);
-    world.entities.load().iter().find_map(|entity| {
-        let glue = entity.cast_any().downcast_ref::<GlueEntity>()?;
-        if !found(glue) {
-            return None;
-        }
-        with.take().map(|with| with(glue))
-    })
+    let entity = world.get_entity_by_uuid(uuid)?;
+    let glue = entity.cast_any().downcast_ref::<GlueEntity>()?;
+    Some(with(glue))
 }
 
 impl EntityBase for GlueEntity {
@@ -423,6 +444,21 @@ impl EntityBase for GlueEntity {
     }
 
     /// `SuperGlueEntity.tick`: discards corrupt zero-size glue entities.
+    fn audited_reach(&self) -> Option<crate::world::entity_islands::AuditedReach> {
+        Some(crate::world::entity_islands::AuditedReach {
+            bounding_box: self.entity.bounding_box.load(),
+            motion: (0.0, 0.0),
+            entities: 0.0,
+            players: 0.0,
+            block_reads: 0.0,
+            route: None,
+            changes_blocks: false,
+            global: false,
+            pushable: false,
+            links: Vec::new(),
+        })
+    }
+
     fn tick(&self, _caller: &dyn EntityBase, _server: &Server) {
         let b = self.bounds();
         if (b[3] - b[0]).abs() <= f64::EPSILON {

@@ -200,6 +200,7 @@ pub struct FluidTankBlockEntity {
     creative: bool,
     tank: FluidTank,
     state: Mutex<TankState>,
+    active_tick: std::sync::atomic::AtomicBool,
 }
 
 impl FluidTankBlockEntity {
@@ -210,6 +211,7 @@ impl FluidTankBlockEntity {
             creative,
             tank: FluidTank::new(CAPACITY_PER_BLOCK),
             state: Mutex::new(TankState::default()),
+            active_tick: std::sync::atomic::AtomicBool::new(true),
         }
     }
 
@@ -671,6 +673,7 @@ impl FluidTankBlockEntity {
                                 s.window = window;
                                 s.boiler.needs_heat_update = true;
                                 drop(s);
+                                part.active_tick.store(true, std::sync::atomic::Ordering::Relaxed);
                                 part.tank.set_capacity(cap);
                                 part.tank.set_fluid(&total_fluid);
                             } else {
@@ -678,6 +681,7 @@ impl FluidTankBlockEntity {
                                 s.width = 1;
                                 s.height = 1;
                                 drop(s);
+                                part.active_tick.store(false, std::sync::atomic::Ordering::Relaxed);
                                 part.tank.set_capacity(CAPACITY_PER_BLOCK);
                                 part.tank.set_fluid(&FluidStack::EMPTY);
                             }
@@ -735,6 +739,7 @@ impl FluidTankBlockEntity {
                         s.update_connectivity = true;
                         s.boiler = BoilerData::default();
                         drop(s);
+                        part.active_tick.store(true, std::sync::atomic::Ordering::Relaxed);
                         part.tank.set_capacity(CAPACITY_PER_BLOCK);
                         if self.creative {
                             part.tank.set_fluid(&remaining_fluid);
@@ -1021,13 +1026,17 @@ impl BlockEntity for FluidTankBlockEntity {
         self.position
     }
 
+    fn needs_tick(&self) -> bool {
+        self.active_tick.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
     fn tick(&self, world: &Arc<World>) {
-        let position_changed = {
+        let (position_changed, is_controller) = {
             let mut s = self
                 .state
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            match s.last_known_pos {
+            let changed = match s.last_known_pos {
                 None => {
                     s.last_known_pos = Some(self.position);
                     false
@@ -1042,7 +1051,8 @@ impl BlockEntity for FluidTankBlockEntity {
                     true
                 }
                 Some(_) => false,
-            }
+            };
+            (changed, s.controller.is_none())
         };
         if position_changed {
             self.sync(world);
@@ -1059,6 +1069,10 @@ impl BlockEntity for FluidTankBlockEntity {
         };
         if needs_form {
             self.form_multiblock(world);
+        }
+        if !is_controller && !needs_form && !self.is_controller() {
+            self.active_tick.store(false, std::sync::atomic::Ordering::Relaxed);
+            return;
         }
         self.tick_boiler(world);
         if self.tank.take_dirty() {

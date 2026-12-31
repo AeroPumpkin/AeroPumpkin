@@ -67,6 +67,12 @@ impl Default for PlanningBudget {
 }
 
 impl PlanningBudget {
+    fn for_nodes(nodes: usize) -> Self {
+        Self {
+            remaining: MAX_PLANNING_WORK.max(nodes.saturating_mul(64)),
+        }
+    }
+
     fn spend(&mut self, work: usize) -> Option<()> {
         self.remaining = self.remaining.checked_sub(work)?;
         Some(())
@@ -189,6 +195,7 @@ pub struct AuditedReach {
     pub route: Option<BoundingBox>,
     pub changes_blocks: bool,
     pub global: bool,
+    pub pushable: bool,
     pub links: Vec<i32>,
 }
 
@@ -435,14 +442,18 @@ pub fn resolve(reports: Vec<EntityReach>, config: &EntityIslandsConfig) -> Optio
         match report {
             EntityReach::Conservative(reach) => reaches.push(reach),
             EntityReach::Audited(audited) => {
-                let mut count = 0;
-                pushers.for_each_overlapping(
-                    &mut query,
-                    &audited.bounding_box,
-                    &mut budget,
-                    |_| count += 1,
-                )?;
-                let pushes = PUSH_SPEED * count as f64;
+                let pushes = if audited.pushable {
+                    let mut count = 0;
+                    pushers.for_each_overlapping(
+                        &mut query,
+                        &audited.bounding_box,
+                        &mut budget,
+                        |_| count += 1,
+                    )?;
+                    PUSH_SPEED * count as f64
+                } else {
+                    0.0
+                };
                 let probe = grown_body(&audited, pushes + config.knockback_reach.max(PUSH_SLACK));
                 let mut threatened = false;
                 threats
@@ -453,10 +464,13 @@ pub fn resolve(reports: Vec<EntityReach>, config: &EntityIslandsConfig) -> Optio
                     } else {
                         0.0
                     };
+                let pushable = audited.pushable;
                 let reach = finish(audited, extra);
                 // Travel precedes pushing. Later audited turns can only change this body's
                 // velocity for the next tick, so they do not grow its current movement bound.
-                pushers.insert(pushers.boxes.len(), reach.body, &mut budget)?;
+                if pushable {
+                    pushers.insert(pushers.boxes.len(), reach.body, &mut budget)?;
+                }
                 reaches.push(reach);
             }
         }
@@ -501,9 +515,11 @@ pub(crate) fn prune_block_writes(
             }
             BlockWriteCheck::DetectorRail(pos) => {
                 if !world.level.is_chunk_loaded(&pos.chunk_position())
-                    || [pos, pos.down()]
-                        .iter()
-                        .any(|pos| world.get_block(pos).id == Block::DETECTOR_RAIL.id)
+                    || [pos, pos.down()].iter().any(|pos| {
+                        let block = world.get_block(pos);
+                        block.id == Block::DETECTOR_RAIL.id
+                            || block.name == crate::mods::create::contraption::cart::CART_ASSEMBLER
+                    })
                 {
                     continue;
                 }
@@ -699,7 +715,7 @@ pub fn partition(
     if nodes.iter().any(|(_, reach)| reach.global) {
         return None;
     }
-    let mut budget = PlanningBudget::default();
+    let mut budget = PlanningBudget::for_nodes(nodes.len());
     budget.spend(nodes.len())?;
     budget.spend(idle_entities.len())?;
     budget.spend(players.len())?;
@@ -842,12 +858,50 @@ fn cell_count(range: &std::ops::RangeInclusive<i32>) -> Option<usize> {
     usize::try_from(i64::from(*range.end()) - i64::from(*range.start()) + 1).ok()
 }
 
+struct CellGroup {
+    rep: usize,
+    bbox: BoundingBox,
+    members: Vec<usize>,
+}
+
 struct Cell {
     members: Vec<usize>,
     lowest_top: f64,
     highest_bottom: f64,
     /// Every member is already in one set.
     merged: bool,
+    /// Exact grouping of `members` by disjoint-set root for dense cells.
+    groups: Vec<CellGroup>,
+    pending_unions: usize,
+}
+
+impl Cell {
+    fn compact_groups(&mut self, sets: &mut DisjointSets, boxes: &[BoundingBox]) {
+        let mut by_root: FxHashMap<usize, usize> = FxHashMap::default();
+        let mut groups: Vec<CellGroup> = Vec::new();
+        for &member in &self.members {
+            let root = sets.find(member);
+            let b = boxes[member];
+            if let Some(&idx) = by_root.get(&root) {
+                let g = &mut groups[idx];
+                g.bbox = union(&g.bbox, &b);
+                g.members.push(member);
+            } else {
+                by_root.insert(root, groups.len());
+                groups.push(CellGroup {
+                    rep: member,
+                    bbox: b,
+                    members: vec![member],
+                });
+            }
+        }
+        if groups.len() <= 1 {
+            self.merged = true;
+            self.groups.clear();
+        } else {
+            self.groups = groups;
+        }
+    }
 }
 
 /// Boxes bucketed by column. Slots are inserted in order from zero.
@@ -867,11 +921,12 @@ impl Grid {
         budget: &mut PlanningBudget,
     ) -> Option<()> {
         debug_assert_eq!(slot, self.boxes.len());
-        self.insert_cells(slot, area, budget)?;
+        let dense = self.insert_cells(slot, area, budget)?;
         self.boxes.push(area);
         if !self.refined
-            && !self.cells.is_empty()
-            && self.boxes.len() / MIN_COLUMN_DENSITY >= self.cells.len()
+            && (dense
+                || (!self.cells.is_empty()
+                    && self.boxes.len() / MIN_COLUMN_DENSITY >= self.cells.len()))
         {
             // Sparse grids retain the cheaper coarse-only query path.
             self.refined = true;
@@ -888,7 +943,7 @@ impl Grid {
         slot: usize,
         area: BoundingBox,
         budget: &mut PlanningBudget,
-    ) -> Option<()> {
+    ) -> Option<bool> {
         let (cells, size) = if self.refined
             && area.max.x - area.min.x <= SMALL_CELL_SIZE
             && area.max.z - area.min.z <= SMALL_CELL_SIZE
@@ -898,6 +953,7 @@ impl Grid {
             (&mut self.cells, CELL_SIZE)
         };
         let [xs, zs] = budget.cells(&area, size)?;
+        let mut dense = false;
         for x in xs {
             for z in zs.clone() {
                 let cell = cells.entry((x, z)).or_insert_with(|| Cell {
@@ -905,13 +961,18 @@ impl Grid {
                     lowest_top: f64::INFINITY,
                     highest_bottom: f64::NEG_INFINITY,
                     merged: false,
+                    groups: Vec::new(),
+                    pending_unions: 0,
                 });
                 cell.members.push(slot);
+                if !self.refined && cell.members.len() >= MIN_COLUMN_DENSITY {
+                    dense = true;
+                }
                 cell.lowest_top = cell.lowest_top.min(area.max.y);
                 cell.highest_bottom = cell.highest_bottom.max(area.min.y);
             }
         }
-        Some(())
+        Some(dense)
     }
 
     fn for_each_overlapping(
@@ -986,13 +1047,70 @@ impl Grid {
                                 sets.union(slot, member);
                             }
                             cell.merged = true;
+                            cell.groups.clear();
+                        }
+                        continue;
+                    }
+                    if cell.merged {
+                        let rep = cell.members[0];
+                        if sets.find(slot) == sets.find(rep) {
+                            budget.spend(1)?;
+                            continue;
+                        }
+                        for &member in &cell.members {
+                            budget.spend(1)?;
+                            if query.visit(member) && overlaps(area, &self.boxes[member]) {
+                                sets.union(slot, member);
+                                break;
+                            }
+                        }
+                        continue;
+                    }
+                    if !cell.groups.is_empty() {
+                        let mut unioned = 0usize;
+                        let mut slot_root = sets.find(slot);
+                        for group in &cell.groups {
+                            budget.spend(1)?;
+                            let group_root = sets.find(group.rep);
+                            if slot_root == group_root || !overlaps(area, &group.bbox) {
+                                continue;
+                            }
+                            for &member in &group.members {
+                                budget.spend(1)?;
+                                if query.visit(member) && overlaps(area, &self.boxes[member]) {
+                                    sets.union(slot, group.rep);
+                                    slot_root = sets.find(slot);
+                                    unioned += 1;
+                                    break;
+                                }
+                            }
+                        }
+                        if unioned > 0 {
+                            cell.pending_unions += unioned;
+                            if cell.pending_unions >= 4 || (unioned >= 2 && cell.groups.len() > 4) {
+                                cell.pending_unions = 0;
+                                cell.compact_groups(sets, &self.boxes);
+                            }
                         }
                         continue;
                     }
                     budget.spend(cell.members.len())?;
+                    let mut unioned = 0usize;
                     for &member in &cell.members {
-                        if query.visit(member) && overlaps(area, &self.boxes[member]) {
+                        if query.visit(member)
+                            && overlaps(area, &self.boxes[member])
+                            && sets.find(slot) != sets.find(member)
+                        {
                             sets.union(slot, member);
+                            unioned += 1;
+                        }
+                    }
+                    if cell.members.len() >= 16 && unioned > 0 {
+                        cell.compact_groups(sets, &self.boxes);
+                    } else if cell.members.len() >= 8 {
+                        let first_root = sets.find(cell.members[0]);
+                        if cell.members[1..].iter().all(|&m| sets.find(m) == first_root) {
+                            cell.merged = true;
                         }
                     }
                 }
@@ -1441,6 +1559,7 @@ mod tests {
             route: None,
             changes_blocks: false,
             global: false,
+            pushable: true,
             links: Vec::new(),
         })
     }

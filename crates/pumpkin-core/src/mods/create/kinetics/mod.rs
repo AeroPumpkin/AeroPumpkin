@@ -226,6 +226,10 @@ pub fn cell_speed(cell: &KineticCell) -> f32 {
 /// for a generator `GeneratingKineticBlockEntity`.
 pub trait KineticEntity: BlockEntity {
     fn kinetic(&self) -> &KineticCell;
+    /// Called whenever this entity's kinetic state is modified externally so
+    /// sleeping relays resume ticking immediately on the next tick.
+    fn wake_tick(&self) {}
+
     /// `getGeneratedSpeed`: the RPM the block makes itself, 0 for a plain
     /// shaft.
     fn generated_speed(&self, _world: &Arc<World>, _entity: &Arc<dyn BlockEntity>) -> f32 {
@@ -708,6 +712,9 @@ pub fn data(entity: &Arc<dyn BlockEntity>) -> KineticData {
 
 fn edit(entity: &Arc<dyn BlockEntity>, change: impl FnOnce(&mut KineticData)) {
     change(&mut lock(entity));
+    if let Some(kinetic) = of(entity) {
+        kinetic.wake_tick();
+    }
 }
 
 /// `getSpeed`: 0 while over-stressed, else the speed.

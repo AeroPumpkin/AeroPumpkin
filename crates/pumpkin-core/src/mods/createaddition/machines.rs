@@ -140,11 +140,8 @@ impl TeslaCoilBlockEntity {
             TESLA_HURT_RANGE,
             TESLA_HURT_RANGE,
         );
-        for entity in world.entities.load().iter() {
+        for entity in world.get_entities_at_box(&area) {
             if entity.get_entity().is_removed() || entity.get_living_entity().is_none() {
-                continue;
-            }
-            if !area.intersects(&entity.get_entity().bounding_box.load()) {
                 continue;
             }
             let dmg = if entity.get_player().is_some() {

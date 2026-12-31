@@ -150,13 +150,28 @@ pub fn belt_funnel_shape(state: BlockStateId) -> Option<&'static str> {
 
 /// `FunnelBlockEntity.Mode`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
 enum Mode {
-    Invalid,
-    Paused,
-    Collect,
-    PushingToBelt,
-    TakingFromBelt,
-    Extract,
+    Invalid = 0,
+    Paused = 1,
+    Collect = 2,
+    PushingToBelt = 3,
+    TakingFromBelt = 4,
+    Extract = 5,
+}
+
+impl Mode {
+    const fn from_u8(v: u8) -> Option<Self> {
+        match v {
+            0 => Some(Self::Invalid),
+            1 => Some(Self::Paused),
+            2 => Some(Self::Collect),
+            3 => Some(Self::PushingToBelt),
+            4 => Some(Self::TakingFromBelt),
+            5 => Some(Self::Extract),
+            _ => None,
+        }
+    }
 }
 
 /// Create's `FunnelBlockEntity`.
@@ -167,6 +182,8 @@ pub struct FunnelBlockEntity {
     cooldown: AtomicI32,
     last_observed: Mutex<Option<Weak<ItemEntity>>>,
     changed: AtomicBool,
+    cached_mode: std::sync::atomic::AtomicU8,
+    cached_chunk_ver: std::sync::atomic::AtomicU64,
 }
 
 impl FunnelBlockEntity {
@@ -179,6 +196,8 @@ impl FunnelBlockEntity {
             cooldown: AtomicI32::new(0),
             last_observed: Mutex::new(None),
             changed: AtomicBool::new(false),
+            cached_mode: std::sync::atomic::AtomicU8::new(u8::MAX),
+            cached_chunk_ver: std::sync::atomic::AtomicU64::new(u64::MAX),
         }
     }
 
@@ -545,12 +564,22 @@ impl FunnelBlockEntity {
 impl BlockEntity for FunnelBlockEntity {
     fn tick(&self, world: &Arc<World>) {
         self.flush(world);
-        let mode = self.determine_mode(world);
+        let chunk_ver = world.chunk_block_version(self.position.chunk_position());
+        let mode = if self.cached_chunk_ver.load(Ordering::Relaxed) == chunk_ver
+            && let Some(m) = Mode::from_u8(self.cached_mode.load(Ordering::Relaxed))
+        {
+            m
+        } else {
+            let m = self.determine_mode(world);
+            self.cached_mode.store(m as u8, Ordering::Relaxed);
+            self.cached_chunk_ver.store(chunk_ver, Ordering::Relaxed);
+            m
+        };
         if mode == Mode::Paused {
             self.cooldown.store(0, Ordering::Relaxed);
             return;
         }
-        if mode == Mode::TakingFromBelt {
+        if mode == Mode::TakingFromBelt || mode == Mode::Collect || mode == Mode::Invalid {
             return;
         }
         let cooldown = self.cooldown.load(Ordering::Relaxed);

@@ -90,6 +90,7 @@ impl EntityBase for ExperienceOrbEntity {
             route: None,
             changes_blocks: false,
             global: false,
+            pushable: false,
             links: entity_islands::links_of(self),
         };
         reach.scan_contact_blocks(&world);

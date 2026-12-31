@@ -473,6 +473,10 @@ struct Tick {
     direction_aware: f32,
     horizontal: bool,
     length: i32,
+    controller: BlockPos,
+    direction: BlockDirection,
+    slope: Slope,
+    movement_facing: BlockDirection,
     /// What is beyond the belt's end, once a stack comes to ask.
     ending: Option<Ending>,
     /// Whether the clients are to hear of the belt.
@@ -688,6 +692,13 @@ pub struct BeltBlockEntity {
     inventory: Mutex<BeltInventory>,
     passengers: Mutex<HashMap<i32, TransportedEntityInfo>>,
     tracker: VersionedInventoryTracker,
+    /// Last verified `world.chunk_block_version` of `chain.controller`'s chunk,
+    /// so non-controller belt segments skip per-tick world block lookups while
+    /// the controller chunk is unchanged.
+    controller_chunk_ver: std::sync::atomic::AtomicU64,
+    /// Remaining ticks a linked non-controller belt segment can sleep before
+    /// its next kinetic validation pass.
+    skip_ticks: std::sync::atomic::AtomicI32,
 }
 
 impl BeltBlockEntity {
@@ -709,6 +720,8 @@ impl BeltBlockEntity {
             inventory: Mutex::new(BeltInventory::default()),
             passengers: Mutex::new(HashMap::new()),
             tracker: VersionedInventoryTracker::default(),
+            controller_chunk_ver: std::sync::atomic::AtomicU64::new(u64::MAX),
+            skip_ticks: std::sync::atomic::AtomicI32::new(0),
         }
     }
 
@@ -895,23 +908,61 @@ impl BeltBlockEntity {
         // The chain is found when it is not known yet, or when the segment
         // moved with a sub-level and its controller is no longer where it
         // remembered it.
-        let chain = self.lock_chain();
-        let unlinked = chain.length == 0
-            || chain.controller.is_some_and(|controller| {
-                controller != self.position && !is_belt_block(world.get_block(&controller).name)
-            });
-        drop(chain);
+        let (length, controller) = {
+            let chain = self.lock_chain();
+            (chain.length, chain.controller)
+        };
+        let mut unlinked = length == 0;
+        if !unlinked
+            && let Some(ctrl) = controller
+            && ctrl != self.position
+        {
+            let cur_ver = world.chunk_block_version(ctrl.chunk_position());
+            if self
+                .controller_chunk_ver
+                .load(Ordering::Relaxed)
+                != cur_ver
+            {
+                if is_belt_block(world.get_block(&ctrl).name) {
+                    self.controller_chunk_ver.store(cur_ver, Ordering::Relaxed);
+                } else {
+                    unlinked = true;
+                }
+            }
+        }
         if unlinked {
+            self.controller_chunk_ver
+                .store(u64::MAX, Ordering::Relaxed);
             init_belt(world, &self.position);
         }
-        if count_down(&mut self.lock_kinetic(), false) {
+        let (attend, can_sleep) = {
+            let mut data = self.lock_kinetic();
+            let attend = count_down(&mut data, false);
+            let sleep = if !attend
+                && !unlinked
+                && controller.is_some_and(|c| c != self.position)
+                && data.flicker_tally == 0
+                && data.validation_countdown > 1
+            {
+                let ticks = (data.validation_countdown - 1).min(20);
+                data.validation_countdown -= ticks;
+                ticks
+            } else {
+                0
+            };
+            (attend, sleep)
+        };
+        if attend {
             world
                 .kinetics
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .attend(self.position);
         }
-        if !is_belt_block(world.get_block(&self.position).name) || !self.is_controller() {
+        if !self.is_controller() || !is_belt_block(world.get_block(&self.position).name) {
+            if can_sleep > 0 {
+                self.skip_ticks.store(can_sleep, Ordering::Relaxed);
+            }
             return;
         }
         self.tick_inventory(world);
@@ -949,7 +1000,12 @@ impl BeltBlockEntity {
         }
         let speed = self.speed();
         if speed != 0.0 {
+            let belt_state = self.state(world);
+            let belt_slope = slope(belt_state);
+            let belt_direction = facing(belt_state).unwrap_or(BlockDirection::North);
+            let belt_controller = self.lock_chain().controller.unwrap_or(self.position);
             let direction_aware = self.direction_aware_speed(world);
+            let movement_facing = self.movement_facing(world);
             if inventory.movement_positive != (direction_aware > 0.0) {
                 inventory.movement_positive = direction_aware > 0.0;
                 inventory.items.reverse();
@@ -957,8 +1013,12 @@ impl BeltBlockEntity {
             }
             let mut tick = Tick {
                 direction_aware,
-                horizontal: slope(self.state(world)) == Slope::Horizontal,
+                horizontal: belt_slope == Slope::Horizontal,
                 length,
+                controller: belt_controller,
+                direction: belt_direction,
+                slope: belt_slope,
+                movement_facing,
                 ending: None,
                 notify: false,
             };
@@ -1049,7 +1109,7 @@ impl BeltBlockEntity {
                 current,
                 current.belt_position + limited,
                 no_movement,
-                &mut tick.notify,
+                tick,
             ) {
                 tick.notify = true;
                 return true;
@@ -1066,7 +1126,7 @@ impl BeltBlockEntity {
             current,
             current.belt_position + limited,
             positive,
-            &mut tick.notify,
+            tick,
         ) {
             return false;
         }
@@ -1078,7 +1138,7 @@ impl BeltBlockEntity {
             current,
             current.belt_position + limited,
             positive,
-            &mut tick.notify,
+            tick,
         ) {
             return false;
         }
@@ -1206,20 +1266,22 @@ impl BeltBlockEntity {
             return;
         };
         let slope = slope(self.state(world));
-        // The blocks the belt covers, from the controller's corner.
-        let mut low = controller.0.to_f64();
-        let mut high = low.add_raw(1.0, 1.0, 1.0);
-        for segment in 1..length {
-            let at = position_for_offset(controller, direction, slope, length, segment)
+        // The blocks the belt covers: a belt is a straight line, so its AABB
+        // is simply the hull of segment `0` and segment `length - 1`.
+        let p0 = controller.0.to_f64();
+        let p1 = if length > 1 {
+            position_for_offset(controller, direction, slope, length, length - 1)
                 .0
-                .to_f64();
-            low = Vector3::new(low.x.min(at.x), low.y.min(at.y), low.z.min(at.z));
-            high = Vector3::new(
-                high.x.max(at.x + 1.0),
-                high.y.max(at.y + 1.0),
-                high.z.max(at.z + 1.0),
-            );
-        }
+                .to_f64()
+        } else {
+            p0
+        };
+        let low = Vector3::new(p0.x.min(p1.x), p0.y.min(p1.y), p0.z.min(p1.z));
+        let high = Vector3::new(
+            p0.x.max(p1.x) + 1.0,
+            p0.y.max(p1.y) + 1.0,
+            p0.z.max(p1.z) + 1.0,
+        );
         for entity in world.get_entities_at_box(&BoundingBox::new(low, high)) {
             let box_ = entity.get_entity().bounding_box.load();
             // `Entity.checkInsideBlocks` keeps a hair off the box's edges.
@@ -1518,14 +1580,12 @@ impl BeltBlockEntity {
         current: &mut TransportedItemStack,
         next_offset: f32,
         no_movement: bool,
-        notify: &mut bool,
+        tick: &mut Tick,
     ) -> bool {
         let positive = inventory.movement_positive;
-        let chain = self.lock_chain();
-        let (controller, length) = (chain.controller.unwrap_or(self.position), chain.length);
-        drop(chain);
-        let direction = self.belt_facing(world).unwrap_or(BlockDirection::North);
-        let slope = slope(self.state(world));
+        let (controller, length, direction, slope) =
+            (tick.controller, tick.length, tick.direction, tick.slope);
+        let notify = &mut tick.notify;
 
         if current.locked {
             let current_segment = current.belt_position as i32;
@@ -1663,14 +1723,16 @@ impl BeltBlockEntity {
         current: &mut TransportedItemStack,
         next_offset: f32,
         positive: bool,
-        notify: &mut bool,
+        tick: &mut Tick,
     ) -> bool {
-        let chain = self.lock_chain();
-        let (controller, length) = (chain.controller.unwrap_or(self.position), chain.length);
-        drop(chain);
-        let direction = self.belt_facing(world).unwrap_or(BlockDirection::North);
-        let slope = slope(self.state(world));
-        let movement_facing = self.movement_facing(world);
+        let (controller, length, direction, slope, movement_facing) = (
+            tick.controller,
+            tick.length,
+            tick.direction,
+            tick.slope,
+            tick.movement_facing,
+        );
+        let notify = &mut tick.notify;
         let step = if positive { 1 } else { -1 };
         let mut segment = (current.belt_position.floor() as i32).clamp(0, length - 1);
         while if positive {
@@ -1846,13 +1908,16 @@ impl BeltBlockEntity {
         current: &mut TransportedItemStack,
         next_offset: f32,
         positive: bool,
-        notify: &mut bool,
+        tick: &mut Tick,
     ) -> bool {
-        let chain = self.lock_chain();
-        let (controller, length) = (chain.controller.unwrap_or(self.position), chain.length);
-        drop(chain);
-        let direction = self.belt_facing(world).unwrap_or(BlockDirection::North);
-        let slope = slope(self.state(world));
+        let (controller, length, direction, slope, movement_facing) = (
+            tick.controller,
+            tick.length,
+            tick.direction,
+            tick.slope,
+            tick.movement_facing,
+        );
+        let notify = &mut tick.notify;
         let step = if positive { 1 } else { -1 };
         let mut segment = (current.belt_position.floor() as i32).clamp(0, length - 1);
         while if positive {
@@ -1861,9 +1926,9 @@ impl BeltBlockEntity {
             f64::from(segment + 1) >= f64::from(next_offset)
         } {
             let at = position_for_offset(controller, direction, slope, length, segment).up();
-            let (_, state) = world.get_block_and_state(&at);
-            if world.get_block(&at).name == "create:crushing_wheel_controller"
-                && facing(state.id) == Some(self.movement_facing(world))
+            let (block, state) = world.get_block_and_state(&at);
+            if block.name == "create:crushing_wheel_controller"
+                && facing(state.id) == Some(movement_facing)
             {
                 let mut crusher_entry = segment as f32 + 0.5;
                 crusher_entry += 0.399 * if positive { -1.0 } else { 1.0 };
@@ -2250,9 +2315,22 @@ impl KineticEntity for BeltBlockEntity {
     fn kinetic(&self) -> &KineticCell {
         &self.kinetic
     }
+
+    fn wake_tick(&self) {
+        self.skip_ticks.store(0, Ordering::Relaxed);
+    }
 }
 
 impl BlockEntity for BeltBlockEntity {
+    fn needs_tick(&self) -> bool {
+        let skip = self.skip_ticks.load(Ordering::Relaxed);
+        if skip > 0 {
+            self.skip_ticks.store(skip - 1, Ordering::Relaxed);
+            return false;
+        }
+        true
+    }
+
     fn tick(&self, world: &Arc<World>) {
         self.tick_belt(world);
     }

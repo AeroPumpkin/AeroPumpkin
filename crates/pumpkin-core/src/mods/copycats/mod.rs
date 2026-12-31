@@ -207,6 +207,7 @@ pub struct CopycatsBlockEntity {
     position: BlockPos,
     data: Mutex<SingleMaterial>,
     flow: Mutex<crate::mods::create::fluids::pipe::PipeFlowVisual>,
+    has_visual: AtomicBool,
 }
 
 impl CopycatsBlockEntity {
@@ -217,6 +218,7 @@ impl CopycatsBlockEntity {
             position,
             data: Mutex::new(SingleMaterial::default()),
             flow: Mutex::new(crate::mods::create::fluids::pipe::PipeFlowVisual::default()),
+            has_visual: AtomicBool::new(false),
         }
     }
 
@@ -231,6 +233,7 @@ impl CopycatsBlockEntity {
         if !matches!(self.kind, BE_FLUID_PIPE | BE_GLASS_FLUID_PIPE) {
             return;
         }
+        self.has_visual.store(true, Ordering::Relaxed);
         let changed = self
             .flow
             .lock()
@@ -310,8 +313,13 @@ impl BlockEntity for CopycatsBlockEntity {
         self.position
     }
 
+    fn needs_tick(&self) -> bool {
+        self.has_visual.load(Ordering::Relaxed)
+    }
+
     fn tick(&self, world: &Arc<World>) {
         if !matches!(self.kind, BE_FLUID_PIPE | BE_GLASS_FLUID_PIPE) {
+            self.has_visual.store(false, Ordering::Relaxed);
             return;
         }
         let cleared = self
@@ -320,6 +328,7 @@ impl BlockEntity for CopycatsBlockEntity {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .tick();
         if cleared {
+            self.has_visual.store(false, Ordering::Relaxed);
             self.sync(world);
         }
     }
@@ -1175,6 +1184,10 @@ impl MultiStateCopycatBlockEntity {
 }
 
 impl BlockEntity for MultiStateCopycatBlockEntity {
+    fn needs_tick(&self) -> bool {
+        false
+    }
+
     fn resource_location(&self) -> &'static str {
         BE_MULTISTATE
     }

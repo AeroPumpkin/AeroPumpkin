@@ -463,6 +463,7 @@ impl SubLevelSystem {
                 region: request,
                 cells,
                 liquids,
+                liquid_bounds: None,
             });
             true
         } else {

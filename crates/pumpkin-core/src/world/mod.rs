@@ -271,6 +271,14 @@ pub struct World {
     /// Block entities indexed by chunk, so ticking only visits the currently
     /// active chunks instead of scanning every loaded block entity each tick.
     pub block_entities: DashMap<Vector2<i32>, FxHashMap<BlockPos, Arc<dyn BlockEntity>>>,
+    /// Chunks whose live block entities changed since their last flush into
+    /// `chunk.pending_block_entities`.
+    dirty_block_entity_chunks: dashmap::DashSet<Vector2<i32>>,
+    /// Per-chunk monotonic block state change counter for topology caches (e.g. Create fluid pipes).
+    chunk_block_versions: DashMap<Vector2<i32>, std::sync::atomic::AtomicU64>,
+    /// Deferred block positions whose lighting properties changed, flushed in a single BFS batch.
+    pending_light_updates: std::sync::Mutex<FxHashSet<BlockPos>>,
+    has_pending_light_updates: std::sync::atomic::AtomicBool,
     pending_block_entity_migrations: crossbeam::queue::SegQueue<Vector2<i32>>,
     /// Persistent custom data for the world (matching Bukkit's `PersistentDataHolder`)
     pub custom_data: std::sync::Mutex<NbtCompound>,
@@ -464,6 +472,10 @@ impl World {
             forced_chunks: std::sync::Mutex::new(FxHashSet::default()),
             server,
             block_entities: DashMap::new(),
+            dirty_block_entity_chunks: dashmap::DashSet::new(),
+            chunk_block_versions: DashMap::new(),
+            pending_light_updates: std::sync::Mutex::new(FxHashSet::default()),
+            has_pending_light_updates: std::sync::atomic::AtomicBool::new(false),
             pending_block_entity_migrations: crossbeam::queue::SegQueue::new(),
             custom_data: std::sync::Mutex::new(custom_data),
             custom_block_entity_data: DashMap::new(),
@@ -876,6 +888,7 @@ impl World {
     /// entity up - so this has to run before the chunk is dropped, or everything
     /// the entity did since it was loaded is lost.
     fn save_block_entities(&self, chunk_pos: Vector2<i32>) {
+        self.dirty_block_entity_chunks.remove(&chunk_pos);
         let Some(block_entities) = self
             .block_entities
             .get(&chunk_pos)
@@ -889,17 +902,31 @@ impl World {
         }
     }
 
+    pub(crate) fn flush_dirty_block_entities(&self, chunk_pos: Vector2<i32>) {
+        if self.dirty_block_entity_chunks.remove(&chunk_pos).is_some() {
+            self.save_block_entities(chunk_pos);
+        }
+    }
+
     fn write_block_entity_to_chunk(&self, block_entity: &Arc<dyn BlockEntity>) {
+        let block_pos = block_entity.get_position();
         let mut nbt = NbtCompound::new();
         block_entity.write_internal(&mut nbt);
-        if let Some(custom_data) = self
-            .custom_block_entity_data
-            .get(&block_entity.get_position())
+        if let Some(custom_data) = self.custom_block_entity_data.get(&block_pos)
             && !custom_data.is_empty()
         {
             nbt.put_compound("PumpkinCustomData", custom_data.clone());
         }
-        self.add_block_entity_nbt(block_entity.get_position(), &nbt);
+        // The block entity is already live in `self.block_entities`, so write
+        // directly to the chunk without queuing a redundant migration pass.
+        if let Some(chunk) = self.level.loaded_chunks.get(&block_pos.chunk_position()) {
+            chunk
+                .pending_block_entities
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .insert(block_pos, nbt);
+            chunk.mark_dirty(true);
+        }
     }
 
     /// Broadcasts an entity status update / event to all players tracking the specified entity,
@@ -1580,6 +1607,7 @@ impl World {
             *guard = raids;
         };
 
+        self.flush_light_updates();
         let ticking_chunks = self.ticking_chunks();
         let t_chunks = std::time::Instant::now();
         self.tick_chunks(server, &ticking_chunks);
@@ -1748,6 +1776,7 @@ impl World {
                 }
             }
         };
+        self.entity_index.begin_batch(&self.entities);
         if let Some(islands) = islands {
             islands
                 .islands
@@ -1772,6 +1801,7 @@ impl World {
             order::set_entity_order(None);
         }
         self.order_tick_spawns();
+        self.entity_index.end_batch(&self.entities);
         let entity_elapsed = t_entities.elapsed();
 
         // The handles' pulls come first, then sub-levels carry their riders,
@@ -1789,60 +1819,66 @@ impl World {
             crate::mods::aeronautics::levitite::tick_world(self);
         }
 
-        let mut block_entities: Vec<Arc<dyn BlockEntity>> = Vec::new();
+        let mut vanilla_bes: Vec<Arc<dyn BlockEntity>> = Vec::new();
+        let mut modded_bes: Vec<Arc<dyn BlockEntity>> = Vec::new();
+        let mut push_be = |be: &Arc<dyn BlockEntity>| {
+            if !be.needs_tick() {
+                return;
+            }
+            if be.resource_location().starts_with("minecraft:") {
+                vanilla_bes.push(Arc::clone(be));
+            } else {
+                modded_bes.push(Arc::clone(be));
+            }
+        };
         if self.block_entities.len() < ticking_chunks.len() {
             for chunk_block_entities in &self.block_entities {
                 if ticking_chunks.contains(chunk_block_entities.key()) {
-                    block_entities.extend(chunk_block_entities.values().cloned());
+                    for be in chunk_block_entities.values() {
+                        push_be(be);
+                    }
                 }
             }
         } else {
             for chunk_pos in &ticking_chunks {
                 if let Some(chunk_block_entities) = self.block_entities.get(chunk_pos) {
-                    block_entities.extend(chunk_block_entities.values().cloned());
+                    for be in chunk_block_entities.values() {
+                        push_be(be);
+                    }
                 }
             }
         }
-        let block_entity_count = block_entities.len();
+        let block_entity_count = vanilla_bes.len() + modded_bes.len();
 
         let t_be = std::time::Instant::now();
+        self.entity_index.begin_batch(&self.entities);
         let be_handle = handle;
-        let has_modded = block_entities
-            .iter()
-            .any(|be| !be.resource_location().starts_with("minecraft:"));
-        if has_modded {
+        if !vanilla_bes.is_empty() {
+            vanilla_bes.par_chunks(16).for_each(|batch| {
+                let _guard = be_handle.enter();
+                for be in batch {
+                    be.tick(self);
+                }
+            });
+        }
+        if !modded_bes.is_empty() {
             // Modded block entities (Create kinetics, redstone links, belts,
             // contraption bearings, portable engines, etc.) mutate shared
             // neighbour state and graphs that assume vanilla's sequential tick
             // order. Keep vanilla block entities parallel and tick modded ones
             // sequentially in deterministic position order.
-            let (vanilla, mut modded): (Vec<_>, Vec<_>) = block_entities
-                .iter()
-                .cloned()
-                .partition(|be| be.resource_location().starts_with("minecraft:"));
-            vanilla.par_chunks(16).for_each(|batch| {
-                let _guard = be_handle.enter();
-                for be in batch {
-                    be.tick(self);
-                }
-            });
-            modded.sort_unstable_by_key(|be| be.get_position().as_long());
+            modded_bes.sort_unstable_by_key(|be| be.get_position().as_long());
             let _guard = be_handle.enter();
-            for be in &modded {
+            for be in &modded_bes {
                 be.tick(self);
             }
-        } else {
-            block_entities.par_chunks(16).for_each(|batch| {
-                let _guard = be_handle.enter();
-                for be in batch {
-                    be.tick(self);
-                }
-            });
         }
         // Drained after all ticks, so changes (hopper -> chest) land in the same tick.
         let guard = be_handle.enter();
-        self.flush_comparator_updates(&block_entities);
+        self.flush_comparator_updates(&vanilla_bes);
+        self.flush_comparator_updates(&modded_bes);
         drop(guard);
+        self.entity_index.end_batch(&self.entities);
         let block_entity_elapsed = t_be.elapsed();
         // Offroad's `LevelTickEvent`: what the borehead bearings told their
         // manager of this tick is mined.
@@ -1859,6 +1895,7 @@ impl World {
         // Last, after the block entities' belts and contraptions carried what
         // stands on them: clients get where the entities ended up.
         self.entity_tracker.update_all(self);
+        self.flush_light_updates();
 
         self.level
             .chunk_loading
@@ -1925,6 +1962,25 @@ impl World {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .insert(position, block_state_id);
+    }
+
+    /// Monotonic counter incremented whenever any block state in `chunk` changes.
+    #[must_use]
+    pub fn chunk_block_version(&self, chunk: Vector2<i32>) -> u64 {
+        self.chunk_block_versions
+            .get(&chunk)
+            .map_or(0, |v| v.load(Ordering::Relaxed))
+    }
+
+    fn bump_chunk_block_version(&self, chunk: Vector2<i32>) {
+        if let Some(counter) = self.chunk_block_versions.get(&chunk) {
+            counter.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+        self.chunk_block_versions
+            .entry(chunk)
+            .or_insert_with(|| std::sync::atomic::AtomicU64::new(0))
+            .fetch_add(1, Ordering::Relaxed);
     }
 
     /// Queues block state changes for broadcast to nearby players.
@@ -4161,7 +4217,7 @@ impl World {
 
     pub(crate) fn get_entity_or_part(&self, id: i32) -> Option<Arc<dyn EntityBase>> {
         self.get_entity_by_id(id)
-            .or_else(|| self.entity_index.part_by_id(&self.entities.load_full(), id))
+            .or_else(|| self.entity_index.part_by_id(&self.entities, id))
     }
 
     /// Gets a `Player` by an entity id
@@ -4173,7 +4229,7 @@ impl World {
 
     /// Gets an entity by an entity id
     pub fn get_entity_by_id(&self, id: i32) -> Option<Arc<dyn EntityBase>> {
-        if let Some(entity) = self.entity_index.by_id(&self.entities.load_full(), id) {
+        if let Some(entity) = self.entity_index.by_id(&self.entities, id) {
             entity_islands::check_reached(id);
             return Some(entity);
         }
@@ -4200,7 +4256,7 @@ impl World {
     // Gets all entities at a Box
     pub fn get_all_at_box(&self, aabb: &BoundingBox) -> Vec<Arc<dyn EntityBase>> {
         self.entity_index
-            .query(self.entities.load_full(), *aabb)
+            .query(&self.entities, *aabb)
             .chain(
                 self.entity_index
                     .query_players(self.players.load_full(), *aabb)
@@ -4213,7 +4269,7 @@ impl World {
     // Gets all non Player entities at a Box
     pub fn get_entities_at_box(&self, aabb: &BoundingBox) -> Vec<Arc<dyn EntityBase>> {
         self.entity_index
-            .query(self.entities.load_full(), *aabb)
+            .query(&self.entities, *aabb)
             .inspect(|entity| entity_islands::check_reached(entity.get_entity().entity_id))
             .collect()
     }
@@ -4225,7 +4281,7 @@ impl World {
         matches: impl Fn(&'static EntityType) -> bool,
     ) -> Vec<Arc<dyn EntityBase>> {
         self.entity_index
-            .query_types(self.entities.load_full(), *aabb, matches)
+            .query_types(&self.entities, *aabb, matches)
             .inspect(|entity| entity_islands::check_reached(entity.get_entity().entity_id))
             .collect()
     }
@@ -4270,7 +4326,7 @@ impl World {
     /// An `Option<Arc<dyn EntityBase>>` containing the player if found, or `None` if not.
     pub fn get_entity_by_uuid(&self, id: uuid::Uuid) -> Option<Arc<dyn EntityBase>> {
         self.entity_index
-            .by_uuid(&self.entities.load_full(), id)
+            .by_uuid(&self.entities, id)
             .inspect(|entity| entity_islands::check_reached(entity.get_entity().entity_id))
     }
 
@@ -4443,7 +4499,7 @@ impl World {
         }
         for entity in self
             .entity_index
-            .query(self.entities.load_full(), bounding_box)
+            .query(&self.entities, bounding_box)
         {
             if predicate(entity.as_ref()) {
                 entity_islands::check_reached(entity.get_entity().entity_id);
@@ -4664,11 +4720,8 @@ impl World {
         self.entity_tracker.add_entity(&entity, self);
         self.spawn_state.load().add_entity(self, entity.as_ref());
 
-        self.entities.rcu(|current_entities| {
-            let mut new_entities = (**current_entities).clone();
-            new_entities.push(entity.clone());
-            new_entities
-        });
+        self.entity_index
+            .insert_into(&self.entities, entity.clone());
         self.record_tick_spawn(entity.get_entity().entity_id);
         self.add_pending_riders(&entity);
     }
@@ -4700,15 +4753,7 @@ impl World {
             .enumerate()
             .map(|(rank, (_, entity_id))| (*entity_id, rank))
             .collect();
-        self.entities.rcu(|current_entities| {
-            let (mut spawned, mut kept): (Vec<_>, Vec<_>) = current_entities
-                .iter()
-                .cloned()
-                .partition(|entity| rank.contains_key(&entity.get_entity().entity_id));
-            spawned.sort_by_key(|entity| rank[&entity.get_entity().entity_id]);
-            kept.append(&mut spawned);
-            kept
-        });
+        self.entity_index.reorder_in(&self.entities, &rank);
     }
 
     /// Adds the riders a mob queued while being finalized (vanilla `addFreshEntityWithPassengers`).
@@ -4828,11 +4873,8 @@ impl World {
         self.spawn_state.load().add_entity(self, entity.as_ref());
         self.entity_tracker.add_entity(&entity, self);
 
-        self.entities.rcu(|current_entities| {
-            let mut new_entities = (**current_entities).clone();
-            new_entities.push(entity.clone());
-            new_entities
-        });
+        self.entity_index
+            .insert_into(&self.entities, entity.clone());
         self.record_tick_spawn(entity.get_entity().entity_id);
         self.add_pending_riders(&entity);
     }
@@ -4880,11 +4922,8 @@ impl World {
 
         self.spawn_state.load().remove_entity(self, entity);
         self.entity_tracker.remove_entity(entity, self);
-        self.entities.rcu(|current_entities| {
-            let mut new_entities = (**current_entities).clone();
-            new_entities.retain(|e| e.get_entity().entity_uuid != base_entity.entity_uuid);
-            new_entities
-        });
+        self.entity_index
+            .remove_by_uuid_from(&self.entities, base_entity.entity_uuid);
         if let Some(mob) = entity.get_mob() {
             mob.get_mob_entity().finish_removal(mob);
         }
@@ -4933,22 +4972,12 @@ impl World {
         if chunks_set.is_empty() {
             return;
         }
-        let mut entities_to_remove = Vec::new();
-
-        self.entities.rcu(|current_entities| {
-            entities_to_remove.clear();
-            let mut new_entities = (**current_entities).clone();
-            new_entities.retain(|entity| {
+        let entities_to_remove = self
+            .entity_index
+            .remove_where_from(&self.entities, |entity| {
                 let pos = root_chunk_pos(entity);
-                if chunks_set.contains(&pos) {
-                    entities_to_remove.push(entity.clone());
-                    false
-                } else {
-                    true
-                }
+                chunks_set.contains(&pos)
             });
-            new_entities
-        });
 
         self.save_entities_by_chunk(&entities_to_remove, chunks_set.iter().copied(), true)
             .await;
@@ -5157,6 +5186,7 @@ impl World {
         }
 
         // Level.java setBlock
+        self.bump_chunk_block_version(position.chunk_position());
         if self.get_block_state_id(position) == block_state_id {
             if flags.contains(BlockFlags::NOTIFY_LISTENERS) {
                 self.send_block_updated(position, replaced_block_state_id, block_state_id);
@@ -5222,9 +5252,12 @@ impl World {
         if pumpkin_world::lighting::LightEngine::has_different_light_properties(
             old_state, new_state,
         ) {
-            self.level
-                .light_engine
-                .update_lighting_at(&self.level, *position);
+            self.pending_light_updates
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .insert(*position);
+            self.has_pending_light_updates
+                .store(true, Ordering::Release);
         }
 
         replaced_block_state_id
@@ -5492,13 +5525,35 @@ impl World {
         brightness::light_level_curve(sky_light.max(block_light), self.dimension.ambient_light)
     }
 
+    pub fn flush_light_updates(&self) {
+        if !self.has_pending_light_updates.load(Ordering::Acquire) {
+            return;
+        }
+        let dirty: Vec<BlockPos> = {
+            let mut guard = self
+                .pending_light_updates
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            self.has_pending_light_updates
+                .store(false, Ordering::Release);
+            guard.drain().collect()
+        };
+        if !dirty.is_empty() {
+            self.level
+                .light_engine
+                .update_lighting_batch(&self.level, &dirty);
+        }
+    }
+
     pub fn get_block_light_level(&self, position: &BlockPos) -> Option<u8> {
+        self.flush_light_updates();
         self.level
             .light_engine
             .get_block_light_level(&self.level, position)
     }
 
     pub fn get_sky_light_level(&self, position: &BlockPos) -> u8 {
+        self.flush_light_updates();
         self.level
             .light_engine
             .get_sky_light_level(&self.level, position)
@@ -6376,13 +6431,20 @@ impl World {
         let block_pos = block_entity.get_position();
         let chunk_pos = block_pos.chunk_position();
 
-        if let Some(nbt) = block_entity.chunk_data_nbt() {
+        if self.has_block_entity_watchers(block_pos)
+            && let Some(nbt) = block_entity.chunk_data_nbt()
+        {
             self.tell_block_entity(block_pos, block_entity.get_id(), &nbt);
         }
-        self.write_block_entity_to_chunk(block_entity);
-        self.level.read_chunk_sync(&chunk_pos, |chunk| {
-            chunk.mark_dirty(true);
-        });
+        // Defer serializing live NBT back into `chunk.pending_block_entities`
+        // until the chunk is sent to a player or saved/unloaded.
+        if !self.dirty_block_entity_chunks.contains(&chunk_pos) {
+            self.dirty_block_entity_chunks.insert(chunk_pos);
+            self.encoded_chunk_cache.remove(&chunk_pos);
+            self.level.read_chunk_sync(&chunk_pos, |chunk| {
+                chunk.mark_dirty(true);
+            });
+        }
     }
 
     #[must_use]
@@ -6668,7 +6730,7 @@ impl World {
 
         let mut hits = Vec::new();
 
-        for entity in self.entity_index.query(self.entities.load_full(), ray_box) {
+        for entity in self.entity_index.query(&self.entities, ray_box) {
             let bb = entity.get_entity().bounding_box.load();
             if let Some((t, _, hit_pos)) =
                 Self::intersects_aabb_with_hit(start, end, bb.min, bb.max)

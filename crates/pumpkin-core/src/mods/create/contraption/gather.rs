@@ -18,7 +18,7 @@ use rustc_hash::FxHashSet;
 use super::chassis;
 use super::{facing_of, movement_necessary};
 use crate::mods::create::kinetics::belt;
-use crate::mods::glue::{GlueBox, GlueKind, glue_boxes};
+use crate::mods::glue::{GlueBox, GlueKind};
 use crate::world::World;
 use crate::world::sublevel::attachment;
 
@@ -185,10 +185,10 @@ pub fn search_mounted(
     )
 }
 
-/// Create's `SuperGlueEntity` boxes only; Create contraptions never follow
-/// Simulated's `simulated:honey_glue`.
-fn super_glue_boxes(world: &World) -> Vec<GlueBox> {
-    glue_boxes(world)
+/// Create's `SuperGlueEntity` boxes within `radius` blocks of `center`;
+/// Create contraptions never follow Simulated's `simulated:honey_glue`.
+fn super_glue_boxes_near(world: &World, center: Vector3<i32>, radius: f64) -> Vec<GlueBox> {
+    crate::mods::glue::glue_boxes_near(world, center, radius)
         .into_iter()
         .filter(|glue| glue.kind == GlueKind::Super)
         .collect()
@@ -315,7 +315,7 @@ pub fn search_piston(
             orientation,
             extension_length,
         },
-        glue: super_glue_boxes(world),
+        glue: super_glue_boxes_near(world, piston_pos.0, 96.0),
         frontier: VecDeque::new(),
         visited: FxHashSet::default(),
         ignore: FxHashSet::default(),
@@ -410,7 +410,7 @@ fn search_with_anchoring<H: std::hash::BuildHasher>(
         anchor,
         stabilize_facing,
         anchoring,
-        glue: super_glue_boxes(world),
+        glue: super_glue_boxes_near(world, anchor, 96.0),
         frontier: VecDeque::new(),
         visited: FxHashSet::default(),
         ignore: ignore.iter().copied().collect(),
