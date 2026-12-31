@@ -135,12 +135,40 @@ fn is_custom_material(state: BlockStateId) -> bool {
         && name != "minecraft:air"
 }
 
-fn is_paintable_material_for(block_name: &str, mat_block: &Block) -> bool {
+fn is_paintable_material_for(block_name: &str, slot: Option<&str>, mat_block: &Block) -> bool {
     if mat_block.name.starts_with("create:copycat_")
         || mat_block.name.starts_with("copycats:")
         || mods::block_has_tag(mat_block, "create:copycat_deny")
     {
         return false;
+    }
+    // `CopycatShaftBlock` and `CopycatCogWheelBlock.getAcceptedBlockState`:
+    // brackets are rejected; shafts paint shaft slots; non-copycat cogwheels
+    // paint matching-size cogwheel slots.
+    if KINETIC_BLOCKS.contains(&block_name) {
+        if mat_block.name.ends_with("_bracket") {
+            return false;
+        }
+        let is_shaft = matches!(
+            mat_block.name,
+            "create:shaft" | "create:powered_shaft" | "simulated:auger_shaft"
+        );
+        if is_shaft {
+            return block_name == "copycats:copycat_shaft" || slot == Some("shaft");
+        }
+        let is_small_cog = matches!(mat_block.name, "create:cogwheel" | "simulated:auger_cog")
+            || crate::mods::dndecor::is_small_cogwheel(mat_block.name);
+        let is_large_cog = mat_block.name == "create:large_cogwheel"
+            || crate::mods::dndecor::is_large_cogwheel(mat_block.name);
+        if is_small_cog || is_large_cog {
+            if block_name == "copycats:copycat_cogwheel" {
+                return slot == Some("cogwheel") && is_small_cog;
+            }
+            if block_name == "copycats:copycat_large_cogwheel" {
+                return slot == Some("cogwheel") && is_large_cog;
+            }
+            return false;
+        }
     }
     if HINGED_DOOR_BLOCKS.contains(&block_name)
         && (mat_block.name.ends_with("_door") || mods::block_has_tag(mat_block, "minecraft:doors"))
@@ -493,7 +521,7 @@ impl BlockEntity for CopycatSlidingDoorBlockEntity {
 }
 
 // ---------------------------------------------------------------------------
-// Kinetic Copycat BlockEntity (`copycats:copycat_shaft`, `copycats:copycat_cogwheel`).
+// Kinetic Copycat BlockEntity (`copycats:copycat_shaft`).
 // ---------------------------------------------------------------------------
 
 pub struct CopycatKineticBlockEntity {
@@ -655,6 +683,309 @@ impl BlockEntity for CopycatKineticBlockEntity {
     fn as_any(&self) -> &dyn Any {
         self
     }
+}
+
+// ---------------------------------------------------------------------------
+// Multi-state Kinetic Copycat BlockEntity (`copycats:copycat_cogwheel`).
+// Mirrors `CopycatCogWheelBlockEntity extends BracketedKineticBlockEntity
+// implements IMultiStateCopycatBlockEntity` with `"cogwheel"` and `"shaft"` slots.
+// ---------------------------------------------------------------------------
+
+const COGWHEEL_SLOTS: [&str; 2] = ["cogwheel", "shaft"];
+
+pub struct CopycatCogwheelBlockEntity {
+    position: BlockPos,
+    kinetic: KineticCell,
+    slots: Mutex<BTreeMap<String, SingleMaterial>>,
+}
+
+impl CopycatCogwheelBlockEntity {
+    #[must_use]
+    pub fn new(position: BlockPos) -> Self {
+        let mut slots = BTreeMap::new();
+        for key in COGWHEEL_SLOTS {
+            slots.insert(key.to_owned(), SingleMaterial::default());
+        }
+        Self {
+            position,
+            kinetic: Mutex::new(KineticData::default()),
+            slots: Mutex::new(slots),
+        }
+    }
+
+    #[must_use]
+    pub fn read(nbt: &NbtCompound, position: BlockPos) -> Self {
+        let be = Self::new(position);
+        *be.kinetic
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = kinetics::read_nbt(nbt);
+        let mut map = be
+            .slots
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(mat_data) = nbt.get_compound("material_data") {
+            for (key, tag) in &mat_data.child_tags {
+                let Some(entry) = tag.extract_compound() else {
+                    continue;
+                };
+                let mut sm = SingleMaterial {
+                    enable_ct: entry.get_bool("enableCT").unwrap_or(true),
+                    ..SingleMaterial::default()
+                };
+                if let Some(mat) = entry.get_compound("material")
+                    && let Some(state) = nbt_to_block_state(mat)
+                {
+                    sm.material = state;
+                }
+                if let Some(item) = entry.get_compound("consumedItem")
+                    && let Some(stack) = ItemStack::read_item_stack(item)
+                {
+                    sm.consumed = stack;
+                }
+                map.insert(key.to_string(), sm);
+            }
+        }
+        drop(map);
+        be
+    }
+
+    fn has_custom_material_in(&self, slot: &str) -> bool {
+        self.slots
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(slot)
+            .is_some_and(|sm| is_custom_material(sm.material))
+    }
+
+    /// Paints `slot` with `mat` if unpainted; returns `Some(true)` if an item
+    /// should be consumed or `Some(false)` if another slot already holds the
+    /// same consumed item (`IMultiStateCopycatBlock.useItemOn`).
+    fn paint_slot(
+        &self,
+        world: &Arc<World>,
+        slot: &str,
+        mat: BlockStateId,
+        consumed: ItemStack,
+    ) -> Option<bool> {
+        let mut map = self
+            .slots
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if map
+            .get(slot)
+            .is_some_and(|existing| is_custom_material(existing.material))
+        {
+            return None;
+        }
+        let free_to_apply = !consumed.is_empty()
+            && map
+                .values()
+                .any(|sm| !sm.consumed.is_empty() && sm.consumed.item.id == consumed.item.id);
+        map.insert(
+            slot.to_owned(),
+            SingleMaterial {
+                material: mat,
+                consumed: if free_to_apply {
+                    ItemStack::EMPTY.clone()
+                } else {
+                    consumed
+                },
+                enable_ct: true,
+            },
+        );
+        drop(map);
+        self.sync(world);
+        Some(!free_to_apply)
+    }
+
+    /// Clears `slot` if it has a custom material, transferring its consumed
+    /// item to another slot with the same material block if that slot was free.
+    fn clear_slot(&self, world: &Arc<World>, slot: &str) -> Option<ItemStack> {
+        let mut map = self
+            .slots
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mat_block_id = {
+            let entry = map.get(slot)?;
+            if !is_custom_material(entry.material) {
+                return None;
+            }
+            Block::from_state_id(entry.material).id
+        };
+        let mut prev = {
+            let entry = map.get_mut(slot)?;
+            entry.material = default_material();
+            std::mem::replace(&mut entry.consumed, ItemStack::EMPTY.clone())
+        };
+        if !prev.is_empty() {
+            for (key, other) in map.iter_mut() {
+                if key != slot
+                    && Block::from_state_id(other.material).id == mat_block_id
+                    && other.consumed.is_empty()
+                {
+                    other.consumed = std::mem::replace(&mut prev, ItemStack::EMPTY.clone());
+                    break;
+                }
+            }
+        }
+        drop(map);
+        self.sync(world);
+        Some(prev)
+    }
+
+    fn clear_all_materials(&self, world: &Arc<World>) -> Vec<ItemStack> {
+        let mut map = self
+            .slots
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut dropped = Vec::new();
+        for sm in map.values_mut() {
+            let prev = std::mem::replace(&mut sm.consumed, ItemStack::EMPTY.clone());
+            if !prev.is_empty() {
+                dropped.push(prev);
+            }
+            sm.material = default_material();
+        }
+        drop(map);
+        self.sync(world);
+        dropped
+    }
+
+    fn sync(&self, world: &Arc<World>) {
+        if let Some(be) = world.get_block_entity(&self.position) {
+            world.update_block_entity(&be);
+        }
+    }
+}
+
+impl KineticEntity for CopycatCogwheelBlockEntity {
+    fn kinetic(&self) -> &KineticCell {
+        &self.kinetic
+    }
+}
+
+impl BlockEntity for CopycatCogwheelBlockEntity {
+    fn resource_location(&self) -> &'static str {
+        BE_COGWHEEL
+    }
+
+    fn get_position(&self) -> BlockPos {
+        self.position
+    }
+
+    fn tick(&self, world: &Arc<World>) {
+        if kinetics::blocks::count_down(
+            &mut self
+                .kinetic
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+            false,
+        ) {
+            world
+                .kinetics
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .attend(self.position);
+        }
+    }
+
+    fn write_nbt(&self, nbt: &mut NbtCompound) {
+        let k = *self
+            .kinetic
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        kinetics::write_nbt(&k, nbt);
+        let map = self
+            .slots
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut mat_data = NbtCompound::new();
+        for (key, sm) in map.iter() {
+            let mut entry = NbtCompound::new();
+            if let NbtTag::Compound(mat) = block_state_to_nbt(sm.material) {
+                entry.put_compound("material", mat);
+            }
+            let mut item = NbtCompound::new();
+            if !sm.consumed.is_empty() {
+                sm.consumed.write_item_stack(&mut item);
+            }
+            entry.put_compound("consumedItem", item);
+            entry.put_bool("enableCT", sm.enable_ct);
+            mat_data.put_compound(key, entry);
+        }
+        nbt.put_compound("material_data", mat_data);
+    }
+
+    fn from_nbt(nbt: &NbtCompound, position: BlockPos) -> Self {
+        Self::read(nbt, position)
+    }
+
+    fn chunk_data_nbt(&self) -> Option<NbtCompound> {
+        let mut nbt = NbtCompound::new();
+        self.write_nbt(&mut nbt);
+        Some(nbt)
+    }
+
+    fn on_block_replaced(self: Arc<Self>, world: &Arc<World>, position: &BlockPos) {
+        let entity: Arc<dyn BlockEntity> = Arc::clone(&self) as Arc<dyn BlockEntity>;
+        kinetics::removed(world, &entity);
+        let items: Vec<ItemStack> = self
+            .slots
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .values()
+            .filter(|sm| !sm.consumed.is_empty())
+            .map(|sm| sm.consumed.clone())
+            .collect();
+        let at = position.to_centered_f64();
+        for stack in items {
+            world.drop_stack_at(at, Vector3::default(), stack);
+        }
+    }
+
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+}
+
+/// `CopycatCogWheelBlock.getPropertyFromInteraction` with `IMultiStateCopycatBlock`'s
+/// `targetingSolid = true` inward nudge along the clicked face normal.
+#[must_use]
+pub(in crate::mods) fn cogwheel_slot_from_hit(
+    state: BlockStateId,
+    face: BlockDirection,
+    cursor: Vector3<f32>,
+) -> &'static str {
+    let normal = face.to_offset();
+    let axis = mods::state_prop(state, "axis").unwrap_or("y");
+    let offset = match axis {
+        "x" => f64::from(cursor.x) - 0.05 * f64::from(normal.x),
+        "z" => f64::from(cursor.z) - 0.05 * f64::from(normal.z),
+        _ => f64::from(cursor.y) - 0.05 * f64::from(normal.y),
+    };
+    if offset > 0.375 && offset < 0.625 {
+        "cogwheel"
+    } else {
+        "shaft"
+    }
+}
+
+/// Whether `slot` of the `CopycatCogwheelBlockEntity` at `pos` still holds the
+/// default `create:copycat_base` material.
+#[must_use]
+pub(in crate::mods) fn is_unpainted_cogwheel_slot(
+    world: &World,
+    pos: &BlockPos,
+    slot: &str,
+) -> bool {
+    world
+        .get_block_entity(pos)
+        .and_then(|be| {
+            be.as_any()
+                .downcast_ref::<CopycatCogwheelBlockEntity>()
+                .map(|cog| !cog.has_custom_material_in(slot))
+        })
+        .unwrap_or(false)
 }
 
 // ---------------------------------------------------------------------------
@@ -1077,6 +1408,24 @@ fn handle_copycat_paint_or_wrench(args: &mut UseWithItemArgs<'_>) -> Option<Bloc
                 }
                 return Some(BlockActionResult::SuccessServer);
             }
+            if let Some(cog) = be.as_any().downcast_ref::<CopycatCogwheelBlockEntity>() {
+                if args.player.get_entity().is_sneaking() {
+                    let consumed = cog.clear_all_materials(world);
+                    if args.player.gamemode.load() != GameMode::Creative {
+                        for stack in consumed {
+                            offer_or_drop_stack(args.player.as_ref(), stack);
+                        }
+                    }
+                    return Some(wrench::use_on(args));
+                }
+                let slot = cogwheel_slot_from_hit(state, *args.hit.face, *args.hit.cursor_pos);
+                if let Some(consumed) = cog.clear_slot(world, slot) {
+                    if args.player.gamemode.load() != GameMode::Creative && !consumed.is_empty() {
+                        offer_or_drop_stack(args.player.as_ref(), consumed);
+                    }
+                    return Some(BlockActionResult::SuccessServer);
+                }
+            }
             if let Some(multi) = be.as_any().downcast_ref::<MultiStateCopycatBlockEntity>()
                 && multi.has_any_custom_material()
             {
@@ -1113,51 +1462,64 @@ fn handle_copycat_paint_or_wrench(args: &mut UseWithItemArgs<'_>) -> Option<Bloc
     }
 
     let mat_block = Block::from_item_id(args.item_stack.item.id)?;
-    if !is_paintable_material_for(block_name, mat_block) {
+    let be = world.get_block_entity(pos)?;
+    let cogwheel_slot = be
+        .as_any()
+        .is::<CopycatCogwheelBlockEntity>()
+        .then(|| cogwheel_slot_from_hit(state, *args.hit.face, *args.hit.cursor_pos));
+    if !is_paintable_material_for(block_name, cogwheel_slot, mat_block) {
         return None;
     }
-    let be = world.get_block_entity(pos)?;
     let mat_state = mat_block.default_state.id;
     let one = args.item_stack.copy_with_count(1);
 
-    let painted = if let Some(single) = be.as_any().downcast_ref::<CopycatsBlockEntity>() {
+    let (painted, consume_item) = if let Some(single) =
+        be.as_any().downcast_ref::<CopycatsBlockEntity>()
+    {
         if single.has_custom_material() {
-            false
+            (false, false)
         } else {
             single.set_material(world, mat_state, one);
-            true
+            (true, true)
         }
     } else if let Some(door) = be.as_any().downcast_ref::<CopycatSlidingDoorBlockEntity>() {
         if door.has_custom_material() {
-            false
+            (false, false)
         } else {
             door.set_material(world, mat_state, one);
-            true
+            (true, true)
         }
     } else if let Some(kin) = be.as_any().downcast_ref::<CopycatKineticBlockEntity>() {
         if kin.has_custom_material() {
-            false
+            (false, false)
         } else {
             kin.set_material(world, mat_state, one);
-            true
+            (true, true)
+        }
+    } else if let Some(cog) = be.as_any().downcast_ref::<CopycatCogwheelBlockEntity>() {
+        let slot = cogwheel_slot.unwrap_or("cogwheel");
+        match cog.paint_slot(world, slot, mat_state, one) {
+            Some(should_consume) => (true, should_consume),
+            None => (false, false),
         }
     } else if let Some(multi) = be.as_any().downcast_ref::<MultiStateCopycatBlockEntity>() {
         let slot = clicked_multistate_slot(block_name, state, *args.hit.face, *args.hit.cursor_pos);
-        if multi.paint_slot(world, slot, mat_state, one.clone()) {
+        let ok = if multi.paint_slot(world, slot, mat_state, one.clone()) {
             true
         } else {
             active_multistate_slots(block_name, state)
                 .into_iter()
                 .any(|s| multi.paint_slot(world, s, mat_state, one.clone()))
-        }
+        };
+        (ok, ok)
     } else {
-        false
+        (false, false)
     };
 
     if !painted {
         return None;
     }
-    if args.player.gamemode.load() != GameMode::Creative {
+    if consume_item && args.player.gamemode.load() != GameMode::Creative {
         args.item_stack.decrement(1);
     }
     let shown = world.shown_position(pos);
@@ -1526,16 +1888,13 @@ fn place_copycat_state(args: &OnPlaceArgs<'_>) -> BlockStateId {
                 ("waterlogged", wl),
             ],
         ),
-        "copycats:copycat_shaft"
-        | "copycats:copycat_cogwheel"
-        | "copycats:copycat_large_cogwheel" => {
-            let axis = kinetics::blocks::preferred_axis(args.world, args.position)
-                .unwrap_or_else(|| clicked_face.to_axis());
-            set_props(
-                block,
-                base,
-                &[("axis", axis_name(axis)), ("waterlogged", wl)],
-            )
+        "copycats:copycat_shaft" => {
+            let state = kinetics::blocks::shaft_on(args);
+            set_prop(block, state, "waterlogged", wl).unwrap_or(state)
+        }
+        "copycats:copycat_cogwheel" | "copycats:copycat_large_cogwheel" => {
+            let state = kinetics::blocks::cog_on(args);
+            set_prop(block, state, "waterlogged", wl).unwrap_or(state)
         }
         "copycats:copycat_trapdoor" | "copycats:copycat_iron_trapdoor" => {
             let facing = clicked_face
@@ -1622,6 +1981,16 @@ impl BlockMetadata for CopycatsBlock {
 }
 
 impl BlockBehaviour for CopycatsBlock {
+    fn can_place_at(&self, args: CanPlaceAtArgs<'_>) -> bool {
+        if matches!(
+            args.block.name,
+            "copycats:copycat_cogwheel" | "copycats:copycat_large_cogwheel"
+        ) {
+            return kinetics::blocks::cogs_survive(&args);
+        }
+        true
+    }
+
     fn on_place(&self, args: OnPlaceArgs<'_>) -> BlockStateId {
         place_copycat_state(&args)
     }
@@ -2283,10 +2652,7 @@ pub(crate) fn create_block_entity(kind: &str, position: BlockPos) -> Option<Arc<
             position,
         ))),
         BE_SHAFT => Some(Arc::new(CopycatKineticBlockEntity::new(BE_SHAFT, position))),
-        BE_COGWHEEL => Some(Arc::new(CopycatKineticBlockEntity::new(
-            BE_COGWHEEL,
-            position,
-        ))),
+        BE_COGWHEEL => Some(Arc::new(CopycatCogwheelBlockEntity::new(position))),
         BE_MULTISTATE => Some(Arc::new(MultiStateCopycatBlockEntity::new(position))),
         _ => None,
     }
@@ -2316,12 +2682,98 @@ pub(crate) fn block_entity_from_nbt(
         BE_SHAFT => Some(Arc::new(CopycatKineticBlockEntity::read(
             BE_SHAFT, nbt, position,
         ))),
-        BE_COGWHEEL => Some(Arc::new(CopycatKineticBlockEntity::read(
-            BE_COGWHEEL,
-            nbt,
-            position,
-        ))),
+        BE_COGWHEEL => Some(Arc::new(CopycatCogwheelBlockEntity::read(nbt, position))),
         BE_MULTISTATE => Some(Arc::new(MultiStateCopycatBlockEntity::read(nbt, position))),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn kinetic_copycat_block_entities_register_with_kinetics_of() {
+        let pos = BlockPos::new(1, 2, 3);
+        let shaft: Arc<dyn BlockEntity> = Arc::new(CopycatKineticBlockEntity::new(BE_SHAFT, pos));
+        let cog: Arc<dyn BlockEntity> = Arc::new(CopycatCogwheelBlockEntity::new(pos));
+
+        assert!(kinetics::of(&shaft).is_some());
+        assert!(kinetics::of(&cog).is_some());
+        assert_eq!(cog.resource_location(), BE_COGWHEEL);
+        assert_eq!(shaft.resource_location(), BE_SHAFT);
+    }
+
+    #[test]
+    fn copycat_cogwheel_nbt_roundtrip_preserves_kinetics_and_slots() {
+        let pos = BlockPos::new(4, 5, 6);
+        let be = CopycatCogwheelBlockEntity::new(pos);
+        {
+            let mut k = be.kinetic.lock().unwrap();
+            k.speed = 32.0;
+            k.network = Some(99);
+            k.source = Some(BlockPos::new(4, 4, 6));
+        }
+        {
+            let mut slots = be.slots.lock().unwrap();
+            slots.insert(
+                "cogwheel".to_owned(),
+                SingleMaterial {
+                    material: Block::STONE.default_state.id,
+                    consumed: ItemStack::EMPTY.clone(),
+                    enable_ct: false,
+                },
+            );
+            slots.insert(
+                "shaft".to_owned(),
+                SingleMaterial {
+                    material: Block::OAK_PLANKS.default_state.id,
+                    consumed: ItemStack::EMPTY.clone(),
+                    enable_ct: true,
+                },
+            );
+        }
+
+        let mut nbt = NbtCompound::new();
+        be.write_nbt(&mut nbt);
+        let mat_data = nbt
+            .get_compound("material_data")
+            .expect("multistate cogwheel writes material_data");
+        assert!(mat_data.get_compound("cogwheel").is_some());
+        assert!(mat_data.get_compound("shaft").is_some());
+
+        let reloaded = CopycatCogwheelBlockEntity::read(&nbt, pos);
+        let k = *reloaded.kinetic.lock().unwrap();
+        assert_eq!(k.speed, 32.0);
+        assert_eq!(k.network, Some(99));
+        assert_eq!(k.source, Some(BlockPos::new(4, 4, 6)));
+
+        let slots = reloaded.slots.lock().unwrap();
+        assert_eq!(slots["cogwheel"].material, Block::STONE.default_state.id);
+        assert!(!slots["cogwheel"].enable_ct);
+        assert_eq!(slots["shaft"].material, Block::OAK_PLANKS.default_state.id);
+        assert!(slots["shaft"].enable_ct);
+    }
+
+    #[test]
+    fn cogwheel_slot_from_hit_nudges_inward_on_disk_faces() {
+        // Default axis fallback is "y" for a state without an "axis" property.
+        let state = Block::AIR.default_state.id;
+        assert_eq!(
+            cogwheel_slot_from_hit(state, BlockDirection::Up, Vector3::new(0.25, 0.625, 0.5)),
+            "cogwheel"
+        );
+        assert_eq!(
+            cogwheel_slot_from_hit(state, BlockDirection::Down, Vector3::new(0.25, 0.375, 0.5)),
+            "cogwheel"
+        );
+        assert_eq!(
+            cogwheel_slot_from_hit(state, BlockDirection::Up, Vector3::new(0.5, 1.0, 0.5)),
+            "shaft"
+        );
+        assert_eq!(
+            cogwheel_slot_from_hit(state, BlockDirection::North, Vector3::new(0.5, 0.8, 0.3125)),
+            "shaft"
+        );
     }
 }

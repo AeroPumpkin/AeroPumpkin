@@ -586,7 +586,9 @@ pub fn of(entity: &Arc<dyn BlockEntity>) -> Option<&dyn KineticEntity> {
         return Some(drain);
     }
     // Create Crafts & Additions kinetic blocks.
-    if let Some(alt) = any.downcast_ref::<crate::mods::createaddition::kinetics::AlternatorBlockEntity>() {
+    if let Some(alt) =
+        any.downcast_ref::<crate::mods::createaddition::kinetics::AlternatorBlockEntity>()
+    {
         return Some(alt);
     }
     if let Some(motor) =
@@ -618,6 +620,13 @@ pub fn of(entity: &Arc<dyn BlockEntity>) -> Option<&dyn KineticEntity> {
         any.downcast_ref::<crate::mods::createaddition::kinetics::RollingMillBlockEntity>()
     {
         return Some(rm);
+    }
+    // Create: Copycats+ kinetic blocks.
+    if let Some(shaft) = any.downcast_ref::<crate::mods::copycats::CopycatKineticBlockEntity>() {
+        return Some(shaft);
+    }
+    if let Some(cog) = any.downcast_ref::<crate::mods::copycats::CopycatCogwheelBlockEntity>() {
+        return Some(cog);
     }
     any.downcast_ref::<blocks::CreativeMotorBlockEntity>()
         .map(|motor| motor as &dyn KineticEntity)
@@ -1053,6 +1062,9 @@ pub(crate) fn data_at(world: &Arc<World>, position: &BlockPos) -> Option<Kinetic
 /// `KineticBlockEntity.remove`, when the block goes or its kind changes.
 pub fn removed(world: &Arc<World>, entity: &Arc<dyn BlockEntity>) {
     let _guard = world.kinetic_propagation.lock();
+    if of(entity).is_none() {
+        return;
+    }
     let position = entity.get_position();
     if let Some(network) = data(entity).network {
         world

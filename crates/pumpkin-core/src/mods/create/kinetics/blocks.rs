@@ -1041,7 +1041,7 @@ impl BlockBehaviour for ShaftBlock {
 /// for a large one on a rotation speed controller, across the controller's
 /// shaft; else on the axis of the small cog it is placed against, or of the
 /// shafts beside it, or the face clicked when sneaking.
-fn cog_on(args: &OnPlaceArgs<'_>) -> BlockStateId {
+pub(in crate::mods) fn cog_on(args: &OnPlaceArgs<'_>) -> BlockStateId {
     let entity = args.player.get_entity();
     let axis = if entity.is_sneaking() {
         args.direction.to_axis()
@@ -1051,8 +1051,8 @@ fn cog_on(args: &OnPlaceArgs<'_>) -> BlockStateId {
         let (below_block, below_state) = args.world.get_block_and_state(&args.position.down());
         let controller_below = rotation(below_block, below_state.id)
             .filter(|_| {
-                args.block.name == "create:large_cogwheel"
-                    || crate::mods::dndecor::is_large_cogwheel(args.block.name)
+                rotation(args.block, args.block.default_state.id)
+                    .is_some_and(|r| r.cog == Cog::Large)
             })
             .filter(|_| below_block.name == "create:rotation_speed_controller");
         controller_below
@@ -1082,7 +1082,7 @@ fn cog_on(args: &OnPlaceArgs<'_>) -> BlockStateId {
 
 /// `CogWheelBlock.canSurvive` by `isValidCogwheelPosition`: no cogwheel may
 /// sit beside this one off its axis, unless that one lies along the side.
-pub(super) fn cogs_survive(args: &CanPlaceAtArgs<'_>) -> bool {
+pub(in crate::mods) fn cogs_survive(args: &CanPlaceAtArgs<'_>) -> bool {
     let Some(world) = args.world else {
         return true;
     };
@@ -1311,7 +1311,7 @@ pub struct CogwheelItem<const LARGE: bool>;
 
 impl<const LARGE: bool> ItemMetadata for CogwheelItem<LARGE> {
     fn ids() -> Box<[u16]> {
-        crate::mods::ported_items(
+        let mut ids = crate::mods::ported_items(
             "create",
             &[if LARGE {
                 "create:large_cogwheel"
@@ -1319,6 +1319,16 @@ impl<const LARGE: bool> ItemMetadata for CogwheelItem<LARGE> {
                 "create:cogwheel"
             }],
         )
+        .into_vec();
+        ids.extend(crate::mods::ported_items(
+            "copycats",
+            &[if LARGE {
+                "copycats:copycat_large_cogwheel"
+            } else {
+                "copycats:copycat_cogwheel"
+            }],
+        ));
+        ids.into_boxed_slice()
     }
 }
 
@@ -1328,15 +1338,35 @@ impl<const LARGE: bool> ItemBehaviour for CogwheelItem<LARGE> {
         item: &mut ItemStack,
         player: &Player,
         location: BlockPos,
-        _face: BlockDirection,
+        face: BlockDirection,
         cursor_pos: Vector3<f32>,
-        _block: &Block,
+        block: &Block,
         _server: &crate::server::Server,
     ) -> BlockActionResult {
         if !player.may_build() || player.get_entity().is_sneaking() {
             return BlockActionResult::Pass;
         }
         let world = player.world();
+        let Some(placed_block) = Block::from_item_id(item.item.id) else {
+            return BlockActionResult::Pass;
+        };
+        // `CogWheelBlockItemMixin.disablePlacementForCopycat`: a regular
+        // cogwheel clicked on the unpainted wheel part of a matching-size
+        // copycat cogwheel paints it instead of placing a meshing cogwheel.
+        let target_copycat = if LARGE {
+            "copycats:copycat_large_cogwheel"
+        } else {
+            "copycats:copycat_cogwheel"
+        };
+        if !placed_block.name.starts_with("copycats:") && block.name == target_copycat {
+            let state = world.get_block_state_id(&location);
+            let slot = crate::mods::copycats::cogwheel_slot_from_hit(state, face, cursor_pos);
+            if slot == "cogwheel"
+                && crate::mods::copycats::is_unpainted_cogwheel_slot(&world, &location, slot)
+            {
+                return BlockActionResult::Pass;
+            }
+        }
         let on_controller = || {
             LARGE
                 .then(|| large_cog_on_controller(&world, location))
@@ -1345,9 +1375,6 @@ impl<const LARGE: bool> ItemBehaviour for CogwheelItem<LARGE> {
         let Some((new_pos, new_axis)) =
             cogwheel_helper_target(&world, location, cursor_pos, LARGE).or_else(on_controller)
         else {
-            return BlockActionResult::Pass;
-        };
-        let Some(placed_block) = Block::from_item_id(item.item.id) else {
             return BlockActionResult::Pass;
         };
         let state = with(
