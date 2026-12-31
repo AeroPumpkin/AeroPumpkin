@@ -678,6 +678,32 @@ fn placed_state(block: &Block, state: &pumpkin_data::BlockState, turn: Turn) -> 
     crate::mods::create::contraption::transform::state(block, state.id, turn.axis, turn.turns)
 }
 
+/// Whether `block` depends on an adjacent supporting block and must be placed
+/// after supporting blocks during sub-level disassembly so a concurrent tick
+/// or neighbor update can never pop it off.
+fn is_attachable_disassembly_block(block: &Block) -> bool {
+    matches!(
+        block.name,
+        "create:redstone_link"
+            | "create:analog_lever"
+            | "create:nixie_tube"
+            | "create:redstone_contact"
+            | "aeronautics:throttle_lever"
+            | "dndecor:stepped_lever"
+            | "dndecor:breaker_switch"
+            | "lever"
+            | "redstone_wire"
+            | "repeater"
+            | "comparator"
+    ) || block.name.ends_with("_button")
+        || block.name.ends_with("_lever")
+        || block.name.ends_with("_torch")
+        || block.name.ends_with("_door")
+        || block.name.ends_with("_pressure_plate")
+        || block.name.ends_with("_sign")
+        || block.name.ends_with("_carpet")
+}
+
 /// Where a point of a sub-level's parked space lands once the sub-level is
 /// turned by `turn`: the same map as [`Rotation::rotate_offset`] about up.
 fn placed(local: [f64; 3], turn: Turn) -> [f64; 3] {
@@ -6090,37 +6116,53 @@ impl World {
         // contraption and break cogwheels on transient speed mismatches.
         {
             let _kinetic_guard = self.kinetic_propagation.lock();
-            // Pass 1: place all blocks with `UPDATE_KNOWN_SHAPE` so wall-mounted
-            // blocks (redstone links, throttle levers, doors, buttons) never detach
-            // before their supporting neighbor is placed, and restore all BEs.
+            // Pass 1: place supporting blocks first and support-dependent
+            // blocks (redstone links, levers, buttons, doors, torches) second,
+            // both with `UPDATE_KNOWN_SHAPE | SKIP_BLOCK_ADDED_CALLBACK` so no
+            // `placed()` callback or concurrent world tick can fire neighbor
+            // updates while a supporting block is still air, then restore BEs.
             let flags = BlockFlags::NOTIFY_LISTENERS
                 | BlockFlags::UPDATE_KNOWN_SHAPE
-                | BlockFlags::SKIP_DROPS;
-            let mut placed_positions: Vec<BlockPos> = Vec::new();
+                | BlockFlags::SKIP_DROPS
+                | BlockFlags::SKIP_BLOCK_ADDED_CALLBACK;
+            let mut support_blocks: Vec<(BlockPos, BlockPos, BlockStateId)> = Vec::new();
+            let mut attachable_blocks: Vec<(BlockPos, BlockPos, BlockStateId)> = Vec::new();
             for bx in bounds[0]..=bounds[3] {
                 for by in bounds[1]..=bounds[4] {
                     for bz in bounds[2]..=bounds[5] {
                         let parked = BlockPos(Vector3::new(bx, by, bz));
-                        let state = self.get_block_state_id(&parked);
-                        if state == Block::AIR.default_state.id {
+                        let state_id = self.get_block_state_id(&parked);
+                        if state_id == Block::AIR.default_state.id {
                             continue;
                         }
                         let [wx, wy, wz] = unparked_block_pos([bx, by, bz], pivot, pose, turn);
                         let world_pos = BlockPos(Vector3::new(wx, wy, wz));
-                        let state = pumpkin_data::BlockState::from_id(state);
-                        let state =
-                            placed_state(pumpkin_data::Block::from_state_id(state.id), state, turn);
-                        self.set_block_state(&world_pos, state, flags);
-                        if let Some(block_entity) = self.get_block_entity(&parked) {
-                            self.restore_block_entity_at(&block_entity, world_pos);
+                        let state = pumpkin_data::BlockState::from_id(state_id);
+                        let block = pumpkin_data::Block::from_state_id(state.id);
+                        let rotated = placed_state(block, state, turn);
+                        if is_attachable_disassembly_block(block) {
+                            attachable_blocks.push((parked, world_pos, rotated));
+                        } else {
+                            support_blocks.push((parked, world_pos, rotated));
                         }
-                        placed_positions.push(world_pos);
                     }
                 }
             }
-            // Pass 2: notify neighbors once the entire structure is in place.
-            for world_pos in &placed_positions {
-                self.update_neighbors(world_pos, None);
+            for &(_, world_pos, state) in &support_blocks {
+                self.set_block_state(&world_pos, state, flags);
+            }
+            for &(_, world_pos, state) in &attachable_blocks {
+                self.set_block_state(&world_pos, state, flags);
+            }
+            for &(parked, world_pos, _) in support_blocks.iter().chain(attachable_blocks.iter()) {
+                if let Some(block_entity) = self.get_block_entity(&parked) {
+                    self.restore_block_entity_at(&block_entity, world_pos);
+                }
+            }
+            // Pass 2: notify neighbors once the entire structure and all BEs
+            // are in place.
+            for &(_, world_pos, _) in support_blocks.iter().chain(attachable_blocks.iter()) {
+                self.update_neighbors(&world_pos, None);
             }
         }
 
