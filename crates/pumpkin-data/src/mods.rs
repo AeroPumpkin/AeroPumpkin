@@ -499,12 +499,11 @@ pub(crate) fn state_rotated(
     block.states.iter().find(|state| {
         let own = state_props(state.id);
         own.len() == turned.len()
-            && own
-                .iter()
-                .zip(&turned)
-                .all(|((key, value), (turned_key, turned_value))| {
-                    *key == turned_key && *value == turned_value
-                })
+            && own.iter().all(|(key, value)| {
+                turned
+                    .iter()
+                    .any(|(turned_key, turned_value)| *key == turned_key && *value == turned_value)
+            })
     })
 }
 

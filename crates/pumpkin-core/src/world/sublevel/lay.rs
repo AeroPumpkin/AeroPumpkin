@@ -145,7 +145,9 @@ impl World {
     /// Clears the blocks parked in a sub-level's `bounds`, without drops or
     /// what a replaced block entity would do.
     fn clear_parked(self: &Arc<Self>, bounds: [i32; 6]) {
-        let clear = BlockFlags::NOTIFY_ALL
+        let clear = BlockFlags::NOTIFY_LISTENERS
+            | BlockFlags::MOVED
+            | BlockFlags::UPDATE_KNOWN_SHAPE
             | BlockFlags::SKIP_DROPS
             | BlockFlags::FORCE_STATE
             | BlockFlags::SKIP_BLOCK_ENTITY_REPLACED_CALLBACK;

@@ -58,6 +58,7 @@ use crate::entity::tnt::TNTEntity;
 use crate::net::java::JavaClient;
 use crate::net::java::chunk_data::CChunkData;
 use pumpkin_data::block_properties::{Axis, HorizontalFacing, blocks_movement};
+#[cfg(test)]
 use pumpkin_data::block_rotation::Rotation;
 use pumpkin_data::entity::EntityType;
 use pumpkin_data::sound::{Sound, SoundCategory};
@@ -597,6 +598,7 @@ impl Turn {
     /// Vanilla's rotation that turns blocks the same way: clockwise seen
     /// from above, the other way round from a right-handed turn. Only a
     /// turn about up or a half turn is one vanilla has.
+    #[cfg(test)]
     const fn rotation(self) -> Rotation {
         Rotation::from_index(4 - self.turns)
     }
@@ -669,14 +671,11 @@ fn axis_of(axis: [f32; 3]) -> Option<Axis> {
 }
 
 /// The state a parked block is placed with once its sub-level is turned by
-/// `turn`: vanilla's turning of the properties about up, Create's
-/// `StructureTransform.apply` about any axis.
+/// `turn`: Create's `StructureTransform.apply` about any axis (including Y so
+/// directional-axis blocks, encased cogwheels, belts, and chassis rotate
+/// their extra properties faithfully).
 fn placed_state(block: &Block, state: &pumpkin_data::BlockState, turn: Turn) -> BlockStateId {
-    if turn.axis == Axis::Y {
-        state.rotate(turn.rotation()).id
-    } else {
-        crate::mods::create::contraption::transform::state(block, state.id, turn.axis, turn.turns)
-    }
+    crate::mods::create::contraption::transform::state(block, state.id, turn.axis, turn.turns)
 }
 
 /// Where a point of a sub-level's parked space lands once the sub-level is
@@ -2153,6 +2152,24 @@ impl SubLevelManager {
         self.physics.set_surroundings(id, request, voxels)
     }
 
+    /// Returns the lower block corners of `STATIC_CELL`-aligned cells in
+    /// `request` that are not cleanly cached and need sampling from the world.
+    #[must_use]
+    pub fn uncached_surroundings_cells(&self, request: SurroundingsRequest) -> Vec<[i32; 3]> {
+        self.physics.uncached_surroundings_cells(request)
+    }
+
+    /// Delivers only the newly sampled/dirty cells for sub-level `id`'s
+    /// pending request, reusing all cleanly cached static cells.
+    pub fn set_surroundings_cells(
+        &mut self,
+        id: u32,
+        request: SurroundingsRequest,
+        sampled: &[([i32; 3], Vec<Voxel>)],
+    ) -> bool {
+        self.physics.set_surroundings_cells(id, request, sampled)
+    }
+
     /// Notes that sub-level `id`'s pending request came to nothing.
     pub fn cancel_surroundings(&mut self, id: u32) {
         self.physics.cancel_surroundings(id);
@@ -2687,14 +2704,20 @@ fn is_retained_in_sublevel(entity: &crate::entity::Entity) -> bool {
         .unwrap_or(entity.entity_type.resource_name);
     matches!(
         name,
-        "create:stationary_contraption"
+        "create:contraption"
+            | "create:stationary_contraption"
             | "create:controlled_contraption"
             | "create:gantry_contraption"
             | "create:carriage_contraption"
+            | "create:super_glue"
+            | "create:crafting_blueprint"
+            | "create:seat"
+            | "simulated:honey_glue"
+            | "simulated:launched_plunger"
+            | "simulated:contraption_diagram"
             | "aeronautics:propeller_bearing_contraption"
             | "aeronautics:gust"
-            | "create:super_glue"
-            | "create:seat"
+            | "offroad:borehead_contraption_entity"
             | "painting"
             | "item_frame"
             | "glow_item_frame"
@@ -4898,10 +4921,13 @@ impl World {
             self.clear_parked_chunk(*chunk);
         }
         let copy = BlockFlags::SKIP_BLOCK_ADDED_CALLBACK | BlockFlags::UPDATE_KNOWN_SHAPE;
-        let clear = BlockFlags::NOTIFY_ALL
+        let clear = BlockFlags::NOTIFY_LISTENERS
+            | BlockFlags::MOVED
+            | BlockFlags::UPDATE_KNOWN_SHAPE
             | BlockFlags::SKIP_DROPS
             | BlockFlags::FORCE_STATE
             | BlockFlags::SKIP_BLOCK_ENTITY_REPLACED_CALLBACK;
+        let mut cleared: Vec<BlockPos> = Vec::new();
         for x in bounds[0]..=bounds[3] {
             for y in bounds[1]..=bounds[4] {
                 for z in bounds[2]..=bounds[5] {
@@ -4916,8 +4942,12 @@ impl World {
                         self.restore_block_entity_at(&block_entity, to);
                     }
                     self.set_block_state(&parked, Block::AIR.default_state.id, clear);
+                    cleared.push(parked);
                 }
             }
+        }
+        for parked in &cleared {
+            self.update_neighbors(parked, None);
         }
         // Entities parked on the piece move with it.
         for entity in self.entities.load().iter() {
@@ -5234,17 +5264,22 @@ impl World {
 
     /// Empties a world region of the blocks an assembly copied out of it,
     /// leaving nothing behind: no drops, no spilled block entity contents.
+    /// Clears all blocks with `UPDATE_KNOWN_SHAPE` first before notifying
+    /// surrounding neighbors so wall-mounted blocks (such as redstone links)
+    /// never detach and drop while their supporting block is cleared first.
     fn clear_region(
         self: &Arc<Self>,
         min: Vector3<i32>,
         max: Vector3<i32>,
         include: Option<&FxHashSet<BlockPos>>,
     ) {
-        let flags = BlockFlags::NOTIFY_ALL
+        let flags = BlockFlags::NOTIFY_LISTENERS
             | BlockFlags::MOVED
+            | BlockFlags::UPDATE_KNOWN_SHAPE
             | BlockFlags::SKIP_DROPS
             | BlockFlags::FORCE_STATE
             | BlockFlags::SKIP_BLOCK_ENTITY_REPLACED_CALLBACK;
+        let mut cleared: Vec<BlockPos> = Vec::new();
         for x in min.x..=max.x {
             for y in min.y..=max.y {
                 for z in min.z..=max.z {
@@ -5254,9 +5289,13 @@ impl World {
                     }
                     if self.get_block_state_id(&pos) != Block::AIR.default_state.id {
                         self.set_block_state(&pos, Block::AIR.default_state.id, flags);
+                        cleared.push(pos);
                     }
                 }
             }
+        }
+        for pos in &cleared {
+            self.update_neighbors(pos, None);
         }
     }
 
@@ -5330,8 +5369,18 @@ impl World {
     fn unpark_entities(&self, bounds: [i32; 6], pivot: [f64; 3], pose: [f64; 3], turn: Turn) {
         let parked_min = Vector3::new(bounds[0], bounds[1], bounds[2]);
         let parked_max = Vector3::new(bounds[3], bounds[4], bounds[5]);
-        for entity in self.entities.load().iter() {
-            let entity = entity.get_entity();
+        for entity_base in self.entities.load().iter() {
+            if entity_base
+                .cast_any()
+                .downcast_ref::<GlueEntity>()
+                .is_some()
+            {
+                continue;
+            }
+            let entity = entity_base.get_entity();
+            if entity.is_removed() {
+                continue;
+            }
             let pos = entity.pos.load();
             let block = pos.floor_to_i32();
             if block.x < parked_min.x
@@ -5513,10 +5562,28 @@ impl World {
         // Blocks of a region still being assembled belong to the sub-level
         // they are becoming, not to the world around anyone.
         let assembling = self.lock_sublevels().assembling_regions();
-        let voxels = self.sample_region_voxels(min, max, &assembling);
-        let mut manager = self.lock_sublevels();
-        if !manager.set_surroundings(id, request, &voxels) {
-            manager.cancel_surroundings(id);
+        if assembling.is_empty() {
+            let uncached = self.lock_sublevels().uncached_surroundings_cells(request);
+            let span = pumpkin_sublevel::STATIC_CELL - 1;
+            let sampled: Vec<([i32; 3], Vec<Voxel>)> = uncached
+                .into_iter()
+                .map(|cell| {
+                    let cmin = Vector3::new(cell[0], cell[1], cell[2]);
+                    let cmax = Vector3::new(cell[0] + span, cell[1] + span, cell[2] + span);
+                    let voxels = self.sample_region_voxels(cmin, cmax, &assembling);
+                    (cell, voxels)
+                })
+                .collect();
+            let mut manager = self.lock_sublevels();
+            if !manager.set_surroundings_cells(id, request, &sampled) {
+                manager.cancel_surroundings(id);
+            }
+        } else {
+            let voxels = self.sample_region_voxels(min, max, &assembling);
+            let mut manager = self.lock_sublevels();
+            if !manager.set_surroundings(id, request, &voxels) {
+                manager.cancel_surroundings(id);
+            }
         }
     }
 
@@ -5957,36 +6024,43 @@ impl World {
             &self, bounds,
         );
 
-        // Pass 1: place all blocks with `UPDATE_KNOWN_SHAPE` so wall-mounted
-        // blocks (redstone links, throttle levers, doors, buttons) never detach
-        // before their supporting neighbor is placed, and restore all BEs.
-        let flags =
-            BlockFlags::NOTIFY_LISTENERS | BlockFlags::UPDATE_KNOWN_SHAPE | BlockFlags::SKIP_DROPS;
-        let mut placed_positions: Vec<BlockPos> = Vec::new();
-        for bx in bounds[0]..=bounds[3] {
-            for by in bounds[1]..=bounds[4] {
-                for bz in bounds[2]..=bounds[5] {
-                    let parked = BlockPos(Vector3::new(bx, by, bz));
-                    let state = self.get_block_state_id(&parked);
-                    if state == Block::AIR.default_state.id {
-                        continue;
+        // Hold the kinetic propagation lock across placement + neighbor updates
+        // so the world tick thread cannot propagate speeds across a half-placed
+        // contraption and break cogwheels on transient speed mismatches.
+        {
+            let _kinetic_guard = self.kinetic_propagation.lock();
+            // Pass 1: place all blocks with `UPDATE_KNOWN_SHAPE` so wall-mounted
+            // blocks (redstone links, throttle levers, doors, buttons) never detach
+            // before their supporting neighbor is placed, and restore all BEs.
+            let flags = BlockFlags::NOTIFY_LISTENERS
+                | BlockFlags::UPDATE_KNOWN_SHAPE
+                | BlockFlags::SKIP_DROPS;
+            let mut placed_positions: Vec<BlockPos> = Vec::new();
+            for bx in bounds[0]..=bounds[3] {
+                for by in bounds[1]..=bounds[4] {
+                    for bz in bounds[2]..=bounds[5] {
+                        let parked = BlockPos(Vector3::new(bx, by, bz));
+                        let state = self.get_block_state_id(&parked);
+                        if state == Block::AIR.default_state.id {
+                            continue;
+                        }
+                        let [wx, wy, wz] = unparked_block_pos([bx, by, bz], pivot, pose, turn);
+                        let world_pos = BlockPos(Vector3::new(wx, wy, wz));
+                        let state = pumpkin_data::BlockState::from_id(state);
+                        let state =
+                            placed_state(pumpkin_data::Block::from_state_id(state.id), state, turn);
+                        self.set_block_state(&world_pos, state, flags);
+                        if let Some(block_entity) = self.get_block_entity(&parked) {
+                            self.restore_block_entity_at(&block_entity, world_pos);
+                        }
+                        placed_positions.push(world_pos);
                     }
-                    let [wx, wy, wz] = unparked_block_pos([bx, by, bz], pivot, pose, turn);
-                    let world_pos = BlockPos(Vector3::new(wx, wy, wz));
-                    let state = pumpkin_data::BlockState::from_id(state);
-                    let state =
-                        placed_state(pumpkin_data::Block::from_state_id(state.id), state, turn);
-                    self.set_block_state(&world_pos, state, flags);
-                    if let Some(block_entity) = self.get_block_entity(&parked) {
-                        self.restore_block_entity_at(&block_entity, world_pos);
-                    }
-                    placed_positions.push(world_pos);
                 }
             }
-        }
-        // Pass 2: notify neighbors once the entire structure is in place.
-        for world_pos in &placed_positions {
-            self.update_neighbors(world_pos, None);
+            // Pass 2: notify neighbors once the entire structure is in place.
+            for world_pos in &placed_positions {
+                self.update_neighbors(world_pos, None);
+            }
         }
 
         self.unpark_glue(bounds, pivot, pose, turn);
@@ -6261,6 +6335,8 @@ impl World {
             if entity.is_removed()
                 || entity.entity_type == &EntityType::PLAYER
                 || entity.has_vehicle()
+                || is_retained_in_sublevel(entity)
+                || entity.no_physics.load(std::sync::atomic::Ordering::Relaxed)
             {
                 continue;
             }

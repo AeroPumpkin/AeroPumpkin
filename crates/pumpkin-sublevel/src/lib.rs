@@ -56,20 +56,24 @@ pub const SUBSTEP_DT: f32 = TICK_DT / SUBSTEPS as f32;
 
 /// The world is collided this many blocks beyond a sub-level's own blocks,
 /// so a sub-level meets the terrain it is about to touch.
-const SURROUNDINGS_MARGIN: f32 = 4.0;
+const SURROUNDINGS_MARGIN: f32 = 6.0;
 /// A sub-level's velocity carries it this far ahead of its blocks when
 /// deciding what surroundings to ask for.
 const SURROUNDINGS_LOOKAHEAD: f32 = 0.25;
 const SURROUNDINGS_LOOKAHEAD_CAP: f32 = 20.0;
-/// Surroundings stay valid until the sub-level's blocks leave the inner
-/// half of the margin.
-const SURROUNDINGS_REFRESH: f32 = SURROUNDINGS_MARGIN / 2.0;
+/// Surroundings prefetch starts once a sub-level's blocks enter this outer
+/// band of the sampled region, well before reaching the region edge.
+const SURROUNDINGS_REFRESH: f32 = 4.0;
+/// Only if an outstanding sample still hasn't arrived by the time a body
+/// closes within this distance of the loaded region's edge does it pause so it
+/// cannot pass into unloaded terrain.
+const SURROUNDINGS_FREEZE: f32 = 1.0;
 /// The static world is shared between sub-levels: its colliders are built
 /// once per cell of this many blocks, and a sub-level's surroundings are the
 /// cells its region covers. A private copy per sub-level would overlap its
 /// neighbours' copies, and a body resting on several copies of the same
 /// ground solves the one contact once per copy.
-const STATIC_CELL: i32 = 16;
+pub const STATIC_CELL: i32 = 16;
 /// Sable's `sub_level_remove_min` and `sub_level_remove_max`: a sub-level
 /// whose blocks pass either height is removed.
 const REMOVE_MIN_Y: f32 = -10_000.0;
@@ -833,8 +837,10 @@ pub(crate) struct Surroundings {
 /// they were built.
 struct StaticCell {
     colliders: Vec<ColliderHandle>,
+    liquids: Vec<[i32; 3]>,
     users: usize,
     signature: u64,
+    dirty: bool,
 }
 
 /// Records the contact manifolds between sub-levels and what they hit while
@@ -1296,7 +1302,7 @@ impl SubLevelSystem {
                     blocks.1[axis] = blocks.1[axis].max(hub[axis] + r);
                 }
             }
-            let left_behind = sublevel.surroundings.as_ref().is_none_or(|surroundings| {
+            let needs_refresh = sublevel.surroundings.as_ref().is_none_or(|surroundings| {
                 let region = surroundings.region;
                 (0..3).any(|axis| {
                     blocks.0[axis] < region.min[axis] as f32 + SURROUNDINGS_REFRESH
@@ -1304,16 +1310,22 @@ impl SubLevelSystem {
                 })
             });
             if sublevel.surroundings_pending.is_some() {
-                // Past the inner half of what it was given, a body runs off
-                // the edge of that world: it waits where it is until the
-                // sample arrives. Its colliders stay, so nothing falls
-                // through it meanwhile.
-                if left_behind && let Some(body) = self.bodies.get_mut(sublevel.body) {
+                // Only freeze the body if it actually reached the edge of its
+                // currently loaded terrain; while still inside the prefetch
+                // margin it keeps moving smoothly as the new cells load.
+                let past_edge = sublevel.surroundings.as_ref().is_none_or(|surroundings| {
+                    let region = surroundings.region;
+                    (0..3).any(|axis| {
+                        blocks.0[axis] < region.min[axis] as f32 + SURROUNDINGS_FREEZE
+                            || blocks.1[axis] > region.max[axis] as f32 + 1.0 - SURROUNDINGS_FREEZE
+                    })
+                });
+                if past_edge && let Some(body) = self.bodies.get_mut(sublevel.body) {
                     body.set_body_type(RigidBodyType::KinematicPositionBased, true);
                 }
                 continue;
             }
-            if !left_behind && !sublevel.refresh {
+            if !needs_refresh && !sublevel.refresh {
                 continue;
             }
             let request = SurroundingsRequest {
@@ -1334,6 +1346,12 @@ impl SubLevelSystem {
     /// surroundings cover it asks for them again; the old ones stay until
     /// the new sample arrives.
     pub fn note_edit(&mut self, pos: [i32; 3]) {
+        if let Some(cell) = self
+            .static_cells
+            .get_mut(&SurroundingsRequest::cell_of(pos))
+        {
+            cell.dirty = true;
+        }
         for sublevel in &mut self.sublevels {
             if sublevel.surroundings.as_ref().is_some_and(|surroundings| {
                 (0..3).all(|axis| {
@@ -1347,6 +1365,17 @@ impl SubLevelSystem {
         self.note_rope_edit(pos);
     }
 
+    /// Returns the lower block corners of [`STATIC_CELL`]-aligned cells in
+    /// `request` that are not cleanly cached in `static_cells` and therefore
+    /// need to be sampled from the world.
+    #[must_use]
+    pub fn uncached_surroundings_cells(&self, request: SurroundingsRequest) -> Vec<[i32; 3]> {
+        request
+            .cells()
+            .filter(|cell| self.static_cells.get(cell).is_none_or(|c| c.dirty))
+            .collect()
+    }
+
     /// Inserts or refreshes the shared static cells covering `request` and
     /// increments each cell's reference count.
     pub(crate) fn install_static_cells(
@@ -1354,7 +1383,6 @@ impl SubLevelSystem {
         request: SurroundingsRequest,
         voxels: &[Voxel],
     ) -> (Vec<[i32; 3]>, HashSet<[i32; 3]>) {
-        let mut liquids: HashSet<[i32; 3]> = HashSet::default();
         let mut sampled: HashMap<[i32; 3], Vec<Voxel>> = HashMap::default();
         for voxel in voxels {
             let world = [
@@ -1362,44 +1390,67 @@ impl SubLevelSystem {
                 request.min[1] + voxel.position[1],
                 request.min[2] + voxel.position[2],
             ];
-            if voxel.liquid {
-                liquids.insert(world);
-            }
             let cell = SurroundingsRequest::cell_of(world);
             let mut voxel = voxel.clone();
             voxel.position = [world[0] - cell[0], world[1] - cell[1], world[2] - cell[2]];
             sampled.entry(cell).or_default().push(voxel);
         }
+        let mut liquids: HashSet<[i32; 3]> = HashSet::default();
         let cells: Vec<[i32; 3]> = request.cells().collect();
         for cell in &cells {
             let voxels = sampled.remove(cell).unwrap_or_default();
-            let signature = static_signature(&voxels);
-            let Some(shared) = self.static_cells.get_mut(cell) else {
-                let colliders = self.insert_static_boxes(&voxels, *cell);
-                self.static_cells.insert(
-                    *cell,
-                    StaticCell {
-                        colliders,
-                        users: 1,
-                        signature,
-                    },
-                );
-                continue;
-            };
-            shared.users += 1;
-            if shared.signature != signature {
-                for collider in shared.colliders.drain(..) {
-                    self.colliders
-                        .remove(collider, &mut self.islands, &mut self.bodies, false);
-                }
-                let colliders = self.insert_static_boxes(&voxels, *cell);
-                if let Some(shared) = self.static_cells.get_mut(cell) {
-                    shared.colliders = colliders;
-                    shared.signature = signature;
-                }
-            }
+            self.install_or_refresh_cell(*cell, &voxels, &mut liquids);
         }
         (cells, liquids)
+    }
+
+    fn install_or_refresh_cell(
+        &mut self,
+        cell: [i32; 3],
+        voxels: &[Voxel],
+        liquids: &mut HashSet<[i32; 3]>,
+    ) {
+        let cell_liquids: Vec<[i32; 3]> = voxels
+            .iter()
+            .filter(|v| v.liquid)
+            .map(|v| {
+                [
+                    cell[0] + v.position[0],
+                    cell[1] + v.position[1],
+                    cell[2] + v.position[2],
+                ]
+            })
+            .collect();
+        liquids.extend(cell_liquids.iter().copied());
+        let signature = static_signature(voxels);
+        let Some(shared) = self.static_cells.get_mut(&cell) else {
+            let colliders = self.insert_static_boxes(voxels, cell);
+            self.static_cells.insert(
+                cell,
+                StaticCell {
+                    colliders,
+                    liquids: cell_liquids,
+                    users: 1,
+                    signature,
+                    dirty: false,
+                },
+            );
+            return;
+        };
+        shared.users += 1;
+        shared.dirty = false;
+        shared.liquids = cell_liquids;
+        if shared.signature != signature {
+            for collider in shared.colliders.drain(..) {
+                self.colliders
+                    .remove(collider, &mut self.islands, &mut self.bodies, false);
+            }
+            let colliders = self.insert_static_boxes(voxels, cell);
+            if let Some(shared) = self.static_cells.get_mut(&cell) {
+                shared.colliders = colliders;
+                shared.signature = signature;
+            }
+        }
     }
 
     /// Releases a user's reference to `cells`, removing colliders for any cell
@@ -1440,9 +1491,73 @@ impl SubLevelSystem {
             return false;
         }
         self.sublevels[index].surroundings_pending = None;
-        self.clear_surroundings(index);
-
+        // Install/increment the new cells BEFORE releasing the old ones so
+        // overlapping cells never drop to 0 users and get torn down & rebuilt.
+        let previous = self.sublevels[index].surroundings.take();
         let (cells, liquids) = self.install_static_cells(request, voxels);
+        if let Some(prev) = previous {
+            self.release_static_cells(prev.cells);
+        }
+        self.finish_set_surroundings(index, request, cells, liquids);
+        true
+    }
+
+    /// Delivers only the newly sampled/dirty cells for a pending request while
+    /// reusing all cleanly cached cells already present in `static_cells`.
+    /// Each entry in `sampled` pairs a cell's lower world corner with voxels
+    /// whose coordinates are relative to that cell corner.
+    pub fn set_surroundings_cells(
+        &mut self,
+        id: u32,
+        request: SurroundingsRequest,
+        sampled: &[([i32; 3], Vec<Voxel>)],
+    ) -> bool {
+        let Some(index) = self.sublevels.iter().position(|s| s.id == id) else {
+            return false;
+        };
+        if self.sublevels[index].surroundings_pending != Some(request) {
+            return false;
+        }
+        self.sublevels[index].surroundings_pending = None;
+        let previous = self.sublevels[index].surroundings.take();
+
+        let by_cell: HashMap<[i32; 3], &[Voxel]> = sampled
+            .iter()
+            .map(|(cell, voxels)| (*cell, voxels.as_slice()))
+            .collect();
+        let mut liquids: HashSet<[i32; 3]> = HashSet::default();
+        let cells: Vec<[i32; 3]> = request.cells().collect();
+        let mut missing_cached = false;
+        for &cell in &cells {
+            if let Some(&voxels) = by_cell.get(&cell) {
+                self.install_or_refresh_cell(cell, voxels, &mut liquids);
+            } else if let Some(shared) = self.static_cells.get_mut(&cell) {
+                shared.users += 1;
+                liquids.extend(shared.liquids.iter().copied());
+            } else {
+                // Cell was evicted between `uncached_surroundings_cells` and
+                // now; install empty temporarily and request a refresh.
+                self.install_or_refresh_cell(cell, &[], &mut liquids);
+                missing_cached = true;
+            }
+        }
+        if let Some(prev) = previous {
+            self.release_static_cells(prev.cells);
+        }
+        if missing_cached {
+            self.sublevels[index].refresh = true;
+        }
+        self.finish_set_surroundings(index, request, cells, liquids);
+        true
+    }
+
+    fn finish_set_surroundings(
+        &mut self,
+        index: usize,
+        request: SurroundingsRequest,
+        cells: Vec<[i32; 3]>,
+        liquids: HashSet<[i32; 3]>,
+    ) {
         self.sublevels[index].surroundings = Some(Surroundings {
             region: request,
             cells,
@@ -1454,11 +1569,11 @@ impl SubLevelSystem {
         if self.sublevels[index].simulated
             && let Some(body) = self.bodies.get_mut(self.sublevels[index].body)
             && !spun
+            && body.body_type() != RigidBodyType::Dynamic
         {
             body.set_body_type(RigidBodyType::Dynamic, true);
         }
         self.activate(index);
-        true
     }
 
     /// The colliders of a cell of the static world, from its blocks counted
@@ -2186,17 +2301,21 @@ impl SubLevelSystem {
                 self.contraptions.insert(item.id, live);
                 dirty_bodies.insert(body_handle);
             } else if let Some(live) = self.contraptions.get_mut(&item.id) {
+                let pose_changed = (live.local_anchor - local_anchor).norm_squared() > 1e-10
+                    || live.local_rotation.angle_to(&local_rotation) > 1e-6;
                 live.local_anchor = local_anchor;
                 live.local_rotation = local_rotation;
                 live.local_angvel = local_angvel;
                 live.local_linvel = local_linvel;
-                for &(handle, centre) in &live.colliders {
-                    if let Some(collider) = self.colliders.get_mut(handle) {
-                        let rel_pos = local_anchor + local_rotation * centre;
-                        collider.set_position_wrt_parent(Isometry::from_parts(
-                            Translation::from(rel_pos),
-                            local_rotation,
-                        ));
+                if live.collides && pose_changed {
+                    for &(handle, centre) in &live.colliders {
+                        if let Some(collider) = self.colliders.get_mut(handle) {
+                            let rel_pos = local_anchor + local_rotation * centre;
+                            collider.set_position_wrt_parent(Isometry::from_parts(
+                                Translation::from(rel_pos),
+                                local_rotation,
+                            ));
+                        }
                     }
                 }
             }
@@ -2316,6 +2435,9 @@ impl SubLevelSystem {
             }
             if moving {
                 live.local_anchor += live.local_linvel * SUBSTEP_DT;
+            }
+            if !live.collides {
+                continue;
             }
             for &(handle, centre) in &live.colliders {
                 if let Some(collider) = self.colliders.get_mut(handle) {
@@ -5667,5 +5789,63 @@ mod tests {
             "local substep thrust through COM should not create phantom torque: {:?}",
             snap.angular_velocity
         );
+    }
+
+    #[test]
+    fn surroundings_prefetch_keeps_body_dynamic_and_reuses_cached_cells() {
+        let mut system = SubLevelSystem::new(Air::default());
+        let id = system.spawn([8.0, 2.0, 8.0]);
+        system.set_content(id, slab(2, 2));
+        serve(&mut system, 0);
+
+        let initial_cells = system.static_cells.len();
+        assert!(initial_cells > 0);
+
+        // Move into the prefetch band (within SURROUNDINGS_REFRESH of the +X
+        // region edge) while still inside the currently loaded region.
+        let region = system.sublevels[0].surroundings.as_ref().unwrap().region;
+        let prefetch_x = region.max[0] as f32 + 1.0 - SURROUNDINGS_REFRESH + 0.5;
+        system.set_body_pose(id, [f64::from(prefetch_x), 2.0, 8.0], [0.0, 0.0, 0.0, 1.0]);
+
+        let requests = system.take_surroundings_requests();
+        assert_eq!(requests.len(), 1);
+        let (_, next_req) = requests[0];
+
+        // Calling take_surroundings_requests again while pending MUST keep the
+        // body Dynamic (not freeze it) because its blocks are still inside the
+        // existing loaded region.
+        assert!(system.take_surroundings_requests().is_empty());
+        let body = system.bodies.get(system.sublevels[0].body).unwrap();
+        assert_eq!(body.body_type(), RigidBodyType::Dynamic);
+
+        // Overlapping cells should already be cleanly cached and excluded from
+        // `uncached_surroundings_cells`.
+        let total_cells = next_req.cells().count();
+        let uncached = system.uncached_surroundings_cells(next_req);
+        assert!(
+            uncached.len() < total_cells,
+            "expected overlapping cells to be cached ({} uncached of {total_cells})",
+            uncached.len()
+        );
+        let sampled: Vec<([i32; 3], Vec<Voxel>)> = uncached
+            .into_iter()
+            .map(|cell| {
+                let mut v = Vec::new();
+                if cell[1] <= 0 && 0 < cell[1] + STATIC_CELL {
+                    for x in 0..STATIC_CELL {
+                        for z in 0..STATIC_CELL {
+                            v.push(Voxel::cube([x, -cell[1], z], 1.0));
+                        }
+                    }
+                }
+                (cell, v)
+            })
+            .collect();
+        assert!(system.set_surroundings_cells(id, next_req, &sampled));
+
+        // Editing a block inside a cached cell marks only that cell dirty.
+        system.note_edit([region.max[0], 0, 8]);
+        let dirty_cells = system.uncached_surroundings_cells(next_req);
+        assert!(dirty_cells.contains(&SurroundingsRequest::cell_of([region.max[0], 0, 8])));
     }
 }

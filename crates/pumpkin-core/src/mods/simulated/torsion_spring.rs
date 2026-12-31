@@ -452,10 +452,8 @@ impl TorsionOutput {
                 if data.rotation_progress_ticks == data.rotation_duration_ticks {
                     data.rotation_progress_ticks = -1;
                     data.rotation_duration_ticks = -1;
-                    // Match Java `TorsionSpringBlockEntity.Output`: clear only
-                    // `queued_speed` so downstream bearings finish their last
-                    // step before `generated_speed` becomes 0 next tick.
                     data.queued_speed = 0.0;
+                    data.generated_speed = 0.0;
                     data.state = State::Stopped;
                     drop(data);
                     let mut kinetic = self.lock_kinetic();
@@ -463,6 +461,11 @@ impl TorsionOutput {
                     kinetic.update_speed = true;
                     drop(kinetic);
                     self.re_activate.store(true, Ordering::Relaxed);
+                    world
+                        .kinetics
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .attend(self.position);
                 }
             }
         }
@@ -470,17 +473,21 @@ impl TorsionOutput {
             world.update_neighbors(&parent_position, None);
         }
         let powered = flag(world.get_block_state_id(&parent_position), "powered");
-        let parent_stopped = kinetics::cell_speed(&spring.kinetic) == 0.0;
+        let parent_speed = kinetics::cell_speed(&spring.kinetic);
+        let parent_stopped = parent_speed == 0.0;
         let (state, target_angle, generated) = {
             let data = self.lock();
             (data.state, data.target_angle, data.generated_speed)
         };
-        let target = f64::from(spring.lock().angle_input)
-            * f64::from(kinetics::cell_speed(&spring.kinetic).signum());
+        let target = if parent_stopped {
+            0.0
+        } else {
+            f64::from(spring.lock().angle_input) * f64::from(parent_speed.signum())
+        };
         match state {
             State::Turning if parent_stopped => {
                 if target_angle != 0.0 || powered {
-                    self.stop_turning();
+                    self.stop_turning(world);
                 }
             }
             State::Stopped if parent_stopped && !powered => {
@@ -492,10 +499,11 @@ impl TorsionOutput {
                 // A change of the back's target or speed starts the turn
                 // anew next tick.
                 if target_angle != target || (self.last_spring_speed() - generated).abs() > 1e-4 {
-                    self.stop_turning();
+                    self.stop_turning(world);
                 }
             }
-            State::Stopped => self.begin_turn_to(world, target),
+            State::Stopped if !parent_stopped => self.begin_turn_to(world, target),
+            State::Stopped => {}
         }
     }
 
@@ -539,13 +547,14 @@ impl TorsionOutput {
     }
 
     /// `stopTurning`.
-    fn stop_turning(&self) {
+    fn stop_turning(&self, world: &Arc<World>) {
         let mut data = self.lock();
         data.rotation_progress_ticks = -1;
         data.rotation_duration_ticks = -1;
         data.sequenced_angle_limit = -1.0;
         data.target_angle = f64::MAX;
         data.queued_speed = 0.0;
+        data.generated_speed = 0.0;
         data.state = State::Stopped;
         drop(data);
         let mut kinetic = self.lock_kinetic();
@@ -553,6 +562,14 @@ impl TorsionOutput {
         kinetic.update_speed = true;
         drop(kinetic);
         self.re_activate.store(true, Ordering::Relaxed);
+        // Queue kinetic re-propagation for the start of next tick (before any
+        // block entities tick) so downstream flap bearings stop on the exact
+        // same tick as the spring instead of advancing one extra tick.
+        world
+            .kinetics
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .attend(self.position);
     }
 
     /// `beginTurnTo`: the output turns the back's angle input towards
@@ -562,7 +579,9 @@ impl TorsionOutput {
         // A turn ends within rounding of its target: that counts as there,
         // or each tick would start a turn of a hair's width.
         if relative.abs() < TURN_EPSILON {
-            self.lock().angle = target;
+            let mut data = self.lock();
+            data.angle = target;
+            data.target_angle = target;
             return;
         }
         let (state, current_target) = {
@@ -610,6 +629,11 @@ impl TorsionOutput {
         kinetic.update_speed = true;
         drop(kinetic);
         self.re_activate.store(true, Ordering::Relaxed);
+        world
+            .kinetics
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .attend(self.position);
     }
 }
 

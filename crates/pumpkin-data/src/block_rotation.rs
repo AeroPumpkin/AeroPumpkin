@@ -721,10 +721,11 @@ pub fn transform_block_properties(
 }
 
 /// String-property transformation for modded blocks whose properties are not part of
-/// vanilla's generated [`Property`] enum (such as `axis_along_first` on Simulated handles).
+/// vanilla's generated [`Property`] enum (such as `axis_along_first` on Create/Simulated
+/// `DirectionalAxisKineticBlock`s and `top_shaft`/`bottom_shaft` on `EncasedCogwheelBlock`s).
 #[cfg(feature = "block")]
 pub fn transform_modded_block_properties(
-    block_name: &str,
+    _block_name: &str,
     properties: &[(&str, &str)],
     rotation: Rotation,
     mirror: Mirror,
@@ -736,11 +737,37 @@ pub fn transform_modded_block_properties(
             .collect();
     }
 
-    let sim_handle = block_name.starts_with("simulated:") && block_name.ends_with("_handle");
     let quarter_turn = matches!(
         rotation,
         Rotation::Clockwise90 | Rotation::CounterClockwise90
     );
+
+    // `EncasedCogwheelBlock.mirror` + `swapShaftsForRotation(state, rotation, Axis.Y)`:
+    // swapping `top_shaft` and `bottom_shaft` whenever the mirror or Y-rotation flips
+    // the positive direction of the pillar axis (`+X`/`+Z`).
+    let orig_axis = properties
+        .iter()
+        .find_map(|&(k, v)| (k == "axis").then_some(v));
+    let top_shaft = properties
+        .iter()
+        .find_map(|&(k, v)| (k == "top_shaft").then_some(v));
+    let bottom_shaft = properties
+        .iter()
+        .find_map(|&(k, v)| (k == "bottom_shaft").then_some(v));
+    let swap_shafts = match (orig_axis, top_shaft, bottom_shaft) {
+        (Some(axis), Some(_), Some(_)) => {
+            let mirror_swap = (axis == "x" && mirror == Mirror::FrontBack)
+                || (axis == "z" && mirror == Mirror::LeftRight);
+            let rot_swap = match rotation {
+                Rotation::None => false,
+                Rotation::Rotate180 => axis != "y",
+                Rotation::Clockwise90 => axis == "z",
+                Rotation::CounterClockwise90 => axis == "x",
+            };
+            mirror_swap ^ rot_swap
+        }
+        _ => false,
+    };
 
     let transform_dir = |dir: &str| -> String {
         let Some(Property::Facing(facing)) = Property::from_str_pair("facing", dir) else {
@@ -762,9 +789,13 @@ pub fn transform_modded_block_properties(
 
             let transformed_val = match key {
                 "facing" => transform_dir(val),
-                "axis_along_first" if sim_handle && quarter_turn => {
+                // `DirectionalAxisKineticBlock.rotate`: every quarter turn about Y
+                // toggles `axis_along_first`.
+                "axis_along_first" if quarter_turn => {
                     if val == "true" { "false" } else { "true" }.to_string()
                 }
+                "top_shaft" if swap_shafts => bottom_shaft.unwrap_or(val).to_string(),
+                "bottom_shaft" if swap_shafts => top_shaft.unwrap_or(val).to_string(),
                 "orientation" => {
                     let mut parts = val.split('_');
                     if let (Some(front), Some(top)) = (parts.next(), parts.next()) {
@@ -788,9 +819,11 @@ pub fn transform_modded_block_properties(
                     },
                 ),
                 "shape" => match Property::from_str_pair("shape", val) {
-                    Some(Property::RailShape(shape)) => transform_rail_shape(shape, rotation, mirror)
-                        .to_value()
-                        .to_string(),
+                    Some(Property::RailShape(shape)) => {
+                        transform_rail_shape(shape, rotation, mirror)
+                            .to_value()
+                            .to_string()
+                    }
                     _ => val.to_string(),
                 },
                 _ => val.to_string(),
@@ -941,13 +974,63 @@ mod tests {
         );
         assert_eq!(value(&turned, "facing"), Some("south"));
         assert_eq!(value(&turned, "axis_along_first"), Some("true"));
-        // Another block's property of that name is nobody's to flip.
+        // `DirectionalAxisKineticBlock.rotate` / `EncasedChainDriveBlock.rotate`:
+        // any modded block with `axis_along_first` toggles it on quarter turns about Y.
         let turned = transform_modded_block_properties(
-            "simulated:spring",
+            "simulated:directional_gearshift",
             &handle,
             Rotation::Clockwise90,
             Mirror::None,
         );
-        assert_eq!(value(&turned, "axis_along_first"), Some("true"));
+        assert_eq!(value(&turned, "facing"), Some("east"));
+        assert_eq!(value(&turned, "axis_along_first"), Some("false"));
+    }
+
+    #[test]
+    fn encased_cogwheel_swaps_shafts_on_axis_flip_rotations() {
+        fn value<'a>(turned: &'a [(String, String)], key: &str) -> Option<&'a str> {
+            turned
+                .iter()
+                .find(|(k, _)| k == key)
+                .map(|(_, v)| v.as_str())
+        }
+        let x_cog = [
+            ("axis", "x"),
+            ("top_shaft", "false"),
+            ("bottom_shaft", "true"),
+        ];
+        // CounterClockwise90 maps +X -> -Z, flipping the pillar's positive end so
+        // `top_shaft` and `bottom_shaft` swap.
+        let ccw = transform_modded_block_properties(
+            "create:andesite_encased_cogwheel",
+            &x_cog,
+            Rotation::CounterClockwise90,
+            Mirror::None,
+        );
+        assert_eq!(value(&ccw, "axis"), Some("z"));
+        assert_eq!(value(&ccw, "top_shaft"), Some("true"));
+        assert_eq!(value(&ccw, "bottom_shaft"), Some("false"));
+
+        // Clockwise90 maps +X -> +Z, preserving positive end (no swap).
+        let cw = transform_modded_block_properties(
+            "create:andesite_encased_cogwheel",
+            &x_cog,
+            Rotation::Clockwise90,
+            Mirror::None,
+        );
+        assert_eq!(value(&cw, "axis"), Some("z"));
+        assert_eq!(value(&cw, "top_shaft"), Some("false"));
+        assert_eq!(value(&cw, "bottom_shaft"), Some("true"));
+
+        // Rotate180 maps +X -> -X, swapping shafts.
+        let half = transform_modded_block_properties(
+            "create:andesite_encased_cogwheel",
+            &x_cog,
+            Rotation::Rotate180,
+            Mirror::None,
+        );
+        assert_eq!(value(&half, "axis"), Some("x"));
+        assert_eq!(value(&half, "top_shaft"), Some("true"));
+        assert_eq!(value(&half, "bottom_shaft"), Some("false"));
     }
 }

@@ -40,12 +40,17 @@ impl World {
     /// The propellers' pushes the physics takes this tick.
     pub(super) fn propeller_thrusts(self: &Arc<Self>) -> Vec<Thrust> {
         let mut thrusts = Vec::new();
-        let manager = self.lock_sublevels();
-        if manager.is_empty() {
-            return thrusts;
-        }
-        drop(manager);
-        for chunk in &self.block_entities {
+        let plot_chunks = {
+            let manager = self.lock_sublevels();
+            if manager.is_empty() {
+                return thrusts;
+            }
+            manager.active_plot_chunks()
+        };
+        for chunk_pos in plot_chunks {
+            let Some(chunk) = self.block_entities.get(&chunk_pos) else {
+                continue;
+            };
             for entity in chunk.value().values() {
                 if let Some(propeller) =
                     crate::mods::create::contraption::propeller::propeller_of(entity)
@@ -178,12 +183,17 @@ impl World {
     /// stands in its airflow is pushed along it, the harder the closer to
     /// its plane, unless a block is in the way.
     pub(super) fn push_propeller_air(self: &Arc<Self>) {
-        let manager = self.lock_sublevels();
-        if manager.is_empty() {
-            return;
-        }
-        drop(manager);
-        for chunk in &self.block_entities {
+        let plot_chunks = {
+            let manager = self.lock_sublevels();
+            if manager.is_empty() {
+                return;
+            }
+            manager.active_plot_chunks()
+        };
+        for chunk_pos in plot_chunks {
+            let Some(chunk) = self.block_entities.get(&chunk_pos) else {
+                continue;
+            };
             for entity in chunk.value().values() {
                 let Some(propeller) =
                     crate::mods::create::contraption::propeller::propeller_of(entity)

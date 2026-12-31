@@ -454,10 +454,10 @@ impl SubLevelSystem {
         else {
             return false;
         };
+        let (cells, liquids) = self.install_static_cells(request, voxels);
         if let Some(cells) = old_cells {
             self.release_static_cells(cells);
         }
-        let (cells, liquids) = self.install_static_cells(request, voxels);
         if let Some(rope) = self.ropes.get_mut(&id) {
             rope.surroundings = Some(Surroundings {
                 region: request,

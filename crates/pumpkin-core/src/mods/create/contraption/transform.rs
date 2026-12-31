@@ -32,7 +32,17 @@ pub fn state(block: &Block, id: BlockStateId, axis: Axis, turns: u8) -> BlockSta
         | "create:stressometer"
         | "create:gantry_carriage"
         | "create:mechanical_piston"
-        | "create:sticky_mechanical_piston" => directional_axis(block, id, axis, rotation, false),
+        | "create:sticky_mechanical_piston"
+        | "create:fluid_valve"
+        | "simulated:directional_gearshift"
+        | "simulated:rope_winch"
+        | "simulated:rope_connector"
+        | "simulated:velocity_sensor"
+        | "aeronautics:mounted_potato_cannon"
+        | "offroad:borehead_bearing"
+        | "offroad:rockcutting_wheel"
+        | "create:wooden_bracket"
+        | "create:metal_bracket" => directional_axis(block, id, axis, rotation, false),
         // `DirectedDirectionalBlock.transform`.
         "create:content_observer" => directed(block, id, axis, rotation),
         _ if axis == Axis::Y => block.rotate(id, rotation).id,
@@ -158,12 +168,16 @@ fn general(block: &Block, id: BlockStateId, axis: Axis, rotation: Rotation) -> B
             Axis::Y => BlockDirection::Up,
             Axis::Z => BlockDirection::South,
         };
+        let turned = rotate_facing(positive, axis, rotation);
         let mut props = props;
-        set(
-            &mut props,
-            "axis",
-            super::axis_name(rotate_facing(positive, axis, rotation).to_axis()),
-        );
+        set(&mut props, "axis", super::axis_name(turned.to_axis()));
+        if !is_positive(turned)
+            && let (Some(top), Some(bottom)) =
+                (get(&props, "top_shaft"), get(&props, "bottom_shaft"))
+        {
+            set(&mut props, "top_shaft", bottom);
+            set(&mut props, "bottom_shaft", top);
+        }
         return state_with(block, &props).unwrap_or(id);
     }
     if let (Some(facing), Some(half)) = (facing, get(&props, "half"))
