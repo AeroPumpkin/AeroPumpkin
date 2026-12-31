@@ -108,6 +108,23 @@ pub fn canonical_fluid(id: &str) -> &str {
         "create_enchantment_industry:flowing_experience" => {
             "create_enchantment_industry:experience"
         }
+        "create_dragons_plus:flowing_white_dye" => "create_dragons_plus:white_dye",
+        "create_dragons_plus:flowing_light_gray_dye" => "create_dragons_plus:light_gray_dye",
+        "create_dragons_plus:flowing_gray_dye" => "create_dragons_plus:gray_dye",
+        "create_dragons_plus:flowing_black_dye" => "create_dragons_plus:black_dye",
+        "create_dragons_plus:flowing_brown_dye" => "create_dragons_plus:brown_dye",
+        "create_dragons_plus:flowing_red_dye" => "create_dragons_plus:red_dye",
+        "create_dragons_plus:flowing_orange_dye" => "create_dragons_plus:orange_dye",
+        "create_dragons_plus:flowing_yellow_dye" => "create_dragons_plus:yellow_dye",
+        "create_dragons_plus:flowing_lime_dye" => "create_dragons_plus:lime_dye",
+        "create_dragons_plus:flowing_green_dye" => "create_dragons_plus:green_dye",
+        "create_dragons_plus:flowing_cyan_dye" => "create_dragons_plus:cyan_dye",
+        "create_dragons_plus:flowing_light_blue_dye" => "create_dragons_plus:light_blue_dye",
+        "create_dragons_plus:flowing_blue_dye" => "create_dragons_plus:blue_dye",
+        "create_dragons_plus:flowing_purple_dye" => "create_dragons_plus:purple_dye",
+        "create_dragons_plus:flowing_magenta_dye" => "create_dragons_plus:magenta_dye",
+        "create_dragons_plus:flowing_pink_dye" => "create_dragons_plus:pink_dye",
+        "create_dragons_plus:flowing_dragon_breath" => "create_dragons_plus:dragon_breath",
         "createaddition:flowing_seed_oil" => "createaddition:seed_oil",
         "createaddition:flowing_bioethanol" => "createaddition:bioethanol",
         "create:flowing_tea" => "create:tea",
@@ -560,8 +577,61 @@ pub fn fluid_from_item(stack: &ItemStack) -> Option<(FluidStack, ItemStack)> {
         "milk_bucket" | "minecraft:milk_bucket" => ("minecraft:milk", 1000, &Item::BUCKET),
         "create:honey_bucket" => ("create:honey", 1000, &Item::BUCKET),
         "create:chocolate_bucket" => ("create:chocolate", 1000, &Item::BUCKET),
-        "create_enchantment_industry:experience_bucket" => {
-            ("create_enchantment_industry:experience", 1000, &Item::BUCKET)
+        "create_enchantment_industry:experience_bucket" => (
+            "create_enchantment_industry:experience",
+            1000,
+            &Item::BUCKET,
+        ),
+        "create_dragons_plus:white_dye_bucket" => {
+            ("create_dragons_plus:white_dye", 1000, &Item::BUCKET)
+        }
+        "create_dragons_plus:light_gray_dye_bucket" => {
+            ("create_dragons_plus:light_gray_dye", 1000, &Item::BUCKET)
+        }
+        "create_dragons_plus:gray_dye_bucket" => {
+            ("create_dragons_plus:gray_dye", 1000, &Item::BUCKET)
+        }
+        "create_dragons_plus:black_dye_bucket" => {
+            ("create_dragons_plus:black_dye", 1000, &Item::BUCKET)
+        }
+        "create_dragons_plus:brown_dye_bucket" => {
+            ("create_dragons_plus:brown_dye", 1000, &Item::BUCKET)
+        }
+        "create_dragons_plus:red_dye_bucket" => {
+            ("create_dragons_plus:red_dye", 1000, &Item::BUCKET)
+        }
+        "create_dragons_plus:orange_dye_bucket" => {
+            ("create_dragons_plus:orange_dye", 1000, &Item::BUCKET)
+        }
+        "create_dragons_plus:yellow_dye_bucket" => {
+            ("create_dragons_plus:yellow_dye", 1000, &Item::BUCKET)
+        }
+        "create_dragons_plus:lime_dye_bucket" => {
+            ("create_dragons_plus:lime_dye", 1000, &Item::BUCKET)
+        }
+        "create_dragons_plus:green_dye_bucket" => {
+            ("create_dragons_plus:green_dye", 1000, &Item::BUCKET)
+        }
+        "create_dragons_plus:cyan_dye_bucket" => {
+            ("create_dragons_plus:cyan_dye", 1000, &Item::BUCKET)
+        }
+        "create_dragons_plus:light_blue_dye_bucket" => {
+            ("create_dragons_plus:light_blue_dye", 1000, &Item::BUCKET)
+        }
+        "create_dragons_plus:blue_dye_bucket" => {
+            ("create_dragons_plus:blue_dye", 1000, &Item::BUCKET)
+        }
+        "create_dragons_plus:purple_dye_bucket" => {
+            ("create_dragons_plus:purple_dye", 1000, &Item::BUCKET)
+        }
+        "create_dragons_plus:magenta_dye_bucket" => {
+            ("create_dragons_plus:magenta_dye", 1000, &Item::BUCKET)
+        }
+        "create_dragons_plus:pink_dye_bucket" => {
+            ("create_dragons_plus:pink_dye", 1000, &Item::BUCKET)
+        }
+        "create_dragons_plus:dragon_breath_bucket" => {
+            ("create_dragons_plus:dragon_breath", 1000, &Item::BUCKET)
         }
         "createaddition:seed_oil_bucket" => ("createaddition:seed_oil", 1000, &Item::BUCKET),
         "createaddition:bioethanol_bucket" => ("createaddition:bioethanol", 1000, &Item::BUCKET),
@@ -608,6 +678,10 @@ pub fn fill_item_with_fluid(item: &ItemStack, available: &FluidStack) -> Option<
             "create_enchantment_industry:experience" => {
                 Item::from_registry_key("create_enchantment_industry:experience_bucket")
             }
+            id if id.starts_with("create_dragons_plus:") => {
+                let bucket_key = format!("{id}_bucket");
+                Item::from_registry_key(&bucket_key)
+            }
             "createaddition:seed_oil" => Item::from_registry_key("createaddition:seed_oil_bucket"),
             "createaddition:bioethanol" => {
                 Item::from_registry_key("createaddition:bioethanol_bucket")
@@ -648,6 +722,11 @@ pub fn source_fluid_at(world: &World, pos: &BlockPos) -> Option<&'static str> {
     if block.name == processing::CHOCOLATE && mods::state_prop(state.id, "level") == Some("0") {
         return Some("create:chocolate");
     }
+    if block.name == crate::mods::create_enchantment_industry::EXPERIENCE_FLUID
+        && mods::state_prop(state.id, "level") == Some("0")
+    {
+        return Some(crate::mods::create_enchantment_industry::EXPERIENCE_FLUID);
+    }
     None
 }
 
@@ -676,6 +755,12 @@ pub fn fluid_state_at(world: &World, pos: &BlockPos) -> Option<(&'static str, bo
             mods::state_prop(state.id, "level") == Some("0"),
         ));
     }
+    if block.name == crate::mods::create_enchantment_industry::EXPERIENCE_FLUID {
+        return Some((
+            crate::mods::create_enchantment_industry::EXPERIENCE_FLUID,
+            mods::state_prop(state.id, "level") == Some("0"),
+        ));
+    }
     None
 }
 
@@ -688,6 +773,10 @@ pub fn source_block_state_for(fluid_id: &str) -> Option<pumpkin_data::BlockState
         "create:honey" => Block::from_registry_key(processing::HONEY).map(|b| b.default_state.id),
         "create:chocolate" => {
             Block::from_registry_key(processing::CHOCOLATE).map(|b| b.default_state.id)
+        }
+        "create_enchantment_industry:experience" => {
+            Block::from_registry_key(crate::mods::create_enchantment_industry::EXPERIENCE_FLUID)
+                .map(|b| b.default_state.id)
         }
         _ => None,
     }

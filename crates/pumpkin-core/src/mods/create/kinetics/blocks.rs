@@ -920,7 +920,7 @@ pub(in crate::mods) fn preferred_facing(
 
 /// `HorizontalKineticBlock.getPreferredHorizontalFacing`: the one horizontal
 /// side a shaft beside `position` faces, when all such shafts lie on one axis.
-pub(in crate::mods::create) fn preferred_horizontal_facing(
+pub(in crate::mods) fn preferred_horizontal_facing(
     world: &World,
     position: &BlockPos,
 ) -> Option<BlockDirection> {

@@ -73,13 +73,7 @@ impl BlockMetadata for MechanicalGrindstoneBlock {
 
 impl BlockBehaviour for MechanicalGrindstoneBlock {
     fn on_place(&self, args: OnPlaceArgs<'_>) -> BlockStateId {
-        let axis = kinetics::blocks::preferred_axis(args.world, args.position)
-            .unwrap_or_else(|| args.direction.opposite().to_axis());
-        set_props(
-            args.block,
-            args.block.default_state.id,
-            &[("axis", axis_name(axis))],
-        )
+        kinetics::blocks::shaft_on(&args)
     }
 
     fn placed(&self, args: PlacedArgs<'_>) {
@@ -228,6 +222,7 @@ pub struct GrindstoneDrainBlockEntity {
     tank: Arc<FluidTank>,
     inventory: SlotBuffer,
     processing: Mutex<ProcessingState>,
+    processed_item: Mutex<ItemStack>,
     changed: AtomicBool,
 }
 
@@ -240,6 +235,7 @@ impl GrindstoneDrainBlockEntity {
             tank: Arc::new(FluidTank::new(DRAIN_FLUID_CAPACITY)),
             inventory: SlotBuffer::new(DRAIN_SLOTS),
             processing: Mutex::new(ProcessingState::default()),
+            processed_item: Mutex::new(ItemStack::EMPTY.clone()),
             changed: AtomicBool::new(false),
         }
     }
@@ -264,7 +260,10 @@ impl GrindstoneDrainBlockEntity {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             proc.remaining_time = inv_nbt.get_float("ProcessingTime").unwrap_or(-1.0);
-            proc.recipe_duration = inv_nbt.get_float("RecipeDuration").unwrap_or(0.0);
+            proc.recipe_duration = inv_nbt
+                .get_float("RecipeTime")
+                .or_else(|| inv_nbt.get_float("RecipeDuration"))
+                .unwrap_or(0.0);
             proc.applied_recipe = inv_nbt.get_bool("AppliedRecipe").unwrap_or(false);
         }
         be
@@ -561,7 +560,19 @@ impl BlockEntity for GrindstoneDrainBlockEntity {
             }
         }
         if should_apply {
+            let input = self.inventory.stack_in_slot(0);
+            if !input.is_empty() {
+                *self
+                    .processed_item
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = input;
+            }
             self.apply_recipe();
+            world.play_sound(
+                Sound::BlockGrindstoneUse,
+                SoundCategory::Blocks,
+                &self.position.to_centered_f64(),
+            );
             self.sync(world);
         }
         if should_export {
@@ -645,7 +656,7 @@ impl BlockEntity for GrindstoneDrainBlockEntity {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         inv.put_float("ProcessingTime", proc.remaining_time);
-        inv.put_float("RecipeDuration", proc.recipe_duration);
+        inv.put_float("RecipeTime", proc.recipe_duration);
         inv.put_bool("AppliedRecipe", proc.applied_recipe);
         nbt.put_compound("Inventory", inv);
     }
@@ -657,6 +668,16 @@ impl BlockEntity for GrindstoneDrainBlockEntity {
     fn chunk_data_nbt(&self) -> Option<NbtCompound> {
         let mut nbt = NbtCompound::new();
         self.write_nbt(&mut nbt);
+        let processed = std::mem::replace(
+            &mut *self
+                .processed_item
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+            ItemStack::EMPTY.clone(),
+        );
+        if !processed.is_empty() {
+            nbt.put_compound("ProcessedItem", inventory::write_stack(&processed));
+        }
         Some(nbt)
     }
 
@@ -721,8 +742,42 @@ impl BlockMetadata for GrindstoneDrainBlock {
 }
 
 impl BlockBehaviour for GrindstoneDrainBlock {
+    /// `GrindstoneDrainBlock.getPreferredHorizontalFacing`: prefers adjacent
+    /// horizontal kinetic shafts, then adjacent fluid pipes (opposite), then
+    /// opposite of the player's horizontal facing.
     fn on_place(&self, args: OnPlaceArgs<'_>) -> BlockStateId {
-        let facing = horizontal_facing(args.player).opposite();
+        let preferred = if args.player.get_entity().is_sneaking() {
+            None
+        } else {
+            kinetics::blocks::preferred_horizontal_facing(args.world, args.position).or_else(|| {
+                let mut pipe_side: Option<BlockDirection> = None;
+                for dir in [
+                    BlockDirection::North,
+                    BlockDirection::East,
+                    BlockDirection::South,
+                    BlockDirection::West,
+                ] {
+                    let adj = args.position.offset(dir.to_offset());
+                    let name = args.world.get_block(&adj).name;
+                    if matches!(
+                        name,
+                        "create:fluid_pipe"
+                            | "create:encased_fluid_pipe"
+                            | "create:glass_fluid_pipe"
+                            | "create:mechanical_pump"
+                            | "create:smart_fluid_pipe"
+                            | "create:fluid_valve"
+                    ) {
+                        if pipe_side.is_some_and(|prev| prev.to_axis() != dir.to_axis()) {
+                            return None;
+                        }
+                        pipe_side = Some(dir);
+                    }
+                }
+                pipe_side.map(|d| d.opposite())
+            })
+        };
+        let facing = preferred.unwrap_or_else(|| horizontal_facing(args.player).opposite());
         set_props(
             args.block,
             args.block.default_state.id,

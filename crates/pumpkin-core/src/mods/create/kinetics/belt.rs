@@ -311,13 +311,13 @@ pub fn as_belt(entity: &Arc<dyn BlockEntity>) -> Option<&BeltBlockEntity> {
 /// One stack on a belt: `TransportedItemStack`. A depot holds one too.
 #[derive(Clone)]
 pub struct TransportedItemStack {
-    pub(in crate::mods::create) stack: ItemStack,
+    pub(in crate::mods) stack: ItemStack,
     pub(in crate::mods::create) belt_position: f32,
     pub(in crate::mods::create) side_offset: f32,
     pub(in crate::mods::create) angle: i32,
     inserted_at: i32,
     pub(in crate::mods::create) inserted_from: BlockDirection,
-    pub(in crate::mods::create) locked: bool,
+    pub(in crate::mods) locked: bool,
     locked_externally: bool,
     pub(in crate::mods::create) prev_belt_position: f32,
     pub(in crate::mods::create) prev_side_offset: f32,
@@ -362,7 +362,7 @@ impl TransportedItemStack {
 
     /// `TransportedItemStack.getSimilar`, as a processor hands a result on:
     /// the same place on the belt, locked, upright where the item says so.
-    pub(in crate::mods::create) fn similar(&self, stack: ItemStack) -> Self {
+    pub(in crate::mods) fn similar(&self, stack: ItemStack) -> Self {
         let mut copy = self.clone();
         copy.stack = stack;
         copy.locked = true;
@@ -2534,6 +2534,10 @@ pub fn direct_input_at(world: &Arc<World>, position: &BlockPos) -> Option<Arc<dy
             )
             .map(|gd| gd as Arc<dyn BlockEntity>)
         })
+        .or_else(|| {
+            crate::mods::create_enchantment_industry::blaze::classic_enchanter_at(world, position)
+                .map(|enc| enc as Arc<dyn BlockEntity>)
+        })
 }
 
 /// `canInsertFromSide` of the input at `entity`.
@@ -2581,6 +2585,12 @@ pub fn can_insert_from_side(
     ) {
         return gd.can_accept_item();
     }
+    if let Some(enc) = entity
+        .as_any()
+        .downcast_ref::<crate::mods::create_enchantment_industry::blaze::ClassicBlazeEnchanterBlockEntity>(
+    ) {
+        return enc.can_accept_item();
+    }
     let Some(belt) = as_belt(entity) else {
         return false;
     };
@@ -2604,6 +2614,12 @@ pub(in crate::mods::create) fn is_occupied(
         .downcast_ref::<crate::mods::create_enchantment_industry::grindstone::GrindstoneDrainBlockEntity>(
     ) {
         return !gd.can_accept_item();
+    }
+    if let Some(enc) = entity
+        .as_any()
+        .downcast_ref::<crate::mods::create_enchantment_industry::blaze::ClassicBlazeEnchanterBlockEntity>(
+    ) {
+        return !enc.can_accept_item();
     }
     if let Some(belt) = as_belt(entity) {
         return belt.is_segment_occupied(world, side);
@@ -2661,6 +2677,12 @@ fn handle_insertion(
     ) {
         return gd.insert_direct(world, &transported.stack, simulate);
     }
+    if let Some(enc) = entity
+        .as_any()
+        .downcast_ref::<crate::mods::create_enchantment_industry::blaze::ClassicBlazeEnchanterBlockEntity>(
+    ) {
+        return enc.insert_direct(world, &transported.stack, simulate);
+    }
     match as_belt(entity) {
         Some(belt) => belt.try_inserting_from_side(world, transported, side, simulate),
         None => transported.stack.clone(),
@@ -2669,7 +2691,7 @@ fn handle_insertion(
 
 /// `DirectBeltInputBehaviour.handleInsertion` of the input at `entity` for
 /// a stack, with optional simulation.
-pub(in crate::mods::create) fn handle_insertion_stack(
+pub(in crate::mods) fn handle_insertion_stack(
     entity: &Arc<dyn BlockEntity>,
     world: &Arc<World>,
     stack: &ItemStack,

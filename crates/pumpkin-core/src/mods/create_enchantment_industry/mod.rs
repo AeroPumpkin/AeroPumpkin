@@ -18,11 +18,15 @@ use pumpkin_data::data_component_impl::{EnchantmentsImpl, RepairCostImpl, Stored
 use pumpkin_data::item::Item;
 use pumpkin_data::item_stack::ItemStack;
 use pumpkin_data::sound::{Sound, SoundCategory};
+use pumpkin_data::{Block, BlockDirection};
 use pumpkin_nbt::compound::NbtCompound;
+use pumpkin_util::GameMode;
 use pumpkin_util::math::position::BlockPos;
 use pumpkin_util::math::vector3::Vector3;
+use pumpkin_world::world::BlockFlags;
 
 use crate::block::entities::BlockEntity;
+use crate::block::registry::BlockActionResult;
 use crate::entity::EntityBase;
 use crate::entity::experience_orb::ExperienceOrbEntity;
 use crate::entity::player::Player;
@@ -48,6 +52,7 @@ pub const EXPERIENCE_LANTERN: &str = "create_enchantment_industry:experience_lan
 
 /// Item identifiers.
 pub const SUPER_EXPERIENCE_NUGGET: &str = "create_enchantment_industry:super_experience_nugget";
+pub const SUPER_EXPERIENCE_BLOCK: &str = "create_enchantment_industry:super_experience_block";
 pub const ENCHANTING_TEMPLATE: &str = "create_enchantment_industry:enchanting_template";
 pub const SUPER_ENCHANTING_TEMPLATE: &str = "create_enchantment_industry:super_enchanting_template";
 pub const EXPERIENCE_CAKE: &str = "create_enchantment_industry:experience_cake";
@@ -133,7 +138,7 @@ pub fn is_template(stack: &ItemStack) -> bool {
 
 #[must_use]
 pub fn is_stored_enchantment_holder(stack: &ItemStack) -> bool {
-    stack.item.registry_key == "minecraft:enchanted_book" || is_template(stack)
+    stack.item.id == Item::ENCHANTED_BOOK.id || is_template(stack)
 }
 
 /// Reads either `stored_enchantments` (for books/templates) or `enchantments`.
@@ -170,6 +175,33 @@ pub fn enchantment_xp_cost(ench: &'static Enchantment, level: i32) -> i32 {
     (ench.min_cost.base + ench.min_cost.per_level_above_first * (level - 1).max(0)).max(1)
 }
 
+#[must_use]
+pub fn enchantment_max_cost(ench: &'static Enchantment, level: i32) -> i32 {
+    (ench.max_cost.base + ench.max_cost.per_level_above_first * (level - 1).max(0)).max(1)
+}
+
+/// `CEIEnchantmentHelper.getEnchantmentCost(holder, level)`: recursive sum of
+/// `xp_for_next_level(min_cost(i))` for `i = 1..=level`.
+#[must_use]
+pub fn cei_enchantment_cost(ench: &'static Enchantment, level: i32) -> i32 {
+    let mut total = 0i32;
+    for lvl in 1..=level.max(1) {
+        total = total.saturating_add(xp_for_next_level(enchantment_xp_cost(ench, lvl)));
+    }
+    total.max(1)
+}
+
+/// `CEIEnchantmentHelper.levelExtension`: +1 for most enchantments, 0 for
+/// Mending and Infinity (`data_maps/enchantment/super_enchanting/custom_level_extension.json`).
+#[must_use]
+pub fn super_level_extension(ench: &'static Enchantment) -> i32 {
+    if matches!(ench.name, "minecraft:mending" | "minecraft:infinity") {
+        0
+    } else {
+        1
+    }
+}
+
 /// `GrindstoneHelper.getExperienceFromItem`: total min-cost XP of non-curse enchantments.
 #[must_use]
 pub fn item_disenchant_xp(stack: &ItemStack) -> i32 {
@@ -199,7 +231,7 @@ pub fn disenchant_item(stack: &ItemStack) -> Option<(ItemStack, i32)> {
     if xp == 0 {
         return None;
     }
-    let mut out = if stack.item.registry_key == "minecraft:enchanted_book" && kept.is_empty() {
+    let mut out = if stack.item.id == Item::ENCHANTED_BOOK.id && kept.is_empty() {
         ItemStack::new(1, &Item::BOOK)
     } else {
         let mut copy = stack.copy_with_count(1);
@@ -242,7 +274,7 @@ impl ItemBehaviour for SuperExperienceNuggetItem {
         held.decrement_unless_creative(player.gamemode.load(), amount);
         player.inventory().set_held_item(held);
 
-        let xp = u32::from(amount) * 27;
+        let xp = u32::from(amount) * 3;
         let pos = player
             .get_entity()
             .pos
@@ -254,6 +286,66 @@ impl ItemBehaviour for SuperExperienceNuggetItem {
             SoundCategory::Players,
             &pos,
         );
+    }
+
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+}
+
+/// `create_enchantment_industry:experience_bucket`: places `create_enchantment_industry:experience`.
+pub struct ExperienceBucketItem;
+
+impl ItemMetadata for ExperienceBucketItem {
+    fn ids() -> Box<[u16]> {
+        crate::mods::ported_items(MOD_ID, &[EXPERIENCE_BUCKET])
+    }
+}
+
+impl ItemBehaviour for ExperienceBucketItem {
+    fn use_on_block(
+        &self,
+        item: &mut ItemStack,
+        player: &Player,
+        location: BlockPos,
+        face: BlockDirection,
+        _cursor_pos: Vector3<f32>,
+        _block: &Block,
+        _server: &crate::server::Server,
+    ) -> BlockActionResult {
+        let world = player.world();
+        if !player.may_build() {
+            return BlockActionResult::Pass;
+        }
+        let target = if world.get_block_state(&location).replaceable() {
+            location
+        } else {
+            location.offset(face.to_offset())
+        };
+        if !world.get_block_state(&target).replaceable()
+            || world.is_in_spawn_protection(player, &target)
+        {
+            return BlockActionResult::Pass;
+        }
+        let Some(fluid_block) = Block::from_registry_key(EXPERIENCE_FLUID) else {
+            return BlockActionResult::Pass;
+        };
+        world.set_block_state(
+            &target,
+            fluid_block.default_state.id,
+            BlockFlags::NOTIFY_ALL,
+        );
+        world.play_sound_fine(
+            Sound::ItemBucketEmpty,
+            SoundCategory::Blocks,
+            &target.to_centered_f64(),
+            1.0,
+            1.0,
+        );
+        if player.gamemode.load() != GameMode::Creative {
+            *item = ItemStack::new(1, &Item::BUCKET);
+        }
+        BlockActionResult::SuccessServer
     }
 
     fn as_any(&self) -> &dyn std::any::Any {
@@ -278,6 +370,7 @@ pub fn register_blocks(blocks: &mut crate::block::registry::BlockRegistry) {
 
 pub fn register_items(items: &mut crate::item::registry::ItemRegistry) {
     items.register(SuperExperienceNuggetItem);
+    items.register(ExperienceBucketItem);
     items.register(grindstone::MechanicalGrindStoneItem);
 }
 

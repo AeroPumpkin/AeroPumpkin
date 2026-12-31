@@ -5,6 +5,8 @@ use std::any::Any;
 use std::sync::atomic::{AtomicI32, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 
+use pumpkin_data::block_properties::Axis;
+use pumpkin_data::item_stack::ItemStack;
 use pumpkin_data::sound::{Sound, SoundCategory};
 use pumpkin_data::{BlockDirection, BlockId, BlockState, BlockStateId, mods};
 use pumpkin_nbt::compound::NbtCompound;
@@ -21,19 +23,22 @@ use super::{
 use crate::block::entities::BlockEntity;
 use crate::block::registry::BlockActionResult;
 use crate::block::{
-    BlockBehaviour, BlockMetadata, NormalUseArgs, OnPlaceArgs, PathComputationType,
-    SetValueSettingsArgs, UseWithItemArgs,
+    BlockBehaviour, BlockMetadata, CanPlaceAtArgs, NormalUseArgs, OnPlaceArgs, OnShortInteractArgs,
+    PathComputationType, SetValueSettingsArgs, UseWithItemArgs,
 };
 use crate::entity::EntityBase;
 use crate::entity::experience_orb::ExperienceOrbEntity;
 use crate::mods::create::decoration::{bool_str, set_props};
 use crate::mods::create::fluids::{self, FluidHandler, FluidStack, FluidTank};
+use crate::mods::create::logistics::{filter, inventory};
 use crate::mods::create::value_settings::feedback_sound;
 use crate::mods::create::wrench;
+use crate::mods::glue::play_named_sound;
 use crate::mods::simulated::directional_axis::{direction_name, facing};
 use crate::world::World;
 
 const HATCH_POINTS_PER_SCROLL: i32 = 10;
+const HATCH_MAX_SCROLL: i32 = 100;
 const LANTERN_CAPACITY: i32 = 1000;
 const LANTERN_DRAIN_RATE: i32 = 50;
 const LANTERN_PULL_RADIUS: f64 = 10.0;
@@ -46,14 +51,16 @@ const LANTERN_PULL_FORCE: f64 = 0.075;
 pub struct ExperienceHatchBlockEntity {
     position: BlockPos,
     scroll: AtomicI32,
+    filter: Mutex<ItemStack>,
 }
 
 impl ExperienceHatchBlockEntity {
     #[must_use]
-    pub const fn new(position: BlockPos) -> Self {
+    pub fn new(position: BlockPos) -> Self {
         Self {
             position,
             scroll: AtomicI32::new(0),
+            filter: Mutex::new(ItemStack::EMPTY.clone()),
         }
     }
 
@@ -61,9 +68,17 @@ impl ExperienceHatchBlockEntity {
     pub fn read(nbt: &NbtCompound, position: BlockPos) -> Self {
         let be = Self::new(position);
         be.scroll.store(
-            nbt.get_int("Scroll").unwrap_or(0).clamp(0, 100),
+            nbt.get_int("Scroll")
+                .unwrap_or(0)
+                .clamp(0, HATCH_MAX_SCROLL),
             Ordering::Relaxed,
         );
+        if let Some(filter_nbt) = nbt.get_compound("Filter") {
+            *be.filter
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                inventory::read_stack(filter_nbt);
+        }
         be
     }
 
@@ -83,6 +98,11 @@ impl BlockEntity for ExperienceHatchBlockEntity {
     }
 
     fn write_nbt(&self, nbt: &mut NbtCompound) {
+        let filter = self
+            .filter
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        nbt.put_compound("Filter", inventory::write_stack(&filter));
         nbt.put_int("Scroll", self.scroll());
     }
 
@@ -110,9 +130,16 @@ impl BlockMetadata for ExperienceHatchBlock {
 }
 
 impl BlockBehaviour for ExperienceHatchBlock {
+    /// `ExperienceHatchBlock.getStateForPlacement`: rejects vertical faces.
+    fn can_place_at(&self, args: CanPlaceAtArgs<'_>) -> bool {
+        !args
+            .direction
+            .is_some_and(|dir| dir.opposite().to_axis() == Axis::Y)
+    }
+
     fn on_place(&self, args: OnPlaceArgs<'_>) -> BlockStateId {
         let clicked = args.direction.opposite();
-        let facing_dir = if clicked.to_axis() == pumpkin_data::block_properties::Axis::Y {
+        let facing_dir = if clicked.to_axis() == Axis::Y {
             BlockDirection::North
         } else {
             clicked.opposite()
@@ -132,6 +159,63 @@ impl BlockBehaviour for ExperienceHatchBlock {
             return wrench::use_on(&args);
         }
         BlockActionResult::PassToDefaultBlockAction
+    }
+
+    /// `ExperienceHatchBehaviour.setFilter`: allows clearing or setting an
+    /// experience fluid container filter on the hatch's value box.
+    fn on_short_interact(&self, args: OnShortInteractArgs<'_>) -> BlockActionResult {
+        let Some(be) = args.world.get_block_entity(args.position) else {
+            return BlockActionResult::Pass;
+        };
+        let Some(hatch) = be.as_any().downcast_ref::<ExperienceHatchBlockEntity>() else {
+            return BlockActionResult::Pass;
+        };
+        let held = args.player.inventory().get_stack_in_hand(args.hand);
+        if !filter::can_short_interact(&held) {
+            return BlockActionResult::Pass;
+        }
+        if held.is_empty() {
+            *hatch
+                .filter
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = ItemStack::EMPTY.clone();
+            args.world.update_block_entity(&be);
+            args.world.play_sound_fine(
+                Sound::EntityItemFrameRemoveItem,
+                SoundCategory::Blocks,
+                &args.position.to_centered_f64(),
+                0.25,
+                0.1,
+            );
+            return BlockActionResult::Success;
+        }
+        let valid = fluids::fluid_from_item(&held)
+            .is_some_and(|(fluid, _)| fluid.matches_id(EXPERIENCE_FLUID));
+        if !valid {
+            play_named_sound(
+                args.world,
+                "create:deny",
+                SoundCategory::Blocks,
+                &args.position.to_centered_f64(),
+                1.0,
+                1.0,
+                None,
+            );
+            return BlockActionResult::Success;
+        }
+        *hatch
+            .filter
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = held.copy_with_count(1);
+        args.world.update_block_entity(&be);
+        args.world.play_sound_fine(
+            Sound::EntityItemFrameAddItem,
+            SoundCategory::Blocks,
+            &args.position.to_centered_f64(),
+            0.25,
+            0.1,
+        );
+        BlockActionResult::Success
     }
 
     fn normal_use(&self, args: NormalUseArgs<'_>) -> BlockActionResult {
@@ -194,9 +278,10 @@ impl BlockBehaviour for ExperienceHatchBlock {
         if let Some(be) = args.world.get_block_entity(args.position)
             && let Some(hatch) = be.as_any().downcast_ref::<ExperienceHatchBlockEntity>()
         {
-            hatch
-                .scroll
-                .store(args.settings.value.clamp(0, 1000), Ordering::Relaxed);
+            hatch.scroll.store(
+                args.settings.value.clamp(0, HATCH_MAX_SCROLL),
+                Ordering::Relaxed,
+            );
             args.world.update_block_entity(&be);
             feedback_sound(args.world, args.position);
         }
@@ -278,7 +363,6 @@ fn sync_lantern(world: &Arc<World>, pos: &BlockPos, tank: &FluidTank) {
 pub struct ExperienceLanternBlockEntity {
     position: BlockPos,
     tank: Arc<FluidTank>,
-    range: Mutex<i32>,
     tick_counter: AtomicU32,
 }
 
@@ -288,7 +372,6 @@ impl ExperienceLanternBlockEntity {
         Self {
             position,
             tank: Arc::new(FluidTank::new(LANTERN_CAPACITY)),
-            range: Mutex::new(0),
             tick_counter: AtomicU32::new(0),
         }
     }
@@ -300,11 +383,6 @@ impl ExperienceLanternBlockEntity {
             fluids::read_tank_list(nbt, "Tanks", std::slice::from_ref(be.tank.as_ref()));
         } else if let Some(tank_nbt) = nbt.get_compound("TankContent") {
             be.tank.read_nbt(tank_nbt);
-        }
-        if let Some(r) = nbt.get_int("ScrollValue") {
-            *be.range
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner) = r.clamp(0, 16);
         }
         be
     }
@@ -318,59 +396,49 @@ impl ExperienceLanternBlockEntity {
         })
     }
 
+    /// `ExperienceLanternBlockEntity.drainExp`: drains non-spectator players
+    /// and XP orbs intersecting `effectiveAABB = AABB(pos).inflate(0.5)`.
     fn drain_nearby(&self, world: &Arc<World>) {
-        let center = self.position.to_centered_f64();
-        let range = *self
-            .range
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let effective_box = BoundingBox::from_block(&self.position).expand(0.5, 0.5, 0.5);
         let mut changed = false;
 
-        // 1. Drain XP from players within configured range.
-        if range > 0 {
-            let r = f64::from(range);
-            let area = BoundingBox::new(
-                Vector3::new(center.x - r, center.y - r, center.z - r),
-                Vector3::new(center.x + r, center.y + r, center.z + r),
-            );
-            let players: Vec<_> = world
-                .players
-                .load()
-                .iter()
-                .filter(|p| {
-                    p.gamemode.load() != GameMode::Spectator
-                        && !p.get_entity().is_removed()
-                        && area.intersects(&p.get_entity().bounding_box.load())
-                })
-                .cloned()
-                .collect();
-            let mut requested = 0i64;
-            for p in &players {
-                requested += i64::from(LANTERN_DRAIN_RATE.min(player_total_xp(p)));
-            }
-            if requested > 0 {
-                let amount = requested.min(i64::from(i32::MAX)) as i32;
-                let mut remaining = self
-                    .tank
-                    .fill(&FluidStack::new(EXPERIENCE_FLUID, amount), false);
-                if remaining > 0 {
-                    changed = true;
-                    for p in &players {
-                        if remaining == 0 {
-                            break;
-                        }
-                        let take = LANTERN_DRAIN_RATE.min(remaining).min(player_total_xp(p));
-                        if take > 0 {
-                            adjust_player_xp(p, -take);
-                            remaining -= take;
-                        }
+        // 1. Drain XP from players touching the lantern's effective AABB.
+        let players: Vec<_> = world
+            .players
+            .load()
+            .iter()
+            .filter(|p| {
+                p.gamemode.load() != GameMode::Spectator
+                    && !p.get_entity().is_removed()
+                    && effective_box.intersects(&p.get_entity().bounding_box.load())
+            })
+            .cloned()
+            .collect();
+        let mut requested = 0i64;
+        for p in &players {
+            requested += i64::from(LANTERN_DRAIN_RATE.min(player_total_xp(p)));
+        }
+        if requested > 0 {
+            let amount = requested.min(i64::from(i32::MAX)) as i32;
+            let mut remaining = self
+                .tank
+                .fill(&FluidStack::new(EXPERIENCE_FLUID, amount), false);
+            if remaining > 0 {
+                changed = true;
+                for p in &players {
+                    if remaining == 0 {
+                        break;
+                    }
+                    let take = LANTERN_DRAIN_RATE.min(remaining).min(player_total_xp(p));
+                    if take > 0 {
+                        adjust_player_xp(p, -take);
+                        remaining -= take;
                     }
                 }
             }
         }
 
-        // 2. Absorb nearby XP orbs inside the lantern's 0.5-inflated AABB.
-        let absorb_box = BoundingBox::from_block(&self.position).expand(0.5, 0.5, 0.5);
+        // 2. Absorb nearby XP orbs inside the lantern's effective AABB.
         for entity in world.entities.load().iter() {
             if entity.get_entity().is_removed() {
                 continue;
@@ -378,7 +446,7 @@ impl ExperienceLanternBlockEntity {
             let Some(orb) = entity.cast_any().downcast_ref::<ExperienceOrbEntity>() else {
                 continue;
             };
-            if !absorb_box.intersects(&entity.get_entity().bounding_box.load()) {
+            if !effective_box.intersects(&entity.get_entity().bounding_box.load()) {
                 continue;
             }
             let val = orb.amount.load(Ordering::Relaxed) as i32;
@@ -407,11 +475,13 @@ impl ExperienceLanternBlockEntity {
 
     fn pull_orbs(&self, world: &Arc<World>) {
         let center = self.position.to_centered_f64();
-        let pull_box = BoundingBox::from_block(&self.position).expand(
-            LANTERN_PULL_RADIUS,
-            LANTERN_PULL_RADIUS,
-            LANTERN_PULL_RADIUS,
-        );
+        let pull_box = BoundingBox::from_block(&self.position)
+            .expand(0.5, 0.5, 0.5)
+            .expand(
+                LANTERN_PULL_RADIUS,
+                LANTERN_PULL_RADIUS,
+                LANTERN_PULL_RADIUS,
+            );
         for entity in world.entities.load().iter() {
             if entity.get_entity().is_removed() {
                 continue;
@@ -460,13 +530,6 @@ impl BlockEntity for ExperienceLanternBlockEntity {
 
     fn write_nbt(&self, nbt: &mut NbtCompound) {
         fluids::write_tank_list(nbt, "Tanks", std::slice::from_ref(self.tank.as_ref()));
-        nbt.put_int(
-            "ScrollValue",
-            *self
-                .range
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner),
-        );
     }
 
     fn from_nbt(nbt: &NbtCompound, position: BlockPos) -> Self {
@@ -500,23 +563,6 @@ impl BlockBehaviour for ExperienceLanternBlock {
             args.block.default_state.id,
             &[("facing", direction_name(face)), ("light", "0")],
         )
-    }
-
-    fn set_value_settings(&self, args: SetValueSettingsArgs<'_>) {
-        if args.behaviour != 0 {
-            return;
-        }
-        if let Some(be) = args.world.get_block_entity(args.position)
-            && let Some(lantern) = be.as_any().downcast_ref::<ExperienceLanternBlockEntity>()
-        {
-            *lantern
-                .range
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner) =
-                args.settings.value.clamp(1, 1000);
-            args.world.update_block_entity(&be);
-            feedback_sound(args.world, args.position);
-        }
     }
 
     fn use_with_item(&self, args: UseWithItemArgs<'_>) -> BlockActionResult {
