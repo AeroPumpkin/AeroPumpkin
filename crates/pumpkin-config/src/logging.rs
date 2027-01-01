@@ -24,6 +24,9 @@ pub struct LoggingConfig {
     pub timestamp_format: String,
     /// Path to the log file.
     pub file: String,
+    /// Replace simple console logging with an interactive terminal dashboard (TUI).
+    /// Automatically falls back to simple logging when stdin/stdout is not a TTY.
+    pub tui: bool,
 }
 
 impl Default for LoggingConfig {
@@ -38,6 +41,7 @@ impl Default for LoggingConfig {
             timestamp: true,
             timestamp_format: "[hour]:[minute]:[second]".to_string(),
             file: "latest.log".to_string(),
+            tui: false,
         }
     }
 }

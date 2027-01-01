@@ -27,7 +27,7 @@ use pumpkin_world::world_info::WorldInfoError;
 use rustyline::Editor;
 use rustyline::history::FileHistory;
 use rustyline::{Config, error::ReadlineError};
-use std::io::{ErrorKind, IsTerminal, stdin};
+use std::io::{ErrorKind, IsTerminal, stdin, stdout};
 use std::process::exit;
 use std::str::FromStr;
 use std::sync::LazyLock;
@@ -58,6 +58,7 @@ pub mod net;
 pub mod plugin;
 pub mod server;
 pub mod telemetry;
+pub mod tui;
 pub mod world;
 
 pub struct LoggingConfig {
@@ -109,6 +110,32 @@ pub fn init_logger(advanced_config: &AdvancedConfiguration) {
                 }
             }
         };
+
+        let logging_config = LoggingConfig {
+            color: advanced_config.logging.color,
+            threads: advanced_config.logging.threads,
+            thread_ids: advanced_config.logging.thread_ids,
+            target: advanced_config.logging.target,
+            timestamp: advanced_config.logging.timestamp,
+        };
+
+        let tui_requested = advanced_config.logging.tui;
+        let is_tty = stdin().is_terminal() && stdout().is_terminal();
+
+        if tui_requested
+            && is_tty
+            && let Some(tui_layer) = tui::start(advanced_config)
+        {
+            let registry = tracing_subscriber::registry()
+                .with(env_filter)
+                .with(tui_layer);
+            if let Some(file_logger) = file_logger {
+                registry.with(file_logger).init();
+            } else {
+                registry.init();
+            }
+            return (ReadlineLogWrapper::new(None), level, logging_config);
+        }
 
         let (logger, rl): (
             ConsoleWriter,
@@ -184,13 +211,9 @@ pub fn init_logger(advanced_config: &AdvancedConfiguration) {
             }
         }
 
-        let logging_config = LoggingConfig {
-            color: advanced_config.logging.color,
-            threads: advanced_config.logging.threads,
-            thread_ids: advanced_config.logging.thread_ids,
-            target: advanced_config.logging.target,
-            timestamp: advanced_config.logging.timestamp,
-        };
+        if tui_requested && !is_tty {
+            warn!("`logging.tui` is enabled, but stdin/stdout is not a TTY; falling back to simple logging");
+        }
 
         (ReadlineLogWrapper::new(rl), level, logging_config)
     });
@@ -215,6 +238,7 @@ pub fn stop_server() {
 pub fn stop_or_exit_server() {
     if SERVER_IS_STOPPING.load(Ordering::Acquire) {
         // Server is already stopping, so we forcefully exit.
+        tui::restore_terminal();
         exit(SERVER_EXIT_CODE.load(Ordering::Acquire));
     }
     stop_server();
@@ -273,26 +297,26 @@ impl PumpkinServer {
             // Setup the TCP server socket.
             let listener = match TcpListener::bind(address).await {
                 Ok(l) => l,
-                Err(e) => match e.kind() {
-                    ErrorKind::AddrInUse => {
-                        error!("Error: Address {address} is already in use.");
-                        error!("Make sure another instance of the server isn't already running");
-                        std::process::exit(1);
+                Err(e) => {
+                    tui::shutdown();
+                    match e.kind() {
+                        ErrorKind::AddrInUse => {
+                            error!("Error: Address {address} is already in use.");
+                            error!("Make sure another instance of the server isn't already running");
+                        }
+                        ErrorKind::PermissionDenied => {
+                            error!("Error: Permission denied when binding to {address}.");
+                            error!("You might need sudo/admin privileges to use ports below 1024");
+                        }
+                        ErrorKind::AddrNotAvailable => {
+                            error!("Error: The address {address} is not available on this machine");
+                        }
+                        _ => {
+                            error!("Failed to start TcpListener on {address}: {e}");
+                        }
                     }
-                    ErrorKind::PermissionDenied => {
-                        error!("Error: Permission denied when binding to {address}.");
-                        error!("You might need sudo/admin privileges to use ports below 1024");
-                        std::process::exit(1);
-                    }
-                    ErrorKind::AddrNotAvailable => {
-                        error!("Error: The address {address} is not available on this machine");
-                        std::process::exit(1);
-                    }
-                    _ => {
-                        error!("Failed to start TcpListener on {address}: {e}");
-                        std::process::exit(1);
-                    }
-                },
+                    std::process::exit(1);
+                }
             };
             // In the event the user puts 0 for their port, this will allow us to know what port it is running on
             let addr = listener.local_addr().unwrap_or_else(|_| {
@@ -323,6 +347,7 @@ impl PumpkinServer {
         };
 
         if let Err(err) = Ticker::spawn(server.clone()) {
+            tui::shutdown();
             error!("Failed to spawn Server-Ticker thread: {err}");
             std::process::exit(1);
         }
@@ -368,7 +393,8 @@ impl PumpkinServer {
     }
 
     pub async fn start(&self) {
-        if self.server.advanced_config.commands.use_console
+        if !tui::is_active()
+            && self.server.advanced_config.commands.use_console
             && let Some((wrapper, _, _)) = LOGGER_IMPL.wait()
         {
             if let Some(rl) = wrapper.take_readline() {

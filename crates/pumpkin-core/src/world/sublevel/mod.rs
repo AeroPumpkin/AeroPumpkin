@@ -838,6 +838,23 @@ pub struct SubLevelManager {
 /// `ServerHandleHoldingHandler`.
 const HOLDING_TICKS: i32 = 20;
 
+/// Lightweight read-only summary of one sub-level for monitoring interfaces.
+#[derive(Debug, Clone)]
+pub struct SubLevelStats {
+    pub id: u32,
+    pub position: [f64; 3],
+    pub speed: f32,
+    pub dimensions: [i32; 3],
+    pub chunks: usize,
+    pub tracking_players: usize,
+    pub riders: usize,
+    pub carried_entities: usize,
+    pub ready: bool,
+    pub locked: bool,
+    pub disassembling: bool,
+    pub forceloaded: bool,
+}
+
 /// A handle one or more players hold.
 pub struct HeldHandle {
     /// Where the handle is parked, in the world or in a sub-level's plot.
@@ -1862,6 +1879,58 @@ impl SubLevelManager {
 
     pub const fn is_empty(&self) -> bool {
         self.levels.is_empty()
+    }
+
+    /// Returns the sub-level id a player is currently standing on, if any.
+    #[must_use]
+    pub fn rider_sublevel(&self, player: &Uuid) -> Option<u32> {
+        self.riders.get(player).copied()
+    }
+
+    /// Collects a lightweight read-only snapshot of all sub-levels for diagnostics/TUI.
+    #[must_use]
+    pub fn stats(&self) -> Vec<SubLevelStats> {
+        let mut speeds: FxHashMap<u32, f32> = FxHashMap::default();
+        for body in self.physics.snapshots() {
+            let v = body.linear_velocity;
+            speeds.insert(body.id, (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt());
+        }
+
+        let mut riders_by_level: FxHashMap<u32, usize> = FxHashMap::default();
+        for &id in self.riders.values() {
+            *riders_by_level.entry(id).or_default() += 1;
+        }
+
+        let mut carried_by_level: FxHashMap<u32, usize> = FxHashMap::default();
+        for &id in self.carried_entities.values() {
+            *carried_by_level.entry(id).or_default() += 1;
+        }
+
+        let mut out = Vec::with_capacity(self.levels.len());
+        for level in &self.levels {
+            let b = level.bounds;
+            let dimensions = if b[0] <= b[3] && b[1] <= b[4] && b[2] <= b[5] {
+                [b[3] - b[0] + 1, b[4] - b[1] + 1, b[5] - b[2] + 1]
+            } else {
+                [0, 0, 0]
+            };
+            out.push(SubLevelStats {
+                id: level.id,
+                position: level.last_pose.position,
+                speed: speeds.get(&level.id).copied().unwrap_or(0.0),
+                dimensions,
+                chunks: level.chunks.len(),
+                tracking_players: level.tracking.len(),
+                riders: riders_by_level.get(&level.id).copied().unwrap_or(0),
+                carried_entities: carried_by_level.get(&level.id).copied().unwrap_or(0),
+                ready: level.ready,
+                locked: self.physics.is_locked(level.id),
+                disassembling: level.disassembling.is_some(),
+                forceloaded: level.forceloaded,
+            });
+        }
+        out.sort_unstable_by_key(|s| s.id);
+        out
     }
 
     pub fn take_dirty(&mut self) -> Vec<u32> {

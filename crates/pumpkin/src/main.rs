@@ -9,7 +9,7 @@ compile_error!("Compiling for WASI targets is not supported!");
 use pumpkin_data::packet::CURRENT_MC_VERSION;
 use std::{
     backtrace::{Backtrace, BacktraceStatus},
-    io::{self},
+    io::{self, Write},
     panic::PanicHookInfo,
     process::exit,
     sync::{OnceLock, atomic::Ordering},
@@ -67,9 +67,29 @@ async fn main() {
     console_subscriber::init();
     let time = Instant::now();
 
+    let mut tui_override: Option<bool> = None;
+    for arg in std::env::args().skip(1) {
+        match arg.as_str() {
+            "--tui" => tui_override = Some(true),
+            "--no-tui" => tui_override = Some(false),
+            "-h" | "--help" => {
+                let mut out = io::stdout().lock();
+                let _ = writeln!(
+                    out,
+                    "AeroPumpkin {CARGO_PKG_VERSION}\n\nUsage: aeropumpkin [OPTIONS]\n\nOptions:\n  --tui       Enable interactive terminal dashboard (overrides logging.tui)\n  --no-tui    Disable interactive terminal dashboard (overrides logging.tui)\n  -h, --help  Show this help message"
+                );
+                exit(0);
+            }
+            _ => {}
+        }
+    }
+
     let exec_dir = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
 
-    let config = PumpkinConfig::load(&exec_dir);
+    let mut config = PumpkinConfig::load(&exec_dir);
+    if let Some(tui) = tui_override {
+        config.advanced.logging.tui = tui;
+    }
 
     let vanilla_data = VanillaData::load();
 
@@ -131,9 +151,11 @@ async fn main() {
     )
     .await
     .unwrap_or_else(|error| {
+        pumpkin_core::tui::shutdown();
         tracing::error!("Failed to initialize world storage: {error}");
         exit(1);
     });
+    pumpkin_core::tui::attach_server(pumpkin_server.server.clone());
     let mut mod_wasm_runtime = WasmModRuntime::new(mod_task_scheduler);
     mod_wasm_runtime.load_all(&pumpkin_server.server).await;
     let plugin_wait_time = pumpkin_server.init_plugins().await;
@@ -167,6 +189,12 @@ async fn main() {
             .color_named(NamedColor::Red)
             .to_pretty_console()
     );
+
+    let tui_was_active = pumpkin_core::tui::is_active();
+    pumpkin_core::tui::shutdown();
+    if tui_was_active && let Some(crash_report) = CRASH_REPORT.get() {
+        crash_report.print_to_console();
+    }
 
     exit(SERVER_EXIT_CODE.load(Ordering::Acquire));
 }
@@ -208,6 +236,7 @@ fn handle_panic(panic_info: &PanicHookInfo<'_>) {
     let payload = panic_info.payload();
 
     if is_main_thread() {
+        pumpkin_core::tui::shutdown();
         // It's the first panic;
         // We cannot gracefully shut down as the main thread
         // has panicked. However, we can still generate the crash report.
