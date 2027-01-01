@@ -6,7 +6,7 @@
 
 **A Minecraft server written in Rust, for Java Edition 1.21.1 and the Create mod ecosystem.**
 
-A fork of [Pumpkin](https://github.com/Pumpkin-MC/Pumpkin) that stays on the version Create settled on and runs Create, Create: Aeronautics and Simulated natively on the server.
+A fork of [Pumpkin](https://github.com/Pumpkin-MC/Pumpkin) that stays on the version Create settled on and runs Create, Create: Aeronautics, Simulated, Offroad, Copycats+, Crafts & Additions, Enchantment Industry, Interiors and Design n' Decor natively on the server.
 
 [![Minecraft](https://img.shields.io/badge/Minecraft-1.21.1%20%C2%B7%20protocol%20767-62b47a)](https://minecraft.wiki/w/Java_Edition_1.21.1)
 [![Create](https://img.shields.io/badge/Create-6.0.10-e8a53a)](docs/create-blocks.md)
@@ -34,11 +34,11 @@ Everything that makes Pumpkin fast is inherited: the multi-threaded tick, async 
 
 | Vanilla 1.21.1, end to end | Create, natively on the server |
 |:--|:--|
-| Generation, lighting, liquids, redstone, survival gameplay, villagers and trades, and a protocol and save format the official server accepts. | Rotational networks, generators, contraptions, item logistics, fluids, redstone and displays, trains and sails. Every one of the 514 blocks that do something in the mod do it on the server too, two of them partly. |
+| Generation, lighting, liquids, redstone, survival gameplay, villagers and trades, and a protocol and save format the official server accepts. | Rotational networks, generators, contraptions, item logistics, fluids, redstone and displays, trains and sails. Every one of the 514 blocks that do something in the mod do it on the server too, one of them partly. |
 
-| Create: Aeronautics | Simulated |
+| Create: Aeronautics, Simulated & Offroad | Create addons, natively ported |
 |:--|:--|
-| Balloons, heaters, propellers and levitite: airships fly with real physics on the server, and players ride them. | Sub-levels, springs, sensors, the redstone magnet and docking connectors: the physics Aeronautics builds on, for your own contraptions too. |
+| Balloons, heaters, propellers, levitite, mounted potato cannons, sub-levels, springs, sensors, redstone magnets, docking connectors, ropes, boreheads and wheel mounts running with real physics on the server. | Create: Copycats+, Create Crafts & Additions (FE, wires, motors, alternators, Tesla coils), Create: Enchantment Industry (liquid XP, grindstone drains, printers, blaze enchanters/forgers), Create: Interiors, and Create: Design n' Decor — plus declarative JSON static blocks and optional per-mod WASM handlers for extra mods. |
 
 ## Status
 
@@ -63,40 +63,66 @@ Counts are the blocks of the pack's dump. What each block does is in the docs un
 
 | Mod | Blocks | Ported | Partial | Inert | Static |
 |:--|--:|--:|--:|--:|--:|
-| [Create](docs/create-blocks.md) 6.0.10 | 643 | 512 | 2 | 0 | 129 |
-| [Create: Aeronautics](docs/aeronautics-blocks.md) | 43 | 42 | 0 | 1 | 0 |
-| [Simulated](docs/simulated-blocks.md) | 95 | 93 | 0 | 2 | 0 |
+| [Create](docs/create-blocks.md) 6.0.10 | 643 | 513 | 1 | 0 | 129 |
+| [Create: Aeronautics](docs/aeronautics-blocks.md) | 43 | 43 | 0 | 0 | 0 |
+| [Simulated](docs/simulated-blocks.md) | 95 | 95 | 0 | 0 | 0 |
+| [Offroad](docs/offroad-blocks.md) | 3 | 3 | 0 | 0 | 0 |
+| [Create: Copycats+](docs/copycats-blocks.md) 3.0.11 | 46 | 44 | 0 | 0 | 2 |
+| [Create Crafts & Additions](docs/createaddition-blocks.md) 1.7.2 | 22 | 18 | 2 | 0 | 2 |
+| [Create: Enchantment Industry](docs/create-enchantment-industry-blocks.md) 2.4.2 | 10 | 9 | 0 | 0 | 1 |
+| [Create: Interiors](docs/interiors-blocks.md) | 52 | 52 | 0 | 0 | 0 |
+| [Create: Design n' Decor](docs/dndecor-blocks.md) 2.2b | 591 | 333 | 0 | 0 | 258 |
 
-*Static* means decoration with nothing to port. *Inert* means the block exists but does nothing yet.
+*Static* means decoration or internal blocks with nothing to port (or placement states handled declaratively from JSON). *Inert* means the block exists but does nothing yet.
 
 What is left:
 
 - Vanilla: mob parity (natural spawning in the End, the dragon fight) and a few command-parser edge cases
 - Create: mounted fluid storage on contraptions, stabilized sub-contraptions, automated train schedule navigation and station mail transfer; stress values are constants until the dump tool writes Create's per-block values
-- Aeronautics: the mounted potato cannon, which waits for Create's potato cannon
-- Simulated: the rope connector and rope winch, the contraption diagram, the plunger launcher and the rope coupling
-- Offroad: its three blocks and its bore head contraption
+- Simulated: the contraption diagram and plunger launcher items
+- Create Crafts & Additions: contraption-mounted transfer on the portable energy interface, and the ComputerCraft peripheral API on the digital adapter
+- Create: Dragons Plus: dye and dragon breath fluids/buckets are wired for Enchantment Industry; its 4 standalone blocks (`fluid_hatch`, `fragile_fluid_tank`, `levitite_fragile_fluid_tank`, `dragon_breath_cauldron`) are not yet ported
 
 ## Modded clients
 
-1. Dump the registries of the pack your players join with, using [`tools/pumpkin-registry-dump`](tools/pumpkin-registry-dump/README.md): a small NeoForge 1.21.1 mod, or a KubeJS script, that writes `pumpkin-registry.json` once a singleplayer world is opened. Use exactly the mods the players will have; a different pack has different ids.
-2. Copy the file next to `pumpkin.toml` and point the server at it. Every port is on unless you switch it off:
+1. Dump the registries of the pack your players join with, using [`tools/pumpkin-registry-dump`](tools/pumpkin-registry-dump/README.md): a small NeoForge 1.21.1 mod that writes one minified `<mod_id>.json` per mod into `pumpkin-mods/` once a singleplayer world is opened. Use exactly the mods the players will have; a different pack has different ids.
+2. Copy the dumped JSONs into the server's `mods/` directory (alongside optional `<mod_id>.wasm` handlers for non-native mods). Every mod whose JSON is present is enabled by default unless switched off in `configuration.toml`:
 
    ```toml
    [mods]
-   profile = "pumpkin-registry.json"
+   dir = "mods"
 
-   [mods.create]
+   [mods.mods.create]
    enabled = true
 
-   [mods.aeronautics]
+   [mods.mods.aeronautics]
    enabled = true
 
-   [mods.simulated]
+   [mods.mods.simulated]
+   enabled = true
+
+   [mods.mods.offroad]
+   enabled = true
+
+   [mods.mods.copycats]
+   enabled = true
+
+   [mods.mods.createaddition]
+   enabled = true
+
+   [mods.mods.create_enchantment_industry]
+   enabled = true
+
+   [mods.mods.interiors]
+   enabled = true
+
+   [mods.mods.dndecor]
    enabled = true
    ```
 
-3. Start the server. The `Mods:` line in the log shows how many blocks, items and entity types the profile added and which ports are on.
+   A legacy single-file dump can still be loaded by setting `profile = "pumpkin-registry.json"` under `[mods]`.
+
+3. Start the server. The `Mods:` line in the log shows how many blocks, items and entity types the mods added and which ports are on.
 4. Join with the same pack. The mods' recipes are synced for JEI and the recipe book.
 
 ## Running
@@ -108,7 +134,7 @@ There are no prebuilt binaries yet; build from source or use the Docker image.
 ```bash
 git clone https://github.com/papaIOprog/AeroPumpkin.git
 mkdir server && cd server
-cargo run --manifest-path ../AeroPumpkin/Cargo.toml --release -p pumpkin
+cargo run --manifest-path ../AeroPumpkin/Cargo.toml --release -p aeropumpkin
 ```
 
 The release profile uses fat LTO and takes a while to compile. Without `--release` the build is much faster and fine for a first look.
@@ -117,7 +143,7 @@ The release profile uses fat LTO and takes a while to compile. Without `--releas
 
 **Nix and Pterodactyl.** A `flake.nix` and a Pterodactyl egg (`egg-pumpkin.json`) are in the repository as well.
 
-The binary and crate names are still `pumpkin`. Once the log shows the "done" line, connect with a 1.21.1 client on port 25565.
+Once the log shows the "Server is now running" line, connect with a 1.21.1 client on port 25565.
 
 ## Documentation
 
@@ -126,6 +152,12 @@ The binary and crate names are still `pumpkin`. Once the log shows the "done" li
 | [Create blocks](docs/create-blocks.md) | every `create:` block and what it does on the server |
 | [Create: Aeronautics blocks](docs/aeronautics-blocks.md) | every `aeronautics:` block |
 | [Simulated blocks](docs/simulated-blocks.md) | every `simulated:` block |
+| [Offroad blocks](docs/offroad-blocks.md) | every `offroad:` block |
+| [Create: Copycats+ blocks](docs/copycats-blocks.md) | every `copycats:` block |
+| [Create Crafts & Additions blocks](docs/createaddition-blocks.md) | every `createaddition:` block |
+| [Create: Enchantment Industry blocks](docs/create-enchantment-industry-blocks.md) | every `create_enchantment_industry:` block |
+| [Create: Interiors blocks](docs/interiors-blocks.md) | every `interiors:` block |
+| [Create: Design n' Decor blocks](docs/dndecor-blocks.md) | every `dndecor:` block |
 | [Registry dump](tools/pumpkin-registry-dump/README.md) | how to profile a modded client for the server |
 | [AGENTS.md](AGENTS.md) | how the code is laid out, how to port against vanilla, and the rules for coding agents |
 
@@ -148,4 +180,4 @@ Contributions are welcome. For code contributions, read [CONTRIBUTING.md](CONTRI
 
 The illustrations in `assets/branding/` were generated with Nano Banana; the prompts are next to them.
 
-AeroPumpkin is not an official Minecraft product, nor approved by or associated with Mojang or Microsoft. Create, Create: Aeronautics and Simulated are their own teams' projects, and this server is not affiliated with them.
+AeroPumpkin is not an official Minecraft product, nor approved by or associated with Mojang or Microsoft. Create, Create: Aeronautics, Simulated, Offroad, Copycats+, Crafts & Additions, Enchantment Industry, Interiors, Design n' Decor and their dependencies are their own teams' projects, and this server is not affiliated with them.
