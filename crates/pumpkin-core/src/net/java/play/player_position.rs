@@ -10,36 +10,112 @@ impl JavaClient {
         pos.clamp(-2.0E7, 2.0E7)
     }
 
-    /// Returns whether syncing the position was needed
-    fn sync_position(
+    /// Broadcasts a player's position (and optional rotation) to tracking
+    /// viewers. Mirrors Sable's `ServerEntityMixin`: while standing on a
+    /// sub-level, Sable viewers receive plot-local coordinates (with
+    /// `actuallyInSubLevel = false`) so `RemotePlayer` locks to the moving
+    /// sub-level without falling behind.
+    fn broadcast_player_position(
         player: &Arc<Player>,
         world: &World,
         entity: &Entity,
-        pos: Vector3<f64>,
-        last_pos: Vector3<f64>,
+        world_pos: Vector3<f64>,
+        rot: Option<(u8, u8)>,
         on_ground: bool,
-    ) -> bool {
-        let delta = Vector3::new(pos.x - last_pos.x, pos.y - last_pos.y, pos.z - last_pos.z);
-        let entity_id = player.entity_id();
+    ) {
+        use crate::world::entity_tracker::{encode_pos, viewer_has_sable};
 
-        // Teleport when more than 8 blocks (-8..=7.999755859375)
-        if delta.length_squared() < 64.0 {
-            return false;
+        let entity_id = player.entity_id();
+        let plot_pos = world.player_wire_position(player.gameprofile.id, world_pos);
+        let wire_pos = plot_pos.unwrap_or(world_pos);
+        let prev_wire = entity.last_sent_pos.load();
+
+        let dx = encode_pos(wire_pos.x) - encode_pos(prev_wire.x);
+        let dy = encode_pos(wire_pos.y) - encode_pos(prev_wire.y);
+        let dz = encode_pos(wire_pos.z) - encode_pos(prev_wire.z);
+        let rel_delta = match (i16::try_from(dx), i16::try_from(dy), i16::try_from(dz)) {
+            (Ok(x), Ok(y), Ok(z)) => Some(Vector3::new(x, y, z)),
+            _ => None,
+        };
+        entity.last_sent_pos.store(wire_pos);
+
+        if plot_pos.is_some() {
+            match (rel_delta, rot) {
+                (Some(delta), Some((yaw, pitch))) => {
+                    world.send_to_tracking_players_filtered(
+                        entity,
+                        &CUpdateEntityPosRot::new(entity_id.into(), delta, yaw, pitch, on_ground),
+                        viewer_has_sable,
+                    );
+                }
+                (Some(delta), None) => {
+                    world.send_to_tracking_players_filtered(
+                        entity,
+                        &CUpdateEntityPos::new(entity_id.into(), delta, on_ground),
+                        viewer_has_sable,
+                    );
+                }
+                (None, _) => {
+                    world.send_to_tracking_players_filtered(
+                        entity,
+                        &CTeleportEntity::new(
+                            entity_id.into(),
+                            wire_pos,
+                            Vector3::new(0.0, 0.0, 0.0),
+                            entity.yaw.load(),
+                            entity.pitch.load(),
+                            &[],
+                            on_ground,
+                        ),
+                        viewer_has_sable,
+                    );
+                }
+            }
+            // Non-Sable viewers cannot decode plot coordinates; keep them in world space.
+            world.send_to_tracking_players_filtered(
+                entity,
+                &CTeleportEntity::new(
+                    entity_id.into(),
+                    world_pos,
+                    Vector3::new(0.0, 0.0, 0.0),
+                    entity.yaw.load(),
+                    entity.pitch.load(),
+                    &[],
+                    on_ground,
+                ),
+                |viewer| !viewer_has_sable(viewer),
+            );
+            return;
         }
-        // Sync position with tracking players only.
-        world.send_to_tracking_players(
-            entity,
-            &CTeleportEntity::new(
-                entity_id.into(),
-                pos,
-                Vector3::new(0.0, 0.0, 0.0),
-                entity.yaw.load(),
-                entity.pitch.load(),
-                &[],
-                on_ground,
-            ),
-        );
-        true
+
+        match (rel_delta, rot) {
+            (Some(delta), Some((yaw, pitch))) => {
+                world.send_to_tracking_players(
+                    entity,
+                    &CUpdateEntityPosRot::new(entity_id.into(), delta, yaw, pitch, on_ground),
+                );
+            }
+            (Some(delta), None) => {
+                world.send_to_tracking_players(
+                    entity,
+                    &CUpdateEntityPos::new(entity_id.into(), delta, on_ground),
+                );
+            }
+            (None, _) => {
+                world.send_to_tracking_players(
+                    entity,
+                    &CTeleportEntity::new(
+                        entity_id.into(),
+                        wire_pos,
+                        Vector3::new(0.0, 0.0, 0.0),
+                        entity.yaw.load(),
+                        entity.pitch.load(),
+                        &[],
+                        on_ground,
+                    ),
+                );
+            }
+        }
     }
 
     #[expect(clippy::too_many_lines)]
@@ -126,21 +202,14 @@ impl JavaClient {
                 let world = &player.world();
 
                 // TODO: Warn when player moves to quickly
-                if !Self::sync_position(player, world, entity, pos, last_pos, packet.collision & FLAG_ON_GROUND != 0) {
-                    // Send the new position to tracking players only.
-                    world.send_to_tracking_players(
-                        entity,
-                        &CUpdateEntityPos::new(
-                            player.entity_id().into(),
-                            Vector3::new(
-                                pos.x.mul_add(4096.0, -(last_pos.x * 4096.0)) as i16,
-                                pos.y.mul_add(4096.0, -(last_pos.y * 4096.0)) as i16,
-                                pos.z.mul_add(4096.0, -(last_pos.z * 4096.0)) as i16,
-                            ),
-                            packet.collision & FLAG_ON_GROUND != 0,
-                        ),
-                    );
-                }
+                Self::broadcast_player_position(
+                    player,
+                    world,
+                    entity,
+                    pos,
+                    None,
+                    new_on_ground,
+                );
 
                 // Only process fall damage if player is alive
                 if !player.abilities.lock().unwrap_or_else(std::sync::PoisonError::into_inner).flying
@@ -272,30 +341,14 @@ impl JavaClient {
                 let world = entity.world.load_full();
 
                 // TODO: Warn when player moves to quickly
-                if !Self::sync_position(
+                Self::broadcast_player_position(
                     player,
                     &world,
                     entity,
                     pos,
-                    last_pos,
+                    Some((yaw as u8, pitch as u8)),
                     (packet.collision & FLAG_ON_GROUND) != 0,
-                ) {
-                    // Send the new position to tracking players only.
-                    world.send_to_tracking_players(
-                        entity,
-                        &CUpdateEntityPosRot::new(
-                            entity_id.into(),
-                            Vector3::new(
-                                pos.x.mul_add(4096.0, -(last_pos.x * 4096.0)) as i16,
-                                pos.y.mul_add(4096.0, -(last_pos.y * 4096.0)) as i16,
-                                pos.z.mul_add(4096.0, -(last_pos.z * 4096.0)) as i16,
-                            ),
-                            yaw as u8,
-                            pitch as u8,
-                            (packet.collision & FLAG_ON_GROUND) != 0,
-                        ),
-                    );
-                }
+                );
 
                 world.send_to_tracking_players(entity, &CHeadRot::new(entity_id.into(), yaw as u8));
                 // Only process fall damage if player is alive

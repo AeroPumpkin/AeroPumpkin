@@ -33,8 +33,14 @@ use crate::world::World;
 use crate::world::chunker::get_view_distance;
 
 /// Vanilla `VecDeltaCodec.encode`: Java `Math.round` on the 1/4096
-fn encode_pos(value: f64) -> i64 {
+pub(crate) fn encode_pos(value: f64) -> i64 {
     (value * 4096.0 + 0.5).floor() as i64
+}
+
+/// Whether `player`'s client negotiated the Sable sub-level channel.
+pub(crate) fn viewer_has_sable(player: &Player) -> bool {
+    let ClientPlatform::Java(client) = player.client.as_ref();
+    client.has_mod_channel(crate::world::sublevel::sable::DETECT_CHANNEL)
 }
 
 /// Vanilla `ServerEntity.sendChanges` packet choice.
@@ -188,21 +194,33 @@ impl TrackedEntity {
                 entity.send_dirty_entity_data();
                 self.was_riding.store(true, Relaxed);
             } else {
-                let pos = entity
+                let world_pos = entity
                     .pos
                     .load()
                     .add(&self.sync_lead.swap(Vector3::default()));
-                let sync = self.pick_move(entity, pos, tick, rot_changed);
+                let carried_wire_pos = if crate::world::sublevel::sending_parked_entity() {
+                    None
+                } else {
+                    world.carried_entity_wire_position(entity.entity_id, world_pos)
+                };
+                let wire_pos = carried_wire_pos.unwrap_or(world_pos);
+                let sync = self.pick_move(entity, wire_pos, tick, rot_changed);
                 if needs_sync || self.track_deltas || entity.is_fall_flying() {
                     self.send_motion(entity, world);
                 }
                 if let Some(sync) = sync {
-                    self.send_move(entity, sync, pos, yaw, pitch, world);
+                    if carried_wire_pos.is_some() {
+                        self.send_move_for_carried(
+                            entity, sync, wire_pos, world_pos, yaw, pitch, world,
+                        );
+                    } else {
+                        self.send_move(entity, sync, wire_pos, yaw, pitch, world);
+                    }
                 }
                 entity.send_dirty_entity_data();
                 if let Some(sync) = sync {
                     if sync.sends_position() {
-                        entity.last_sent_pos.store(pos);
+                        entity.last_sent_pos.store(wire_pos);
                     }
                     if sync.sends_rotation() {
                         entity.last_sent_yaw.store(yaw, Relaxed);
@@ -326,6 +344,72 @@ impl TrackedEntity {
         }
     }
 
+    #[expect(clippy::too_many_arguments)]
+    fn send_move_for_carried(
+        &self,
+        entity: &Entity,
+        sync: MoveSync,
+        wire_pos: Vector3<f64>,
+        world_pos: Vector3<f64>,
+        yaw: u8,
+        pitch: u8,
+        world: &World,
+    ) {
+        let on_ground = entity.on_ground.load(Relaxed);
+        let id = VarInt(self.entity_id);
+        match sync {
+            MoveSync::Pos(delta) => {
+                self.send_to_tracking_players_filtered(
+                    &CUpdateEntityPos::new(id, delta, on_ground),
+                    world,
+                    viewer_has_sable,
+                );
+            }
+            MoveSync::Rot => {
+                self.send_to_tracking_players(
+                    &CUpdateEntityRot::new(id, yaw, pitch, on_ground),
+                    world,
+                );
+                return;
+            }
+            MoveSync::PosRot(delta) => {
+                self.send_to_tracking_players_filtered(
+                    &CUpdateEntityPosRot::new(id, delta, yaw, pitch, on_ground),
+                    world,
+                    viewer_has_sable,
+                );
+            }
+            MoveSync::Absolute => {
+                self.send_to_tracking_players_filtered(
+                    &CTeleportEntity::new(
+                        id,
+                        wire_pos,
+                        Vector3::new(0.0, 0.0, 0.0),
+                        entity.yaw.load(),
+                        entity.pitch.load(),
+                        &[],
+                        on_ground,
+                    ),
+                    world,
+                    viewer_has_sable,
+                );
+            }
+        }
+        self.send_to_tracking_players_filtered(
+            &CTeleportEntity::new(
+                id,
+                world_pos,
+                Vector3::new(0.0, 0.0, 0.0),
+                entity.yaw.load(),
+                entity.pitch.load(),
+                &[],
+                on_ground,
+            ),
+            world,
+            |viewer| !viewer_has_sable(viewer),
+        );
+    }
+
     fn collect_indirect_passengers(
         entity: &Arc<dyn EntityBase>,
         result: &mut Vec<Arc<dyn EntityBase>>,
@@ -361,7 +445,7 @@ impl TrackedEntity {
 
     /// Starts sending the entity to `player` if that is not already happening.
     /// Returns `true` if `player` was newly paired.
-    fn pair(&self, player: &Arc<Player>) -> bool {
+    fn pair(&self, player: &Arc<Player>, world: &World) -> bool {
         if self
             .seen_by
             .read()
@@ -377,7 +461,7 @@ impl TrackedEntity {
             .insert(player.gameprofile.id, player.clone())
             .is_none();
         if inserted {
-            self.add_pairing(player);
+            self.add_pairing(player, world);
         }
         inserted
     }
@@ -403,7 +487,7 @@ impl TrackedEntity {
         // spawn and NeoForge spawn data so Sable relocates the entity before
         // Flywheel builds its visual.
         crate::world::sublevel::with_parked_entity(|| {
-            let _ = self.pair(player);
+            let _ = self.pair(player, world);
         });
         true
     }
@@ -435,6 +519,7 @@ impl TrackedEntity {
             entity_pos,
             self.get_effective_range(),
             true,
+            world,
         );
     }
 
@@ -448,6 +533,7 @@ impl TrackedEntity {
         entity_pos: Vector3<f64>,
         effective_range: u32,
         chunk_changed: bool,
+        world: &World,
     ) {
         let dx = player_pos.x - entity_pos.x;
         let dz = player_pos.z - entity_pos.z;
@@ -467,7 +553,7 @@ impl TrackedEntity {
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .is_chunk_ready(&entity_chunk)
             {
-                self.pair(player);
+                self.pair(player, world);
                 return;
             }
         }
@@ -512,6 +598,7 @@ impl TrackedEntity {
                 entity_pos,
                 effective_range,
                 true,
+                world,
             );
         }
     }
@@ -555,15 +642,45 @@ impl TrackedEntity {
                 entity_pos,
                 effective_range,
                 chunk_changed,
+                world,
             );
         }
     }
 
     #[allow(clippy::too_many_lines)]
-    pub fn add_pairing(&self, player: &Arc<Player>) {
+    pub fn add_pairing(&self, player: &Arc<Player>, world: &World) {
         player.client.try_enqueue_spawn_packet(&self.entity);
         player.try_restore_vehicle(&self.entity);
         let ClientPlatform::Java(client) = player.client.as_ref();
+
+        // If the paired player or living entity is standing on a sub-level,
+        // send a plot-local teleport (with `actuallyInSubLevel = false`) so
+        // Sable viewers immediately attach it to `sable$plotPosition` and
+        // align their `PositionCodec` base with `last_sent_pos`.
+        if !crate::world::sublevel::sending_parked_entity()
+            && client.has_mod_channel(crate::world::sublevel::sable::DETECT_CHANNEL)
+        {
+            let target_entity = self.entity.get_entity();
+            let sublevel_wire_pos = if let Some(target_player) = self.entity.get_player() {
+                world.player_wire_position(target_player.gameprofile.id, target_entity.pos.load())
+            } else {
+                world.carried_entity_wire_position(self.entity_id, target_entity.pos.load())
+            };
+            if let Some(wire_pos) = sublevel_wire_pos {
+                let tp = CTeleportEntity::new(
+                    self.entity_id.into(),
+                    wire_pos,
+                    Vector3::new(0.0, 0.0, 0.0),
+                    target_entity.yaw.load(),
+                    target_entity.pitch.load(),
+                    &[],
+                    target_entity.on_ground.load(Relaxed),
+                );
+                if let Ok(data) = client.serialize_packet(&tp) {
+                    client.try_enqueue_packet(data);
+                }
+            }
+        }
 
         if let Some(target_player) = self.entity.get_player() {
             let skin_parts = target_player.config.load().skin_parts;
@@ -633,13 +750,22 @@ impl TrackedEntity {
             }
         }
 
-        if let Some(living) = self.entity.get_living_entity()
-            && let Ok(equipment_guard) = living.entity_equipment.try_lock()
-        {
+        if let Some(living) = self.entity.get_living_entity() {
             let mut equipment_list = Vec::new();
-            for (slot, item_stack) in &equipment_guard.equipment {
-                if !item_stack.is_empty() {
-                    equipment_list.push((slot.discriminant(), item_stack.clone()));
+            if let Some(target_player) = self.entity.get_player() {
+                let held_item = target_player.inventory.held_item();
+                if !held_item.is_empty() {
+                    equipment_list.push((
+                        pumpkin_data::data_component_impl::EquipmentSlot::MAIN_HAND.discriminant(),
+                        held_item,
+                    ));
+                }
+            }
+            if let Ok(equipment_guard) = living.entity_equipment.try_lock() {
+                for (slot, item_stack) in &equipment_guard.equipment {
+                    if !item_stack.is_empty() {
+                        equipment_list.push((slot.discriminant(), item_stack.clone()));
+                    }
                 }
             }
             if !equipment_list.is_empty() {

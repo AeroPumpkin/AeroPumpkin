@@ -794,6 +794,8 @@ pub struct SubLevelManager {
     pending_bounds: FxHashSet<u32>,
     /// The sub-level each player last reported standing in, by player.
     riders: FxHashMap<Uuid, u32>,
+    /// Non-player living entities currently carried by a moving sub-level, by entity id.
+    carried_entities: FxHashMap<i32, u32>,
     /// Ticks left before each player may punch a sub-level again.
     punch_cooldowns: FxHashMap<Uuid, i32>,
     /// Simulated's `PhysicsStaffServerHandler.draggingSessions`, by player.
@@ -874,6 +876,7 @@ impl SubLevelManager {
             pending_updates: FxHashMap::default(),
             pending_bounds: FxHashSet::default(),
             riders: FxHashMap::default(),
+            carried_entities: FxHashMap::default(),
             punch_cooldowns: FxHashMap::default(),
             drags: FxHashMap::default(),
             handles: FxHashMap::default(),
@@ -1497,6 +1500,9 @@ impl SubLevelManager {
         }
         self.handles
             .retain(|handle, _| Self::plot_of_chunk(handle.chunk_position()) != Some(plot));
+        self.riders.retain(|_, &mut sublevel_id| sublevel_id != id);
+        self.carried_entities
+            .retain(|_, &mut sublevel_id| sublevel_id != id);
         self.physics.remove(id)
     }
 
@@ -2106,6 +2112,17 @@ impl SubLevelManager {
         self.parked_transform(position).map(|(pos, _, _)| pos)
     }
 
+    /// Converts a world-space point into sub-level `id`'s parked (plot-local)
+    /// frame using its current `last_pose`, if the sub-level is ready.
+    #[must_use]
+    pub fn world_to_parked_for(&self, id: u32, world_pos: Vector3<f64>) -> Option<Vector3<f64>> {
+        let level = self
+            .levels
+            .iter()
+            .find(|level| level.id == id && level.ready)?;
+        Some(world_to_parked(&level.last_pose, level.pivot, world_pos))
+    }
+
     /// Where the block `block` of a sub-level's parked content is in the
     /// world now and where it was a tick ago, the middle of the block each
     /// time, and which way the sub-level is turned now: Sable's
@@ -2680,6 +2697,18 @@ fn place(pose: &sable::Pose, pivot: Vector3<f64>, position: Vector3<f64>) -> Vec
         pose.position[1] + offset.y,
         pose.position[2] + offset.z,
     )
+}
+
+/// Inverse of [`place`]: maps a world-space point into the sub-level's parked
+/// (plot-local) frame under `pose`.
+fn world_to_parked(
+    pose: &sable::Pose,
+    pivot: Vector3<f64>,
+    world_pos: Vector3<f64>,
+) -> Vector3<f64> {
+    let [qx, qy, qz, qw] = pose.orientation;
+    let pose_pos = Vector3::new(pose.position[0], pose.position[1], pose.position[2]);
+    pivot + rotate([-qx, -qy, -qz, qw], world_pos - pose_pos)
 }
 
 /// World-space AABB enclosing a sub-level's parked `bounds` under `pose`.
@@ -6379,9 +6408,9 @@ impl World {
         }
     }
 
-    /// Carries world-space non-player entities (items, mobs) resting on or
+    /// Carries world-space entities (players, items, mobs) resting on or
     /// overlapping a moving sub-level by `last_pose * previous_pose^-1` and
-    /// nudges them above rising decks (`SubLevelEntityCollision`).
+    /// nudges non-player entities above rising decks (`SubLevelEntityCollision`).
     fn carry_sublevel_entities(&self) {
         use pumpkin_util::math::boundingbox::BoundingBox;
 
@@ -6392,6 +6421,7 @@ impl World {
             return;
         }
         let moving: Vec<(
+            u32,
             [i32; 6],
             Vector3<f64>,
             sable::Pose,
@@ -6420,6 +6450,7 @@ impl World {
                         ),
                     );
                     (
+                        level.id,
                         level.bounds,
                         level.pivot,
                         level.previous_pose,
@@ -6430,9 +6461,54 @@ impl World {
                 .collect()
         };
         if moving.is_empty() {
+            let mut manager = self.lock_sublevels();
+            if !manager.carried_entities.is_empty() {
+                manager.carried_entities.clear();
+            }
             return;
         }
 
+        // Mirror Sable's `ServerPlayerMixin`: carry players standing on a
+        // moving sub-level in server world space every tick so their chunks,
+        // hitboxes, and tracking stay synced between client heartbeats.
+        let carried_players: Vec<(Uuid, Vector3<f64>, sable::Pose, sable::Pose)> = {
+            let manager = self.lock_sublevels();
+            manager
+                .riders
+                .iter()
+                .filter_map(|(&uuid, &id)| {
+                    let &(_, _, pivot, prev_pose, curr_pose, _) =
+                        moving.iter().find(|entry| entry.0 == id)?;
+                    Some((uuid, pivot, prev_pose, curr_pose))
+                })
+                .collect()
+        };
+        for (uuid, pivot, prev_pose, curr_pose) in carried_players {
+            let Some(player) = self.get_player_by_uuid(uuid) else {
+                continue;
+            };
+            let entity = player.get_entity();
+            if entity.is_removed()
+                || entity.has_vehicle()
+                || !player.has_client_loaded()
+                || player
+                    .awaiting_teleport
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .is_some()
+            {
+                continue;
+            }
+            let pos = entity.pos.load();
+            let bb = entity.bounding_box.load();
+            let center = (bb.min + bb.max) * 0.5;
+            let local = world_to_parked(&prev_pose, pivot, center);
+            let inherited = place(&curr_pose, pivot, local);
+            entity.set_pos(pos + (inherited - center));
+            crate::world::chunker::update_position(&player);
+        }
+
+        let mut new_carried = FxHashMap::default();
         let mut scratch = Vec::new();
         for entity_base in self.entities.load().iter() {
             let entity = entity_base.get_entity();
@@ -6449,7 +6525,7 @@ impl World {
                 continue;
             }
             let bb = entity.bounding_box.load();
-            for &(bounds, pivot, prev_pose, curr_pose, expanded) in &moving {
+            for &(id, bounds, pivot, prev_pose, curr_pose, expanded) in &moving {
                 if !bb.intersects(&expanded) {
                     continue;
                 }
@@ -6479,13 +6555,7 @@ impl World {
                     continue;
                 }
 
-                let [pqx, pqy, pqz, pqw] = prev_pose.orientation;
-                let prev_pos = Vector3::new(
-                    prev_pose.position[0],
-                    prev_pose.position[1],
-                    prev_pose.position[2],
-                );
-                let local = pivot + rotate([-pqx, -pqy, -pqz, pqw], pos - prev_pos);
+                let local = world_to_parked(&prev_pose, pivot, pos);
                 let mut new_pos = place(&curr_pose, pivot, local);
 
                 let shift = new_pos - pos;
@@ -6514,9 +6584,13 @@ impl World {
                     let new_yaw = (entity.yaw.load() + yaw_delta).rem_euclid(360.0);
                     entity.set_rotation(new_yaw, entity.pitch.load());
                 }
+                if entity_base.get_living_entity().is_some() {
+                    new_carried.insert(entity.entity_id, id);
+                }
                 break;
             }
         }
+        self.lock_sublevels().carried_entities = new_carried;
     }
 
     /// Whether `player` tracks the sub-level whose plot contains `chunk`.
@@ -6583,6 +6657,56 @@ impl World {
         let mut manager = self.lock_sublevels();
         manager.note_rider(player, position);
         manager.parked_to_world(position).unwrap_or(position)
+    }
+
+    /// Plot-local wire position for `player` when standing on a ready
+    /// sub-level, matching Sable's `ServerEntityMixin` (`trackingSubLevel`).
+    #[must_use]
+    pub fn player_wire_position(
+        &self,
+        player: Uuid,
+        world_pos: Vector3<f64>,
+    ) -> Option<Vector3<f64>> {
+        if !self
+            .has_sublevels
+            .load(std::sync::atomic::Ordering::Relaxed)
+        {
+            return None;
+        }
+        let manager = self.lock_sublevels();
+        let id = manager.ridden_by(player)?;
+        manager.world_to_parked_for(id, world_pos)
+    }
+
+    /// Plot-local wire position for a non-player living entity carried by a
+    /// moving sub-level, matching Sable's `ServerEntityMixin`.
+    #[must_use]
+    pub fn carried_entity_wire_position(
+        &self,
+        entity_id: i32,
+        world_pos: Vector3<f64>,
+    ) -> Option<Vector3<f64>> {
+        if !self
+            .has_sublevels
+            .load(std::sync::atomic::Ordering::Relaxed)
+        {
+            return None;
+        }
+        let manager = self.lock_sublevels();
+        let id = manager.carried_entities.get(&entity_id).copied()?;
+        manager.world_to_parked_for(id, world_pos)
+    }
+
+    /// Forgets any sub-level `player` was standing on (on teleport, respawn,
+    /// or disconnect).
+    pub fn clear_sublevel_rider(&self, player: Uuid) {
+        if !self
+            .has_sublevels
+            .load(std::sync::atomic::Ordering::Relaxed)
+        {
+            return;
+        }
+        self.lock_sublevels().riders.remove(&player);
     }
 
     /// Whether `player`'s reach covers the block at `position`, plus
@@ -7385,5 +7509,67 @@ mod tests {
         );
         let second = boxes_of(&mut cache, &snap);
         assert_eq!(second, first);
+    }
+
+    #[test]
+    fn world_to_parked_inverts_place_under_rotated_pose() {
+        let pivot = Vector3::new(20_480_000.5, 128.0, 20_480_000.5);
+        // Unit quaternion for an arbitrary 3D rotation (pitch + yaw + roll).
+        let raw = [0.25_f32, -0.5, 0.3, 0.77];
+        let len = raw.iter().map(|v| v * v).sum::<f32>().sqrt();
+        let orientation = raw.map(|v| v / len);
+        let prev_pose = sable::Pose {
+            position: [120.25, 84.5, -45.75],
+            orientation,
+            rotation_point: [0.0; 3],
+        };
+        let curr_pose = sable::Pose {
+            position: [124.75, 86.0, -40.25],
+            orientation: [0.0, (0.35_f32).sin(), 0.0, (0.35_f32).cos()],
+            rotation_point: [0.0; 3],
+        };
+        let local = Vector3::new(pivot.x + 3.25, pivot.y + 1.5, pivot.z - 2.75);
+        let world_pos = place(&prev_pose, pivot, local);
+        let round_trip = world_to_parked(&prev_pose, pivot, world_pos);
+        assert!((round_trip - local).length_squared() < 1e-10);
+
+        // Carrying a riding player from prev_pose to curr_pose keeps the exact same plot position.
+        let carried = place(&curr_pose, pivot, round_trip);
+        let plot_after_carry = world_to_parked(&curr_pose, pivot, carried);
+        assert!((plot_after_carry - local).length_squared() < 1e-10);
+    }
+
+    #[test]
+    fn sublevel_remove_clears_riders_and_carried_entities() {
+        let mut manager = SubLevelManager::new();
+        let (id, chunk) = manager.spawn(Vector3::new(10.0, 70.0, -20.0), 16);
+        let level_idx = manager
+            .levels
+            .iter()
+            .position(|level| level.id == id)
+            .expect("spawned level present");
+        manager.levels[level_idx].ready = true;
+        let plot_pos = Vector3::new(
+            f64::from(chunk.x * 16) + 2.5,
+            f64::from(PLOT_ORIGIN_Y) + 1.0,
+            f64::from(chunk.y * 16) + 3.5,
+        );
+        let player_id = Uuid::new_v4();
+        manager.note_rider(player_id, plot_pos);
+        manager.carried_entities.insert(99, id);
+
+        assert_eq!(manager.ridden_by(player_id), Some(id));
+        let world_pos = manager
+            .parked_to_world(plot_pos)
+            .expect("ready sub-level maps parked to world");
+        let recovered = manager
+            .world_to_parked_for(id, world_pos)
+            .expect("ready sub-level maps world to parked");
+        assert!((recovered - plot_pos).length_squared() < 1e-10);
+
+        assert!(manager.remove(id));
+        assert_eq!(manager.ridden_by(player_id), None);
+        assert!(!manager.carried_entities.contains_key(&99));
+        assert_eq!(manager.world_to_parked_for(id, world_pos), None);
     }
 }

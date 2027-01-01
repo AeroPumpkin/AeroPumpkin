@@ -949,7 +949,8 @@ impl Player {
             );
         }
 
-        if crate::mods::create::equipment::handle_cardboard_sword_attack(self, victim, &item_stack) {
+        if crate::mods::create::equipment::handle_cardboard_sword_attack(self, victim, &item_stack)
+        {
             return;
         }
         crate::mods::create::equipment::consume_extendo_grip_durability(self);
@@ -997,8 +998,11 @@ impl Player {
 
         let attack_speed = base_attack_speed + add_speed;
 
-        let attack_cooldown_progress =
-            self.get_attack_cooldown_progress(f64::from(server.basic_config.tps), 0.5, attack_speed);
+        let attack_cooldown_progress = self.get_attack_cooldown_progress(
+            f64::from(server.basic_config.tps),
+            0.5,
+            attack_speed,
+        );
         self.last_attacked_ticks.store(0, Ordering::Relaxed);
 
         // Only reduce attack damage if in cooldown
@@ -2379,10 +2383,8 @@ impl Player {
             for candidate in &batch.chunks {
                 world.flush_dirty_block_entities(candidate.position);
             }
-            let encoded = crate::net::ChunkSender::encode_batch_shared(
-                &batch,
-                &world.encoded_chunk_cache,
-            );
+            let encoded =
+                crate::net::ChunkSender::encode_batch_shared(&batch, &world.encoded_chunk_cache);
             let current_epoch = self.chunk_send_epoch.load(Ordering::Relaxed);
             let sent = self.chunk_sender.try_lock().map_or_else(
                 |_| Vec::new(),
@@ -3505,6 +3507,7 @@ impl Player {
                 player.get_entity().set_pos(position);
                 player.get_entity().set_rotation(yaw, pitch);
                 player.get_entity().last_pos.store(position);
+                player.get_entity().last_sent_pos.store(position);
 
                 // Registered after positioning, so spawns carry the new position.
                 new_world.add_arriving_player(&player);
@@ -6291,12 +6294,13 @@ impl EntityBase for Player {
             // Same world
             let yaw = yaw.unwrap_or_else(|| self.living_entity.entity.yaw.load());
             let pitch = pitch.unwrap_or_else(|| self.living_entity.entity.pitch.load());
+            world.clear_sublevel_rider(self.gameprofile.id);
             self.request_teleport(position, yaw, pitch);
             let entity = self.get_entity();
-            let chunk_pos = entity.chunk_pos.load();
-            entity.world.load().broadcast_to_chunk_except(
-                chunk_pos,
-                &[self.living_entity.entity.entity_uuid],
+            entity.last_sent_pos.store(position);
+            world.entity_tracker.update_entity_position(self, &world);
+            world.send_to_tracking_players(
+                entity,
                 &CTeleportEntity::new(
                     self.living_entity.entity.entity_id.into(),
                     position,

@@ -59,7 +59,6 @@ use crate::{
 use active_chunks::{ActiveChunkTracker, ActivePlayerArea};
 use arc_swap::ArcSwap;
 use border::Worldborder;
-use bytes::BufMut;
 pub use explosion::{
     BlockInteraction, DefaultExplosionDamageCalculator, Explosion, ExplosionDamageCalculator,
     ExplosionInteraction, SimpleExplosionDamageCalculator,
@@ -91,7 +90,6 @@ use pumpkin_protocol::java::client::play::{
     PlayerSpawnData,
 };
 use pumpkin_protocol::java::client::play::{CPlayerSpawnPosition, CSystemChatMessage};
-use pumpkin_protocol::java::client::play::{CSetEntityMetadata, Metadata};
 use pumpkin_protocol::{
     ClientPacket, IdOr, SoundEvent,
     codec::var_int::VarInt,
@@ -100,7 +98,7 @@ use pumpkin_protocol::{
         client::play::{
             CBlockEntityData, CDamageEvent, CEntityStatus, CGameEvent, CLogin, CMultiBlockUpdate,
             CPlayerInfoUpdate, CRemoveEntities, CRemovePlayerInfo, CSetSelectedSlot, CSoundEffect,
-            CSpawnEntity, GameEvent, InitChat, PlayerAction, PlayerInfoFlags,
+            GameEvent, InitChat, PlayerAction, PlayerInfoFlags,
         },
         server::play::SChatMessage,
     },
@@ -1255,41 +1253,6 @@ impl World {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .messages_sent += 1;
-    }
-
-    /// Broadcasts the skin layers of a player, encoding the metadata for each Java client's own
-    /// protocol version since the tracked data index differs between versions.
-    fn broadcast_skin_parts(&self, except: &[uuid::Uuid], entity_id: i32, skin_parts: u8) {
-        let players = self.players.load();
-        let mut java_recipients = Vec::new();
-
-        for p in players.iter() {
-            if except.contains(&p.gameprofile.id) {
-                continue;
-            }
-            let ClientPlatform::Java(java_client) = p.client.as_ref();
-            java_recipients.push(java_client);
-        }
-
-        if !java_recipients.is_empty() {
-            let version = CURRENT_MC_VERSION;
-            let mut buf = Vec::new();
-            for meta in [
-                Metadata::new(
-                    pumpkin_data::tracked_data::player::PLAYER_MODE_CUSTOMISATION,
-                    skin_parts,
-                ),
-                Metadata::new(
-                    pumpkin_data::tracked_data::player::PLAYER_MODE_CUSTOMIZATION_ID,
-                    skin_parts,
-                ),
-            ] {
-                let _ = meta.write(&mut buf, &version);
-            }
-            buf.put_u8(255);
-            let packet = CSetEntityMetadata::new(entity_id.into(), buf.into());
-            Self::broadcast_java_clients(&packet, java_recipients.into_iter());
-        }
     }
 
     /// Broadcasts a packet to all connected players within the world, excluding the specified players.
@@ -3177,8 +3140,6 @@ impl World {
             self.send_staff_data(player);
         }
 
-        self.pair_new_player_with_tracked_entities(player);
-
         // Send the current ticking state to the new player so they are in sync.
         server.tick_rate_manager.update_joining_player(player).await;
 
@@ -3248,11 +3209,11 @@ impl World {
             (position, info.spawn_yaw, info.spawn_pitch)
         };
 
-        // Load chunks around the real spawn position before teleporting the client there.
+        // Position the player before sending tab-list entries, chunks, and entity spawns.
         player.living_entity.entity.set_pos(position);
         player.living_entity.entity.set_rotation(yaw, pitch);
         player.living_entity.entity.last_pos.store(position);
-        chunker::update_position(player);
+        player.living_entity.entity.last_sent_pos.store(position);
 
         let center_chunk = player.living_entity.entity.chunk_pos.load();
         let chunk = self
@@ -3267,18 +3228,10 @@ impl World {
                 return;
             }
         }
-        client.send_chunks(&[chunk]).await;
-        player
-            .chunk_sender
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .mark_sent_out_of_band(center_chunk);
 
-        let velocity = player.living_entity.entity.velocity.load();
-
-        debug!("Sending player teleport to {}", player.gameprofile.name);
-        player.request_teleport(position, yaw, pitch);
-
+        // Send tab-list info in both directions BEFORE chunks are marked ready or
+        // `entity_tracker` pairs entities: Java clients silently drop `CSpawnEntity`
+        // for any player UUID not yet in their tab list.
         let gameprofile = &player.gameprofile;
 
         let player_actions = [
@@ -3415,93 +3368,24 @@ impl World {
             }
         };
 
-        let gameprofile = &player.gameprofile;
+        chunker::update_position(player);
+        client.send_chunks(&[chunk]).await;
+        player
+            .chunk_sender
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .mark_sent_out_of_band(center_chunk);
 
-        // Spawn the player for every Java client
-        let spawn_entity = CSpawnEntity::new(
-            entity_id.into(),
-            gameprofile.id,
-            i32::from(EntityType::PLAYER.id).into(),
-            position,
-            pitch,
-            yaw,
-            yaw,
-            0.into(),
-            velocity,
-        );
+        debug!("Sending player teleport to {}", player.gameprofile.name);
+        player.request_teleport(position, yaw, pitch);
 
-        self.broadcast_packet_except(&[player.gameprofile.id], &spawn_entity);
+        // Register the player in the entity tracker only after their real position
+        // and tab-list entry have been sent, then pair them with entities (including
+        // other players) already in their loaded center chunk.
+        self.entity_tracker
+            .add_entity(&(player.clone() as Arc<dyn EntityBase>), self);
+        self.pair_new_player_with_tracked_entities(player);
 
-        // Broadcast metadata to Java players so they can correctly interact with the new player
-        let skin_parts = player.config.load().skin_parts;
-
-        self.broadcast_skin_parts(&[gameprofile.id], entity_id, skin_parts);
-
-        // Spawn players for our client.
-        let id = player.gameprofile.id;
-        for existing_player in self
-            .players
-            .load()
-            .iter()
-            .filter(|c| c.gameprofile.id != id)
-        {
-            Self::with_player_list_entry(existing_player, |java| {
-                player.try_send_client_packet(java);
-            });
-
-            let config = existing_player.config.load();
-            let mut buf = Vec::new();
-            {
-                let meta = Metadata::new(
-                    pumpkin_data::tracked_data::player::PLAYER_MODE_CUSTOMISATION,
-                    config.skin_parts,
-                );
-                let _ = meta.write(&mut buf, &CURRENT_MC_VERSION);
-            };
-            {
-                let meta = Metadata::new(
-                    pumpkin_data::tracked_data::player::PLAYER_MODE_CUSTOMIZATION_ID,
-                    config.skin_parts,
-                );
-                let _ = meta.write(&mut buf, &CURRENT_MC_VERSION);
-            };
-            drop(config);
-            // END
-            buf.put_u8(255);
-            client
-                .enqueue_client_packet(&CSetEntityMetadata::new(
-                    existing_player.get_entity().entity_id.into(),
-                    buf.into(),
-                ))
-                .await;
-
-            {
-                let held_item = existing_player.inventory.held_item();
-                let equipment_list = {
-                    let mut equipment_list =
-                        vec![(EquipmentSlot::MAIN_HAND.discriminant(), held_item.clone())];
-
-                    let equipment_guard = existing_player
-                        .inventory
-                        .entity_equipment
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    for (slot, item_stack) in &equipment_guard.equipment {
-                        equipment_list.push((slot.discriminant(), item_stack.clone()));
-                    }
-                    equipment_list
-                };
-
-                let equipment: Vec<(i8, ItemStackSerializer)> = equipment_list
-                    .iter()
-                    .map(|(slot, stack)| (*slot, ItemStackSerializer::from(stack.clone())))
-                    .collect();
-
-                let je_packet = CSetEquipment::new(existing_player.entity_id().into(), equipment);
-
-                client.enqueue_client_packet(&je_packet).await;
-            }
-        }
         player.send_client_information();
 
         player.send_abilities_update();
@@ -4008,9 +3892,11 @@ impl World {
 
         // Set entity position BEFORE loading chunks, so chunks load at the right location
         // This mirrors the initial spawn flow where update_position is called before teleport
+        self.clear_sublevel_rider(player.gameprofile.id);
         player.get_entity().set_pos(position);
         player.get_entity().set_rotation(yaw, pitch);
         player.get_entity().last_pos.store(position);
+        player.get_entity().last_sent_pos.store(position);
 
         // TODO: difficulty, exp bar, status effect
 
@@ -4497,10 +4383,7 @@ impl World {
                 }
             }
         }
-        for entity in self
-            .entity_index
-            .query(&self.entities, bounding_box)
-        {
+        for entity in self.entity_index.query(&self.entities, bounding_box) {
             if predicate(entity.as_ref()) {
                 entity_islands::check_reached(entity.get_entity().entity_id);
                 list.push(entity);
@@ -4570,8 +4453,6 @@ impl World {
             new_list.push(player.clone());
             new_list
         });
-        self.entity_tracker
-            .add_entity(&(player.clone() as Arc<dyn EntityBase>), self);
         Ok(())
     }
 
@@ -4635,6 +4516,10 @@ impl World {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .mark_sent_out_of_band(center_chunk);
+        if let Some(player_arc) = self.get_player_by_uuid(player.gameprofile.id) {
+            self.entity_tracker
+                .update_player_chunks(&player_arc, self, &[center_chunk]);
+        }
     }
 
     /// Must only be called after the player's own `CLogin` packet has been sent.
@@ -4681,6 +4566,7 @@ impl World {
             new_list
         });
         if let Some(ref player) = removed_player {
+            self.clear_sublevel_rider(player.gameprofile.id);
             self.entity_tracker
                 .remove_entity(player.as_ref() as &dyn EntityBase, self);
             let uuid = player.gameprofile.id;
