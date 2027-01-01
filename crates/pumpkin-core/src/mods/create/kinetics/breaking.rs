@@ -215,8 +215,13 @@ impl BreakingBlockEntity {
             let mut breaking = self.lock_breaking();
             // Java's `(int)` of a division by a hardness of 0 is its
             // largest int, and of an infinity Rust's too.
-            let step = (break_speed / hardness) as i32;
-            breaking.destroy_progress += step.clamp(1, 10 - breaking.destroy_progress);
+            // Guard against `Progress >= 10` loaded from NBT (Java's `Mth.clamp`
+            // does not panic when `min > max`).
+            let remaining = 10 - breaking.destroy_progress;
+            if remaining > 0 {
+                let step = (break_speed / hardness) as i32;
+                breaking.destroy_progress += step.clamp(1, remaining);
+            }
             (breaking.destroy_progress, breaking.breaker_id)
         };
         let at = self.position.to_centered_f64();

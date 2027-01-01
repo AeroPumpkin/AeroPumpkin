@@ -5458,7 +5458,12 @@ fn tick_breaker(
     let step = if hardness <= 0.0 {
         10
     } else {
-        ((break_speed / hardness) as i32).clamp(1, 10 - actor.progress)
+        let remaining = 10 - actor.progress;
+        if remaining > 0 {
+            ((break_speed / hardness) as i32).clamp(1, remaining)
+        } else {
+            0
+        }
     };
     actor.progress = (actor.progress + step).min(10);
     let at = breaking_pos.to_centered_f64();
