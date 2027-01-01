@@ -2,7 +2,7 @@
 
 Every `aeronautics:` block is a real block on the server when the `aeronautics` mod is switched on in the mods config: it has its own registry id and states from the client's registry dump, so it can be placed, broken and pushed like any other block. What the block then *does* is what this doc tracks.
 
-The list is the Aeronautics of the pack's dump: 43 `aeronautics:` blocks, with their tags (`aeronautics:envelope`, `airtight`, `levitite` and the catalyzer tags) and the Sable tags that give them mass and drag. Create's own blocks are in [create-blocks.md](create-blocks.md). Aeronautics builds on Simulated and Sable: a balloon or a propeller only does anything on an assembled sub-level, so "ported" here means the block plays its part in the physics of `pumpkin-sublevel`, not that it has a block entity of its own.
+The list is Create: Aeronautics 1.3.3 for 1.21.1: 43 `aeronautics:` blocks, with their tags (`aeronautics:envelope`, `airtight`, `levitite` and the catalyzer tags) and the Sable tags that give them mass and drag. Create's own blocks are in [create-blocks.md](create-blocks.md). Aeronautics builds on Simulated and Sable: a balloon or a propeller only does anything on an assembled sub-level, so "ported" here means the block plays its part in the physics of `pumpkin-sublevel`, not that it has a block entity of its own.
 
 Status means the same as in the Create doc:
 

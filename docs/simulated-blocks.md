@@ -2,7 +2,7 @@
 
 Every `simulated:` block is a real block on the server when the `simulated` mod is switched on in the mods config: it has its own registry id and states from the client's registry dump, so it can be placed, broken and saved, and the client renders it with its own mod code. This file tracks which of those blocks also *do* something on the server.
 
-The list is the Simulated of Create: Aeronautics 6.0.10 for 1.21.1 (`SimBlocks`), checked against the dump's 95 `simulated:` blocks. Rows with a `<colour>` stand for all sixteen colours.
+The list is Simulated 1.3.3 (bundled with Create: Aeronautics 1.3.3) for 1.21.1 (`SimBlocks`), checked against the dump's 95 `simulated:` blocks. Rows with a `<colour>` stand for all sixteen colours.
 
 Status means the same as in the Create doc:
 

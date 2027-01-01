@@ -1,6 +1,6 @@
 # Offroad blocks in Pumpkin
 
-The list is Offroad of the pack's dump: 3 `offroad:` blocks and one entity type. Offroad builds on Create's contraptions: a borehead bearing takes rock cutting wheels and storage into a contraption and mines with the wheels. Create's own blocks are in [create-blocks.md](create-blocks.md), Simulated's in [simulated-blocks.md](simulated-blocks.md).
+The list is Offroad 1.3.3 (bundled with Create: Aeronautics 1.3.3) for 1.21.1: 3 `offroad:` blocks and one entity type. Offroad builds on Create's contraptions: a borehead bearing takes rock cutting wheels and storage into a contraption and mines with the wheels. Create's own blocks are in [create-blocks.md](create-blocks.md), Simulated's in [simulated-blocks.md](simulated-blocks.md).
 
 - **ported**: the server runs the block's behaviour.
 - **partial**: some of what the block does in Offroad runs here; the gaps are named.

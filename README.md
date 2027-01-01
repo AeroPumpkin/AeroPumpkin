@@ -64,13 +64,13 @@ Counts are the blocks of the pack's dump. What each block does is in the docs un
 | Mod | Blocks | Ported | Partial | Inert | Static |
 |:--|--:|--:|--:|--:|--:|
 | [Create](docs/create-blocks.md) 6.0.10 | 643 | 513 | 1 | 0 | 129 |
-| [Create: Aeronautics](docs/aeronautics-blocks.md) | 43 | 43 | 0 | 0 | 0 |
-| [Simulated](docs/simulated-blocks.md) | 95 | 95 | 0 | 0 | 0 |
-| [Offroad](docs/offroad-blocks.md) | 3 | 3 | 0 | 0 | 0 |
+| [Create: Aeronautics](docs/aeronautics-blocks.md) 1.3.3 | 43 | 43 | 0 | 0 | 0 |
+| [Simulated](docs/simulated-blocks.md) 1.3.3 | 95 | 95 | 0 | 0 | 0 |
+| [Offroad](docs/offroad-blocks.md) 1.3.3 | 3 | 3 | 0 | 0 | 0 |
 | [Create: Copycats+](docs/copycats-blocks.md) 3.0.11 | 46 | 44 | 0 | 0 | 2 |
 | [Create Crafts & Additions](docs/createaddition-blocks.md) 1.7.2 | 22 | 18 | 2 | 0 | 2 |
 | [Create: Enchantment Industry](docs/create-enchantment-industry-blocks.md) 2.4.2 | 10 | 9 | 0 | 0 | 1 |
-| [Create: Interiors](docs/interiors-blocks.md) | 52 | 52 | 0 | 0 | 0 |
+| [Create: Interiors](docs/interiors-blocks.md) 0.6.1 | 52 | 52 | 0 | 0 | 0 |
 | [Create: Design n' Decor](docs/dndecor-blocks.md) 2.2b | 591 | 333 | 0 | 0 | 258 |
 
 *Static* means decoration or internal blocks with nothing to port (or placement states handled declaratively from JSON). *Inert* means the block exists but does nothing yet.

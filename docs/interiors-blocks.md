@@ -2,7 +2,7 @@
 
 Every `interiors:` block is a real block on the server when the `interiors` port is switched on in the mods config: it has its own registry id and states from the client's registry dump, so it can be placed, broken and saved, and the client renders it with its own mod code. This file tracks which of those blocks also *do* something on the server.
 
-The list covers all 52 `interiors:` blocks and 1 entity type (`interiors:big_seat`). Rows with `<colour>` stand for all sixteen Minecraft dye colours.
+The list is Create: Interiors 0.6.1 for 1.21.1, covering all 52 `interiors:` blocks and 1 entity type (`interiors:big_seat`). Rows with `<colour>` stand for all sixteen Minecraft dye colours.
 
 Status:
 
