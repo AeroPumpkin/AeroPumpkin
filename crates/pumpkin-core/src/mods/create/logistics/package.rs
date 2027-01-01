@@ -215,13 +215,58 @@ pub fn simple_order_context(stacks: &[BigItemStack]) -> NbtCompound {
 /// `PackageOrderWithCrafts.singleRecipe`: one craft of `pattern`.
 #[must_use]
 pub fn single_recipe_context(pattern: &[BigItemStack]) -> NbtCompound {
-    let mut craft = NbtCompound::new();
-    craft.put_compound("pattern", write_package_order(pattern));
-    craft.put_int("count", 1);
+    order_context_with_crafts(&[], Some(pattern))
+}
+
+/// `new PackageOrderWithCrafts(new PackageOrder(stacks), orderedCrafts)`.
+#[must_use]
+pub fn order_context_with_crafts(
+    stacks: &[BigItemStack],
+    crafting_pattern: Option<&[BigItemStack]>,
+) -> NbtCompound {
     let mut context = NbtCompound::new();
-    context.put_compound("ordered_stacks", write_package_order(&[]));
-    context.put_list("ordered_crafts", vec![NbtTag::Compound(craft)]);
+    context.put_compound("ordered_stacks", write_package_order(stacks));
+    let crafts = match crafting_pattern {
+        Some(pattern) if !pattern.is_empty() => {
+            let mut craft = NbtCompound::new();
+            craft.put_compound("pattern", write_package_order(pattern));
+            craft.put_int("count", 1);
+            vec![NbtTag::Compound(craft)]
+        }
+        _ => Vec::new(),
+    };
+    context.put_list("ordered_crafts", crafts);
     context
+}
+
+/// `PackageItem.getOrderContext`: reads `PackageOrderWithCrafts` from either
+/// `create:package_order_data.order_context` or `create:package_order_context`.
+#[must_use]
+pub fn get_order_context(stack: &ItemStack) -> Option<NbtCompound> {
+    if let Some(ctx) = get_order_data(stack).and_then(|d| d.order_context) {
+        return Some(ctx);
+    }
+    let id = mods::data_component_type_id(PACKAGE_ORDER_CONTEXT)?;
+    match stack
+        .modded
+        .iter()
+        .find(|c| c.type_id == id)
+        .and_then(|c| c.value.as_ref())?
+    {
+        NbtTag::Compound(tag) => Some(tag.clone()),
+        _ => None,
+    }
+}
+
+/// `PackageOrderWithCrafts.getCraftingInformation`: returns the first craft's
+/// pattern entries when crafting information is present.
+#[must_use]
+pub fn get_crafting_information(context: &NbtCompound) -> Option<Vec<BigItemStack>> {
+    let crafts = context.get_list("ordered_crafts")?;
+    let first = crafts.first()?.extract_compound()?;
+    let pattern = first.get_compound("pattern")?;
+    let entries = read_package_order_entries(pattern);
+    (!entries.is_empty()).then_some(entries)
 }
 
 /// Reads `create:package_order_data` from `stack`, if present.

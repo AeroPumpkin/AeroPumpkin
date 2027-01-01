@@ -657,7 +657,6 @@ impl BlockBehaviour for RedstoneRequesterBlock {
             .get_entity()
             .get_horizontal_facing()
             .to_block_direction()
-            .clockwise_around(Axis::Y)
             .to_axis();
         let axis_str = if axis == Axis::X { "x" } else { "z" };
         let powered = block_receives_redstone_power(args.world, args.position);

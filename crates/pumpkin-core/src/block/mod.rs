@@ -299,6 +299,8 @@ pub struct OnShortInteractArgs<'a> {
     pub hand: Hand,
     /// The face the value box was on.
     pub side: BlockDirection,
+    /// Which of the block entity's value behaviours was tapped (`netId()`).
+    pub behaviour: i32,
 }
 
 pub struct BlockHitResult<'a> {

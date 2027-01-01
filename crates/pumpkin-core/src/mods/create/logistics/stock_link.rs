@@ -11,9 +11,10 @@ use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicI64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 
+use pumpkin_data::block_properties::Axis;
 use pumpkin_data::data_component::DataComponent;
 use pumpkin_data::data_component_impl::BlockEntityDataImpl;
 use pumpkin_data::dimension::Dimension;
@@ -37,11 +38,11 @@ use pumpkin_world::chunk::format::anvil::WORLD_DATA_VERSION;
 use pumpkin_world::world::BlockFlags;
 use uuid::Uuid;
 
-use super::inventory;
+use super::inventory::{self, InventoryKey};
 use super::package::BigItemStack;
 use super::packager::{self, PackagerBlockEntity};
 use super::stock_ticker;
-use crate::block::blocks::redstone::get_redstone_power;
+use crate::block::blocks::redstone::{block_receives_redstone_power, get_redstone_power};
 use crate::block::entities::BlockEntity;
 use crate::block::registry::BlockActionResult;
 use crate::block::{
@@ -229,6 +230,128 @@ pub struct PackagingRequest {
 }
 
 // ---------------------------------------------------------------------------
+// `RequestPromise` & `RequestPromiseQueue` (Create 6.0.10).
+// ---------------------------------------------------------------------------
+
+/// `RequestPromise`: an in-flight delivery expected by a factory gauge.
+#[derive(Clone)]
+pub struct RequestPromise {
+    pub ticks_existed: i32,
+    pub stack: BigItemStack,
+}
+
+/// `RequestPromiseQueue`: tracks expected deliveries for a network or restocker.
+#[derive(Clone, Default)]
+pub struct RequestPromiseQueue {
+    promises: Vec<RequestPromise>,
+}
+
+impl RequestPromiseQueue {
+    pub fn add(&mut self, stack: &ItemStack, count: i32) {
+        if stack.is_empty() || count <= 0 {
+            return;
+        }
+        self.promises.push(RequestPromise {
+            ticks_existed: 0,
+            stack: BigItemStack::new(stack.copy_with_count(1), count),
+        });
+    }
+
+    pub fn tick(&mut self) {
+        for promise in &mut self.promises {
+            promise.ticks_existed = promise.ticks_existed.saturating_add(1);
+        }
+    }
+
+    pub fn get_total_promised_and_remove_expired(
+        &mut self,
+        stack: &ItemStack,
+        expiry_ticks: Option<i32>,
+    ) -> (i32, bool) {
+        let mut promised = 0;
+        let mut removed = false;
+        self.promises.retain(|promise| {
+            if !promise.stack.stack.are_items_and_components_equal(stack) {
+                return true;
+            }
+            if expiry_ticks.is_some_and(|max| promise.ticks_existed >= max) {
+                removed = true;
+                return false;
+            }
+            promised += promise.stack.count;
+            true
+        });
+        (promised, removed)
+    }
+
+    pub fn force_clear(&mut self, stack: &ItemStack) -> bool {
+        let before = self.promises.len();
+        self.promises
+            .retain(|p| !p.stack.stack.are_items_and_components_equal(stack));
+        self.promises.len() != before
+    }
+
+    pub fn item_entered_system(&mut self, stack: &ItemStack, mut amount: i32) -> bool {
+        if amount <= 0 || stack.is_empty() {
+            return false;
+        }
+        let mut changed = false;
+        self.promises.retain_mut(|promise| {
+            if amount <= 0 || !promise.stack.stack.are_items_and_components_equal(stack) {
+                return true;
+            }
+            let take = amount.min(promise.stack.count);
+            amount -= take;
+            promise.stack.count -= take;
+            changed = true;
+            promise.stack.count > 0
+        });
+        changed
+    }
+
+    #[must_use]
+    pub fn write_nbt(&self) -> NbtCompound {
+        let list: Vec<NbtTag> = self
+            .promises
+            .iter()
+            .map(|p| {
+                let mut entry = NbtCompound::new();
+                entry.put_int("ticks_existed", p.ticks_existed);
+                let mut big = NbtCompound::new();
+                let mut s = NbtCompound::new();
+                p.stack.stack.write_item_stack(&mut s);
+                big.put_compound("item_stack", s);
+                big.put_int("count", p.stack.count);
+                entry.put_compound("promised_stack", big);
+                NbtTag::Compound(entry)
+            })
+            .collect();
+        let mut out = NbtCompound::new();
+        out.put_list("List", list);
+        out
+    }
+
+    #[must_use]
+    pub fn read_nbt(nbt: &NbtCompound) -> Self {
+        let promises = nbt
+            .get_list("List")
+            .unwrap_or(&[])
+            .iter()
+            .filter_map(|tag| {
+                let entry = tag.extract_compound()?;
+                let big = entry.get_compound("promised_stack")?;
+                let stack = ItemStack::read_item_stack(big.get_compound("item_stack")?)?;
+                Some(RequestPromise {
+                    ticks_existed: entry.get_int("ticks_existed").unwrap_or(0),
+                    stack: BigItemStack::new(stack, big.get_int("count").unwrap_or(1).max(1)),
+                })
+            })
+            .collect();
+        Self { promises }
+    }
+}
+
+// ---------------------------------------------------------------------------
 // The stock network (`GlobalLogisticsManager` + `LogisticsManager`).
 // ---------------------------------------------------------------------------
 
@@ -239,14 +362,107 @@ struct Network {
     /// `LogisticsNetwork.totalLinks`: every global link position persisted in
     /// `data/create_logistics.dat`.
     total_links: HashSet<(String, BlockPos)>,
-    /// `LogisticsNetwork.panelPromises`: preserved verbatim on round-trip.
-    promises: Option<NbtCompound>,
+    /// `LogisticsNetwork.panelPromises`: live promise queue for non-restocker gauges.
+    promises: RequestPromiseQueue,
     /// Loaded stock links currently active in memory (power < 15).
     links: HashMap<(String, BlockPos), Weak<PackagerLinkBlockEntity>>,
 }
 
 static NETWORKS: OnceLock<Mutex<HashMap<Uuid, Network>>> = OnceLock::new();
 static NETWORKS_DIRTY: AtomicBool = AtomicBool::new(false);
+static LAST_PROMISE_TICK: AtomicI64 = AtomicI64::new(i64::MIN);
+
+/// Advances all network-wide `RequestPromiseQueue` timers at most once per world tick.
+pub fn tick_network_promises(world_age: i64) {
+    let prev = LAST_PROMISE_TICK.load(Ordering::Relaxed);
+    if prev == world_age {
+        return;
+    }
+    if LAST_PROMISE_TICK
+        .compare_exchange(prev, world_age, Ordering::AcqRel, Ordering::Relaxed)
+        .is_err()
+    {
+        return;
+    }
+    let mut map = networks()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    for network in map.values_mut() {
+        network.promises.tick();
+    }
+}
+
+/// Adds an expected delivery to `freq_id`'s network-wide promise queue.
+pub fn add_network_promise(freq_id: Uuid, stack: &ItemStack, count: i32) {
+    let mut map = networks()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let network = map.entry(freq_id).or_default();
+    network.promises.add(stack, count);
+    NETWORKS_DIRTY.store(true, Ordering::Relaxed);
+}
+
+/// Returns total promised items for `stack` on `freq_id`, expiring old promises.
+#[must_use]
+pub fn get_network_promised(freq_id: Uuid, stack: &ItemStack, expiry_ticks: Option<i32>) -> i32 {
+    let mut map = networks()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let Some(network) = map.get_mut(&freq_id) else {
+        return 0;
+    };
+    let (total, removed) = network
+        .promises
+        .get_total_promised_and_remove_expired(stack, expiry_ticks);
+    if removed {
+        NETWORKS_DIRTY.store(true, Ordering::Relaxed);
+    }
+    total
+}
+
+/// Clears all queued promises for `stack` on `freq_id`.
+pub fn force_clear_network_promises(freq_id: Uuid, stack: &ItemStack) {
+    let mut map = networks()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(network) = map.get_mut(&freq_id)
+        && network.promises.force_clear(stack)
+    {
+        NETWORKS_DIRTY.store(true, Ordering::Relaxed);
+    }
+}
+
+/// Deducts newly arrived items from `freq_id`'s promise queue.
+pub fn item_entered_network(freq_id: Uuid, stack: &ItemStack, amount: i32) {
+    let mut map = networks()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(network) = map.get_mut(&freq_id)
+        && network.promises.item_entered_system(stack, amount)
+    {
+        NETWORKS_DIRTY.store(true, Ordering::Relaxed);
+    }
+}
+
+/// `GlobalLogisticsManager.getUnloadedLinkCount`: links in `freq_id` whose
+/// chunks are not currently loaded in `world`.
+#[must_use]
+pub fn unloaded_link_count(world: &World, freq_id: Uuid) -> i32 {
+    let world_dim = world.dimension.minecraft_name;
+    let map = networks()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let Some(network) = map.get(&freq_id) else {
+        return 0;
+    };
+    network
+        .total_links
+        .iter()
+        .filter(|(dim, pos)| {
+            dim != world_dim || !world.level.is_chunk_loaded(&pos.chunk_position())
+        })
+        .count() as i32
+}
 
 fn networks() -> &'static Mutex<HashMap<Uuid, Network>> {
     NETWORKS.get_or_init(|| Mutex::new(HashMap::new()))
@@ -317,12 +533,7 @@ fn write_networks_nbt(map: &HashMap<Uuid, Network>) -> NbtCompound {
         .map(|(id, network)| {
             let mut tag = NbtCompound::new();
             tag.put_uuid("Id", *id);
-            let promises = network.promises.clone().unwrap_or_else(|| {
-                let mut empty = NbtCompound::new();
-                empty.put_list("List", Vec::new());
-                empty
-            });
-            tag.put_compound("Promises", promises);
+            tag.put_compound("Promises", network.promises.write_nbt());
             let links: Vec<NbtTag> = network
                 .total_links
                 .iter()
@@ -376,7 +587,10 @@ fn read_networks_nbt(data: &NbtCompound, out: &mut HashMap<Uuid, Network>) {
                 owner: c.get_uuid("Owner"),
                 locked: c.get_bool("Locked").unwrap_or(false),
                 total_links,
-                promises: c.get_compound("Promises").cloned(),
+                promises: c
+                    .get_compound("Promises")
+                    .map(RequestPromiseQueue::read_nbt)
+                    .unwrap_or_default(),
                 links: HashMap::new(),
             },
         );
@@ -540,6 +754,17 @@ fn live_links(
 /// the network's stock links are on.
 #[must_use]
 pub fn summary_of_network(world: &Arc<World>, freq_id: Uuid) -> InventorySummary {
+    summary_of_network_ignoring(world, freq_id, None)
+}
+
+/// Like [`summary_of_network`], excluding `ignored_inventory` (used by
+/// Restocker gauges so they don't count stock in their own attached container).
+#[must_use]
+pub fn summary_of_network_ignoring(
+    world: &Arc<World>,
+    freq_id: Uuid,
+    ignored_inventory: Option<InventoryKey>,
+) -> InventorySummary {
     let mut summary = InventorySummary::default();
     let mut inventories = HashSet::new();
     for link in live_links(world, freq_id, false) {
@@ -547,6 +772,9 @@ pub fn summary_of_network(world: &Arc<World>, freq_id: Uuid) -> InventorySummary
             continue;
         };
         let inventory = packager.target_inventory_key(world);
+        if ignored_inventory.is_some() && inventory == ignored_inventory {
+            continue;
+        }
         if inventory.is_some_and(|key| !inventories.insert(key)) {
             continue;
         }
@@ -567,6 +795,28 @@ pub fn broadcast_package_request(
     order_context: Option<NbtCompound>,
     address: &str,
 ) -> bool {
+    broadcast_package_request_ignoring(
+        world,
+        freq_id,
+        req_type,
+        ordered_stacks,
+        order_context,
+        None,
+        address,
+    )
+}
+
+/// Like [`broadcast_package_request`], excluding `ignored_inventory` (used by
+/// Restocker gauges so they don't order from their own attached container).
+pub fn broadcast_package_request_ignoring(
+    world: &Arc<World>,
+    freq_id: Uuid,
+    req_type: RequestType,
+    ordered_stacks: &[BigItemStack],
+    order_context: Option<NbtCompound>,
+    ignored_inventory: Option<InventoryKey>,
+    address: &str,
+) -> bool {
     let stacks: Vec<&BigItemStack> = ordered_stacks
         .iter()
         .filter(|entry| !entry.stack.is_empty() && entry.count > 0)
@@ -582,7 +832,11 @@ pub fn broadcast_package_request(
         let Some(packager) = link.packager(world) else {
             continue;
         };
-        if let Some(key) = packager.target_inventory_key(world)
+        let key = packager.target_inventory_key(world);
+        if ignored_inventory.is_some() && key == ignored_inventory {
+            continue;
+        }
+        if let Some(key) = key
             && !inventories.insert(key)
         {
             continue;
@@ -1024,19 +1278,46 @@ impl BlockBehaviour for PackagerLinkBlock {
 // `LogisticallyLinkedBlockItem`: the stock link's and the stock ticker's.
 // ---------------------------------------------------------------------------
 
-/// The two blocks that share a stock network's frequency: `create:stock_link`
-/// and `create:stock_ticker`.
+/// All four blocks that share a stock network's frequency: `create:stock_link`,
+/// `create:stock_ticker`, `create:redstone_requester`, and `create:factory_gauge`.
 #[must_use]
 pub fn is_logistically_linked_item(stack: &ItemStack) -> bool {
-    is_item(stack, STOCK_LINK) || is_item(stack, stock_ticker::STOCK_TICKER)
+    is_item(stack, STOCK_LINK)
+        || is_item(stack, stock_ticker::STOCK_TICKER)
+        || is_item(stack, super::redstone_requester::REDSTONE_REQUESTER)
+        || is_item(stack, super::factory_panel::FACTORY_GAUGE)
 }
 
-/// `isTuned` (`networkFromStack`): the network the item was tuned to.
+/// `isTuned` (`networkFromStack`): the network the item was tuned to, including
+/// ctrl-copied factory gauges whose `Freq` lives inside a quadrant sub-tag.
 #[must_use]
 pub fn network_from_stack(stack: &ItemStack) -> Option<Uuid> {
-    stack
-        .get_data_component::<BlockEntityDataImpl>()
-        .and_then(|data| data.nbt.get_uuid("Freq"))
+    let data = stack.get_data_component::<BlockEntityDataImpl>()?;
+    if let Some(freq) = data.nbt.get_uuid("Freq") {
+        return Some(freq);
+    }
+    for slot_name in ["top_left", "top_right", "bottom_left", "bottom_right"] {
+        if let Some(freq) = data
+            .nbt
+            .get_compound(slot_name)
+            .and_then(|panel| panel.get_uuid("Freq"))
+        {
+            return Some(freq);
+        }
+    }
+    None
+}
+
+fn block_entity_id_for_linked_item(block_name: &str) -> &'static str {
+    if block_name == stock_ticker::STOCK_TICKER {
+        stock_ticker::STOCK_TICKER
+    } else if block_name == super::redstone_requester::REDSTONE_REQUESTER {
+        super::redstone_requester::REDSTONE_REQUESTER
+    } else if block_name == super::factory_panel::FACTORY_GAUGE {
+        super::factory_panel::FACTORY_PANEL_BE
+    } else {
+        PACKAGER_LINK_BE
+    }
 }
 
 /// `assignFrequency`.
@@ -1047,6 +1328,14 @@ fn assign_frequency(stack: &mut ItemStack, freq: Uuid, block_entity: &'static st
     nbt.put_uuid("Freq", freq);
     nbt.put_string("id", block_entity.to_owned());
     stack.set_data_component(BlockEntityDataImpl { nbt });
+}
+
+/// Tunes any `LogisticallyLinkedBlockItem` stack to `freq` with its proper BE id.
+pub(super) fn assign_frequency_for_item(stack: &mut ItemStack, freq: Uuid) {
+    let Some(block) = Block::from_item_id(stack.item.id) else {
+        return;
+    };
+    assign_frequency(stack, freq, block_entity_id_for_linked_item(block.name));
 }
 
 /// Reads a tuned network UUID from an item stack's `BlockEntityData` `Freq` tag.
@@ -1122,7 +1411,7 @@ impl ItemBehaviour for LogisticallyLinkedItem {
         player: &Player,
         location: BlockPos,
         face: BlockDirection,
-        _cursor_pos: Vector3<f32>,
+        cursor_pos: Vector3<f32>,
         _clicked_block: &Block,
         _server: &crate::server::Server,
     ) -> BlockActionResult {
@@ -1135,18 +1424,21 @@ impl ItemBehaviour for LogisticallyLinkedItem {
             return BlockActionResult::Pass;
         };
         let is_ticker = block.name == stock_ticker::STOCK_TICKER;
-        let block_entity = if is_ticker {
-            stock_ticker::STOCK_TICKER
-        } else {
-            PACKAGER_LINK_BE
-        };
+        let is_requester = block.name == super::redstone_requester::REDSTONE_REQUESTER;
+        let is_gauge = block.name == super::factory_panel::FACTORY_GAUGE;
+        let block_entity = block_entity_id_for_linked_item(block.name);
         let tuned = network_from_stack(item);
 
         if !sneaking {
-            let existing = link_at(&world, &location).map_or_else(
-                || stock_ticker::ticker_at(&world, &location).map(|ticker| ticker.freq_id()),
-                |link| Some(link.freq_id()),
-            );
+            let existing = link_at(&world, &location)
+                .map(|link| link.freq_id())
+                .or_else(|| {
+                    stock_ticker::ticker_at(&world, &location).map(|ticker| ticker.freq_id())
+                })
+                .or_else(|| {
+                    super::redstone_requester::requester_at(&world, &location)
+                        .map(|req| req.freq_id())
+                });
             if let Some(existing) = existing {
                 if !may_interact(existing, player) {
                     player.send_system_message_raw(
@@ -1162,6 +1454,12 @@ impl ItemBehaviour for LogisticallyLinkedItem {
                 );
                 return BlockActionResult::Success;
             }
+        }
+
+        if is_gauge {
+            return super::factory_panel::place_factory_gauge_item(
+                item, player, &world, location, face, cursor_pos,
+            );
         }
 
         let target_pos = if is_replaceable(&world, &location) {
@@ -1186,6 +1484,15 @@ impl ItemBehaviour for LogisticallyLinkedItem {
                 block.default_state.id,
                 &[("facing", direction_name(facing))],
             )
+        } else if is_requester {
+            let axis = look.to_axis();
+            let axis_str = if axis == Axis::X { "x" } else { "z" };
+            let powered = block_receives_redstone_power(&world, &target_pos);
+            set_props(
+                block,
+                block.default_state.id,
+                &[("axis", axis_str), ("powered", bool_str(powered))],
+            )
         } else {
             placement_state(
                 &world,
@@ -1205,6 +1512,7 @@ impl ItemBehaviour for LogisticallyLinkedItem {
             }
         }
         if !is_ticker
+            && !is_requester
             && let Some(connected) = connected_direction(state_id)
             && packager::packager_at(&world, &target_pos.offset(connected.opposite().to_offset()))
                 .is_some_and(|packager| packager.link_pos(&world).is_some())
@@ -1225,6 +1533,15 @@ impl ItemBehaviour for LogisticallyLinkedItem {
                 ticker.set_freq(freq);
                 let _ = ticker.recent_summary(&world);
                 ticker.sync(&world);
+            }
+        } else if is_requester {
+            if world.get_block_entity(&target_pos).is_none() {
+                world.add_block_entity(Arc::new(
+                    super::redstone_requester::RedstoneRequesterBlockEntity::new(target_pos),
+                ));
+            }
+            if let Some(req) = super::redstone_requester::requester_at(&world, &target_pos) {
+                req.set_freq_id(&world, freq);
             }
         } else if let Some(link) = link_at(&world, &target_pos) {
             link.set_freq_and_owner(freq, Some(player.gameprofile.id));
@@ -1291,7 +1608,7 @@ mod tests {
                 owner: Some(owner),
                 locked: true,
                 total_links,
-                promises: None,
+                promises: RequestPromiseQueue::default(),
                 links: HashMap::new(),
             },
         );

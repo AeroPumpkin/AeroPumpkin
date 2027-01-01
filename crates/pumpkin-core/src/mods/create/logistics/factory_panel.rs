@@ -2,24 +2,29 @@
 //!
 //! Up to four quadrant gauges per block monitor stock-network levels, restock
 //! an attached packager or request recipe inputs from upstream gauges, track
-//! promised deliveries, and emit redstone signals when satisfied.
+//! promised deliveries, and coordinate with linked redstone senders/receivers.
 //!
 //! Ported from `com.simibubi.create.content.logistics.factoryBoard`
 //! (`FactoryPanelBlock`, `FactoryPanelBlockEntity`, `FactoryPanelBehaviour`,
 //! `FactoryPanelConnection`, `FactoryPanelPosition`,
 //! `FactoryPanelConfigurationPacket`, `FactoryPanelConnectionPacket`,
-//! `FactoryPanelEffectPacket`, `FactoryPanelSetItemMenu`)
-//! (Create 6.0.10, MIT licensed).
+//! `FactoryPanelEffectPacket`, `FactoryPanelSetItemMenu`,
+//! `FactoryPanelBlockItem`) (Create 6.0.10, MIT licensed).
 
 use std::any::Any;
+use std::collections::HashMap;
+use std::f64::consts::PI;
 use std::sync::{Arc, Mutex, Weak};
 
+use pumpkin_data::data_component_impl::EquipmentSlot;
+use pumpkin_data::item::Item;
 use pumpkin_data::item_stack::ItemStack;
+use pumpkin_data::sound::{Sound, SoundCategory};
 use pumpkin_data::{Block, BlockDirection, BlockId, BlockStateId, HorizontalFacingExt, mods};
 use pumpkin_inventory::player::player_inventory::PlayerInventory;
 use pumpkin_inventory::screen_handler::{
     InventoryPlayer, ScreenHandler, ScreenHandlerBehaviour, ScreenHandlerFactory,
-    SharedScreenHandler,
+    SharedScreenHandler, offer_or_drop_stack,
 };
 use pumpkin_inventory::slot::NormalSlot;
 use pumpkin_inventory::{Clearable, Inventory};
@@ -27,19 +32,21 @@ use pumpkin_nbt::compound::NbtCompound;
 use pumpkin_nbt::tag::NbtTag;
 use pumpkin_protocol::codec::item_stack_seralizer::ItemStackSerializer;
 use pumpkin_protocol::codec::var_int::VarInt;
-use pumpkin_protocol::java::client::play::CCustomPayload;
+use pumpkin_protocol::java::client::play::{CBlockUpdate, CCustomPayload};
 use pumpkin_protocol::ser::NetworkWriteExt;
 use pumpkin_util::math::position::BlockPos;
+use pumpkin_util::math::vector3::Vector3;
 use pumpkin_util::text::TextComponent;
+use pumpkin_util::{GameMode, Hand};
 use pumpkin_world::world::BlockFlags;
 use uuid::Uuid;
 
 use super::filter;
-use super::inventory::{self, SlotBuffer};
-use super::package::BigItemStack;
-use super::packager;
+use super::inventory::{self, ItemHandler, SlotBuffer};
+use super::package::{self, BigItemStack};
+use super::packager::{self, PackagerBlockEntity};
 use super::redstone_requester::GhostSlot;
-use super::stock_link::{self, RequestType};
+use super::stock_link::{self, RequestPromiseQueue, RequestType};
 use crate::block::entities::BlockEntity;
 use crate::block::registry::BlockActionResult;
 use crate::block::{
@@ -49,9 +56,10 @@ use crate::block::{
 };
 use crate::entity::EntityBase;
 use crate::entity::player::Player;
-use crate::mods::create::decoration::{bool_str, direction_name, set_props};
+use crate::mods::create::decoration::{bool_str, direction_name, is_replaceable, set_props};
 use crate::mods::create::value_settings::feedback_sound;
 use crate::mods::create::wrench;
+use crate::mods::is_item;
 use crate::mods::packets::{read_block_pos, write_block_pos};
 use crate::world::World;
 
@@ -124,6 +132,16 @@ impl PanelSlot {
     pub const fn index(self) -> usize {
         self as usize
     }
+
+    #[must_use]
+    const fn xy_offset(self) -> (i32, i32) {
+        match self {
+            Self::TopLeft => (1, 1),
+            Self::TopRight => (0, 1),
+            Self::BottomLeft => (1, 0),
+            Self::BottomRight => (0, 0),
+        }
+    }
 }
 
 /// `FactoryPanelPosition`: block pos + quadrant slot.
@@ -187,12 +205,6 @@ impl PanelConnection {
     }
 }
 
-#[derive(Clone)]
-struct RequestPromise {
-    ticks_existed: i32,
-    stack: BigItemStack,
-}
-
 /// State of one quadrant (`FactoryPanelBehaviour`).
 #[derive(Clone)]
 struct PanelData {
@@ -204,17 +216,20 @@ struct PanelData {
     timer: i32,
     last_level: i32,
     last_promised: i32,
+    last_unloaded_links: i32,
     satisfied: bool,
     promised_satisfied: bool,
     waiting: bool,
     redstone_powered: bool,
+    force_clear_promises: bool,
     targeting: Vec<PanelPos>,
     targeted_by: Vec<PanelConnection>,
+    targeted_by_links: Vec<PanelConnection>,
     recipe_address: String,
     recipe_output: i32,
     promise_clearing_interval: i32,
     craft: Vec<ItemStack>,
-    promises: Vec<RequestPromise>,
+    restocker_promises: RequestPromiseQueue,
 }
 
 impl Default for PanelData {
@@ -228,17 +243,20 @@ impl Default for PanelData {
             timer: GAUGE_TIMER,
             last_level: 0,
             last_promised: 0,
-            satisfied: true,
-            promised_satisfied: true,
+            last_unloaded_links: 0,
+            satisfied: false,
+            promised_satisfied: false,
             waiting: false,
             redstone_powered: false,
+            force_clear_promises: false,
             targeting: Vec::new(),
             targeted_by: Vec::new(),
+            targeted_by_links: Vec::new(),
             recipe_address: String::new(),
             recipe_output: 1,
             promise_clearing_interval: -1,
             craft: Vec::new(),
-            promises: Vec::new(),
+            restocker_promises: RequestPromiseQueue::default(),
         }
     }
 }
@@ -260,15 +278,7 @@ impl PanelData {
         }
     }
 
-    fn promised_total(&self) -> i32 {
-        self.promises
-            .iter()
-            .filter(|p| p.stack.stack.item.id == self.filter.item.id)
-            .map(|p| p.stack.count)
-            .sum()
-    }
-
-    fn write_nbt(&self, restocker: bool) -> NbtCompound {
+    fn write_nbt(&self, restocker: bool, client_packet: bool) -> NbtCompound {
         let mut c = NbtCompound::new();
         let mut f = NbtCompound::new();
         if !self.filter.is_empty() {
@@ -280,7 +290,7 @@ impl PanelData {
         c.put_int("Timer", self.timer);
         c.put_int("LastLevel", self.last_level);
         c.put_int("LastPromised", self.last_promised);
-        c.put_int("LastUnloadedLinks", 0);
+        c.put_int("LastUnloadedLinks", self.last_unloaded_links);
         c.put_bool("Satisfied", self.satisfied);
         c.put_bool("PromisedSatisfied", self.promised_satisfied);
         c.put_bool("Waiting", self.waiting);
@@ -303,7 +313,15 @@ impl PanelData {
                     .collect(),
             ),
         );
-        c.put("TargetedByLinks", NbtTag::List(Vec::new()));
+        c.put(
+            "TargetedByLinks",
+            NbtTag::List(
+                self.targeted_by_links
+                    .iter()
+                    .map(|conn| NbtTag::Compound(conn.write_nbt()))
+                    .collect(),
+            ),
+        );
         c.put_string("RecipeAddress", self.recipe_address.clone());
         c.put_int("RecipeOutput", self.recipe_output);
         c.put_int("PromiseClearingInterval", self.promise_clearing_interval);
@@ -323,25 +341,8 @@ impl PanelData {
                     .collect(),
             ),
         );
-        if restocker {
-            let mut promises = NbtCompound::new();
-            let list: Vec<NbtTag> = self
-                .promises
-                .iter()
-                .map(|p| {
-                    let mut entry = NbtCompound::new();
-                    entry.put_int("ticks_existed", p.ticks_existed);
-                    let mut big = NbtCompound::new();
-                    let mut s = NbtCompound::new();
-                    p.stack.stack.write_item_stack(&mut s);
-                    big.put_compound("item_stack", s);
-                    big.put_int("count", p.stack.count);
-                    entry.put_compound("promised_stack", big);
-                    NbtTag::Compound(entry)
-                })
-                .collect();
-            promises.put("List", NbtTag::List(list));
-            c.put_compound("Promises", promises);
+        if restocker && !client_packet {
+            c.put_compound("Promises", self.restocker_promises.write_nbt());
         }
         c
     }
@@ -361,8 +362,9 @@ impl PanelData {
         p.timer = c.get_int("Timer").unwrap_or(GAUGE_TIMER);
         p.last_level = c.get_int("LastLevel").unwrap_or(0);
         p.last_promised = c.get_int("LastPromised").unwrap_or(0);
-        p.satisfied = c.get_bool("Satisfied").unwrap_or(true);
-        p.promised_satisfied = c.get_bool("PromisedSatisfied").unwrap_or(true);
+        p.last_unloaded_links = c.get_int("LastUnloadedLinks").unwrap_or(0);
+        p.satisfied = c.get_bool("Satisfied").unwrap_or(false);
+        p.promised_satisfied = c.get_bool("PromisedSatisfied").unwrap_or(false);
         p.waiting = c.get_bool("Waiting").unwrap_or(false);
         p.redstone_powered = c.get_bool("RedstonePowered").unwrap_or(false);
         if let Some(list) = c.get_list("Targeting") {
@@ -373,6 +375,12 @@ impl PanelData {
         }
         if let Some(list) = c.get_list("TargetedBy") {
             p.targeted_by = list
+                .iter()
+                .filter_map(|t| PanelConnection::read_nbt(t.extract_compound()?))
+                .collect();
+        }
+        if let Some(list) = c.get_list("TargetedByLinks") {
+            p.targeted_by_links = list
                 .iter()
                 .filter_map(|t| PanelConnection::read_nbt(t.extract_compound()?))
                 .collect();
@@ -395,25 +403,8 @@ impl PanelData {
                 })
                 .collect();
         }
-        if let Some(promises) = c
-            .get_compound("Promises")
-            .and_then(|pr| pr.get_list("List"))
-        {
-            p.promises = promises
-                .iter()
-                .filter_map(|t| {
-                    let e = t.extract_compound()?;
-                    let big = e.get_compound("promised_stack")?;
-                    let stack = ItemStack::read_item_stack(big.get_compound("item_stack")?)?;
-                    Some(RequestPromise {
-                        ticks_existed: e.get_int("ticks_existed").unwrap_or(0),
-                        stack: BigItemStack {
-                            stack,
-                            count: big.get_int("count").unwrap_or(1).max(1),
-                        },
-                    })
-                })
-                .collect();
+        if let Some(promises) = c.get_compound("Promises") {
+            p.restocker_promises = RequestPromiseQueue::read_nbt(promises);
         }
         p
     }
@@ -421,6 +412,7 @@ impl PanelData {
 
 struct PanelBlockState {
     restocker: bool,
+    redraw: bool,
     panels: [PanelData; 4],
     lazy_countdown: i32,
 }
@@ -429,11 +421,9 @@ impl Default for PanelBlockState {
     fn default() -> Self {
         Self {
             restocker: false,
+            redraw: true,
             panels: [
-                PanelData {
-                    active: true,
-                    ..PanelData::default()
-                },
+                PanelData::default(),
                 PanelData::default(),
                 PanelData::default(),
                 PanelData::default(),
@@ -466,17 +456,12 @@ impl FactoryPanelBlockEntity {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         s.restocker = nbt.get_bool("Restocker").unwrap_or(false);
-        let mut any_saved = false;
         for slot in PanelSlot::ALL {
             if let Some(panel_nbt) = nbt.get_compound(slot.nbt_name()) {
                 s.panels[slot.index()] = PanelData::read_nbt(panel_nbt);
-                any_saved = true;
             } else {
                 s.panels[slot.index()].active = false;
             }
-        }
-        if !any_saved {
-            s.panels[0].active = true;
         }
         drop(s);
         be
@@ -488,10 +473,132 @@ impl FactoryPanelBlockEntity {
         }
     }
 
+    #[must_use]
+    pub fn is_restocker(&self) -> bool {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .restocker
+    }
+
+    #[must_use]
+    pub fn active_panels(&self) -> usize {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .panels
+            .iter()
+            .filter(|p| p.active)
+            .count()
+    }
+
+    /// `FactoryPanelBlockEntity.addPanel`.
+    pub fn add_panel(&self, world: &Arc<World>, slot: PanelSlot, frequency: Uuid) -> bool {
+        let active_after = {
+            let mut s = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let p = &mut s.panels[slot.index()];
+            if p.active {
+                return false;
+            }
+            p.active = true;
+            p.network = frequency;
+            s.redraw = true;
+            s.panels.iter().filter(|panel| panel.active).count()
+        };
+        self.sync(world);
+        if active_after > 1 {
+            world.play_sound_fine(
+                Sound::BlockCopperPlace,
+                SoundCategory::Blocks,
+                &self.position.to_centered_f64(),
+                1.0,
+                0.8,
+            );
+        }
+        true
+    }
+
+    /// `FactoryPanelBlockEntity.removePanel`.
+    pub fn remove_panel(&self, world: &Arc<World>, slot: PanelSlot) -> bool {
+        let (targets, sources) = {
+            let mut s = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let p = &mut s.panels[slot.index()];
+            if !p.active {
+                return false;
+            }
+            let targets = std::mem::take(&mut p.targeting);
+            let sources: Vec<PanelPos> = std::mem::take(&mut p.targeted_by)
+                .into_iter()
+                .map(|c| c.from)
+                .collect();
+            *p = PanelData::default();
+            s.redraw = true;
+            (targets, sources)
+        };
+        let self_pos = PanelPos {
+            pos: self.position,
+            slot,
+        };
+        disconnect_peers(world, self_pos, &targets, &sources);
+        let remaining = self.active_panels();
+        if remaining > 0 {
+            world.play_sound_fine(
+                Sound::BlockCopperBreak,
+                SoundCategory::Blocks,
+                &self.position.to_centered_f64(),
+                1.0,
+                0.8,
+            );
+        }
+        self.sync(world);
+        true
+    }
+
+    /// Called by `PackagerBlockEntity::submit_new_arrivals` when items enter
+    /// this Restocker gauge's attached inventory.
+    pub(super) fn item_entered_restocker(&self, stack: &ItemStack, amount: i32) {
+        let mut s = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !s.restocker {
+            return;
+        }
+        for p in &mut s.panels {
+            if p.active {
+                p.restocker_promises.item_entered_system(stack, amount);
+            }
+        }
+    }
+
+    /// `FactoryPanelBlockEntity.getRestockedPackager`.
+    fn restocked_packager(&self, world: &Arc<World>) -> Option<Arc<PackagerBlockEntity>> {
+        if !self.is_restocker() {
+            return None;
+        }
+        let state = world.get_block_state_id(&self.position);
+        let attached_dir = attached_direction(state);
+        let behind = self.position.offset(attached_dir.to_offset());
+        if !world.level.is_chunk_loaded(&behind.chunk_position()) {
+            return None;
+        }
+        let pkg = packager::packager_at(world, &behind)?;
+        (!pkg.is_repackager()).then_some(pkg)
+    }
+
     /// Detects if this factory gauge is attached directly to a `create:packager`
     /// (not a repackager), switching into Restocker mode.
     fn check_restocker(&self, world: &Arc<World>) {
         let state = world.get_block_state_id(&self.position);
+        if Block::from_state_id(state).name != FACTORY_GAUGE {
+            return;
+        }
         let attached_dir = attached_direction(state);
         let behind = self.position.offset(attached_dir.to_offset());
         let is_packager = world.get_block(&behind).name == packager::PACKAGER;
@@ -501,13 +608,13 @@ impl FactoryPanelBlockEntity {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if s.restocker != is_packager {
             s.restocker = is_packager;
+            s.redraw = true;
             drop(s);
             self.sync(world);
         }
     }
 
-    /// Sets network, filter, count, and target address on `slot` (used by config
-    /// packets and tests).
+    /// Sets network, filter, count, and target address on `slot`.
     pub fn configure_slot(
         &self,
         world: &Arc<World>,
@@ -535,23 +642,21 @@ impl FactoryPanelBlockEntity {
         if let Some(addr) = address {
             p.recipe_address = addr;
         }
+        s.redraw = true;
         drop(s);
         self.sync(world);
     }
 
-    fn is_any_satisfied_output(&self) -> bool {
-        let s = self
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        s.panels
-            .iter()
-            .any(|p| p.active && p.count > 0 && !p.filter.is_empty() && p.satisfied)
-    }
-
     #[expect(clippy::too_many_lines)]
     fn tick_panels(&self, world: &Arc<World>) {
-        // Lazy check for restocker mode every 20 ticks.
+        let world_age = world
+            .level_time
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .world_age;
+        stock_link::tick_network_promises(world_age);
+
+        // Lazy check for restocker mode and empty block cleanup every 20 ticks.
         let run_lazy = {
             let mut s = self
                 .state
@@ -566,18 +671,23 @@ impl FactoryPanelBlockEntity {
             }
         };
         if run_lazy {
+            if self.active_panels() == 0 {
+                world.set_block_state(
+                    &self.position,
+                    Block::AIR.default_state.id,
+                    BlockFlags::NOTIFY_ALL,
+                );
+                return;
+            }
             self.check_restocker(world);
         }
 
-        let restocker = self
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .restocker;
-        let state_id = world.get_block_state_id(&self.position);
-        let attached_pos = self
-            .position
-            .offset(attached_direction(state_id).to_offset());
+        let restocker = self.is_restocker();
+        let restocker_pkg = if restocker {
+            self.restocked_packager(world)
+        } else {
+            None
+        };
 
         let mut any_changed = false;
         for slot in PanelSlot::ALL {
@@ -587,14 +697,22 @@ impl FactoryPanelBlockEntity {
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
                 let p = &s.panels[slot.index()];
-                if !p.active || p.filter.is_empty() {
+                if !p.active {
                     continue;
                 }
                 p.clone()
             };
 
-            let in_storage = if restocker {
-                packager::packager_at(world, &attached_pos).map_or(0, |pkg| {
+            let unloaded_links = if restocker {
+                i32::from(restocker_pkg.is_none())
+            } else {
+                stock_link::unloaded_link_count(world, snapshot.network)
+            };
+
+            let in_storage = if snapshot.filter.is_empty() {
+                0
+            } else if restocker {
+                restocker_pkg.as_ref().map_or(0, |pkg| {
                     pkg.get_available_items(world)
                         .get_count_of(&snapshot.filter)
                 })
@@ -604,59 +722,112 @@ impl FactoryPanelBlockEntity {
             };
 
             let demand = snapshot.demand();
-            let (should_request, new_promised) = {
+            let expiry = snapshot.expiry_ticks();
+
+            // Tick restocker promises and query promised count.
+            let promised = if snapshot.filter.is_empty() {
+                0
+            } else if restocker {
                 let mut s = self
                     .state
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
                 let p = &mut s.panels[slot.index()];
-                // Expire old promises.
-                let expiry = p.expiry_ticks();
-                for pr in &mut p.promises {
-                    pr.ticks_existed += 1;
+                p.restocker_promises.tick();
+                if p.force_clear_promises {
+                    p.restocker_promises.force_clear(&snapshot.filter);
+                    p.timer = GAUGE_TIMER / 2;
+                    p.force_clear_promises = false;
                 }
-                if let Some(max_ticks) = expiry {
-                    p.promises.retain(|pr| pr.ticks_existed < max_ticks);
+                p.restocker_promises
+                    .get_total_promised_and_remove_expired(&snapshot.filter, expiry)
+                    .0
+            } else {
+                let force_clear = {
+                    let mut s = self
+                        .state
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    let p = &mut s.panels[slot.index()];
+                    let fc = p.force_clear_promises;
+                    if fc {
+                        p.force_clear_promises = false;
+                        p.timer = GAUGE_TIMER / 2;
+                    }
+                    fc
+                };
+                if force_clear {
+                    stock_link::force_clear_network_promises(snapshot.network, &snapshot.filter);
                 }
-                // Deduct fulfilled promises once storage catches up.
-                if in_storage >= demand {
-                    p.promises.clear();
-                }
-                let promised = p.promised_total();
-                let sat = in_storage >= demand;
-                let prom_sat = in_storage + promised >= demand;
+                stock_link::get_network_promised(snapshot.network, &snapshot.filter, expiry)
+            };
+
+            let should_satisfy = snapshot.filter.is_empty() || in_storage >= demand;
+            let should_promise_satisfy =
+                snapshot.filter.is_empty() || in_storage + promised >= demand;
+            let should_wait = unloaded_links > 0;
+
+            let (should_request, became_satisfied) = {
+                let mut s = self
+                    .state
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let p = &mut s.panels[slot.index()];
+                let newly_sat = !p.satisfied && should_satisfy && demand > 0;
                 if p.last_level != in_storage
                     || p.last_promised != promised
-                    || p.satisfied != sat
-                    || p.promised_satisfied != prom_sat
+                    || p.last_unloaded_links != unloaded_links
+                    || p.satisfied != should_satisfy
+                    || p.promised_satisfied != should_promise_satisfy
+                    || p.waiting != should_wait
                 {
                     p.last_level = in_storage;
                     p.last_promised = promised;
-                    p.satisfied = sat;
-                    p.promised_satisfied = prom_sat;
+                    p.last_unloaded_links = unloaded_links;
+                    p.satisfied = should_satisfy;
+                    p.promised_satisfied = should_promise_satisfy;
+                    p.waiting = should_wait;
                     any_changed = true;
                 }
                 let can_req = (restocker || !p.targeted_by.is_empty())
+                    && !p.filter.is_empty()
                     && demand > 0
-                    && !sat
-                    && !prom_sat
-                    && !p.redstone_powered
-                    && !p.recipe_address.is_empty();
+                    && !should_satisfy
+                    && !should_promise_satisfy
+                    && !should_wait
+                    && !p.redstone_powered;
                 let mut fire = false;
                 if can_req {
                     if p.timer > 0 {
-                        p.timer -= 1;
+                        p.timer = p.timer.min(GAUGE_TIMER) - 1;
                     } else {
                         p.timer = GAUGE_TIMER;
-                        fire = true;
+                        fire = !p.recipe_address.trim().is_empty();
                     }
                 }
-                (fire, promised)
+                (fire, newly_sat)
             };
+
+            if became_satisfied {
+                world.play_sound_fine(
+                    Sound::BlockNoteBlockChime,
+                    SoundCategory::Blocks,
+                    &self.position.to_centered_f64(),
+                    0.125,
+                    1.0,
+                );
+            }
 
             if should_request {
                 if restocker {
-                    self.try_restock(world, slot, in_storage, new_promised, demand);
+                    self.try_restock(
+                        world,
+                        slot,
+                        restocker_pkg.as_ref(),
+                        in_storage,
+                        promised,
+                        demand,
+                    );
                 } else {
                     self.try_recipe_request(world, slot);
                 }
@@ -664,15 +835,6 @@ impl FactoryPanelBlockEntity {
             }
         }
 
-        // Update block `powered` state from satisfied gauges.
-        let want_powered = self.is_any_satisfied_output();
-        let cur_powered = mods::state_prop(state_id, "powered") == Some("true");
-        if want_powered != cur_powered {
-            let block = Block::from_state_id(state_id);
-            let next = set_props(block, state_id, &[("powered", bool_str(want_powered))]);
-            world.set_block_state(&self.position, next, BlockFlags::NOTIFY_ALL);
-            world.update_neighbors(&self.position, None);
-        }
         if any_changed {
             self.sync(world);
         }
@@ -682,10 +844,14 @@ impl FactoryPanelBlockEntity {
         &self,
         world: &Arc<World>,
         slot: PanelSlot,
+        restocker_pkg: Option<&Arc<PackagerBlockEntity>>,
         in_storage: i32,
         promised: i32,
         demand: i32,
     ) {
+        let Some(pkg) = restocker_pkg else {
+            return;
+        };
         let (network, filter_item, address) = {
             let s = self
                 .state
@@ -694,7 +860,20 @@ impl FactoryPanelBlockEntity {
             let p = &s.panels[slot.index()];
             (p.network, p.filter.clone(), p.recipe_address.clone())
         };
-        let available = stock_link::summary_of_network(world, network).get_count_of(&filter_item);
+        if filter_item.is_empty() {
+            return;
+        }
+        let self_pos = PanelPos {
+            pos: self.position,
+            slot,
+        };
+        let ignored = pkg.target_inventory_key(world);
+        let available = stock_link::summary_of_network_ignoring(world, network, ignored)
+            .get_count_of(&filter_item);
+        if available <= 0 {
+            send_panel_effect(world, self_pos, self_pos, false);
+            return;
+        }
         let max_order = i32::from(filter_item.get_max_stack_size().max(1)) * 9;
         let needed = (demand - promised - in_storage)
             .clamp(0, max_order)
@@ -702,104 +881,144 @@ impl FactoryPanelBlockEntity {
         if needed <= 0 {
             return;
         }
-        let order = [BigItemStack {
-            stack: filter_item.copy_with_count(1),
-            count: needed,
-        }];
-        if stock_link::broadcast_package_request(
+        let order = [BigItemStack::new(filter_item.copy_with_count(1), needed)];
+        let ctx = package::simple_order_context(&order);
+        send_panel_effect(world, self_pos, self_pos, true);
+        if stock_link::broadcast_package_request_ignoring(
             world,
             network,
             RequestType::Restock,
             &order,
-            None,
+            Some(ctx),
+            ignored,
             &address,
         ) {
             let mut s = self
                 .state
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            s.panels[slot.index()].promises.push(RequestPromise {
-                ticks_existed: 0,
-                stack: BigItemStack {
-                    stack: filter_item.copy_with_count(1),
-                    count: needed,
-                },
-            });
+            s.panels[slot.index()]
+                .restocker_promises
+                .add(&filter_item, needed);
         }
     }
 
+    #[expect(clippy::too_many_lines)]
     fn try_recipe_request(&self, world: &Arc<World>, slot: PanelSlot) {
-        let (targeted_by, filter_item, output_count, address) = {
+        struct ItemConnections {
+            item: ItemStack,
+            total_amount: i32,
+            sources: Vec<PanelPos>,
+        }
+
+        let (panel_net, targeted_by, filter_item, output_count, address, craft) = {
             let s = self
                 .state
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             let p = &s.panels[slot.index()];
             (
+                p.network,
                 p.targeted_by.clone(),
                 p.filter.clone(),
                 p.recipe_output,
                 p.recipe_address.clone(),
+                p.craft.clone(),
             )
         };
         let to_pos = PanelPos {
             pos: self.position,
             slot,
         };
-        let mut inputs: Vec<(PanelPos, Uuid, ItemStack, i32)> = Vec::new();
+
+        // Consolidate incoming connections per (network, item) just like
+        // `FactoryPanelBehaviour.tickRequests`.
+        let mut consolidated: HashMap<Uuid, Vec<ItemConnections>> = HashMap::new();
         for conn in &targeted_by {
             let Some(src_be) = panel_at(world, &conn.from.pos) else {
-                send_panel_effect(world, conn.from, to_pos, false);
                 return;
             };
-            let (src_net, src_item) = {
+            let (src_active, src_net, src_item) = {
                 let s = src_be
                     .state
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
                 let sp = &s.panels[conn.from.slot.index()];
-                (sp.network, sp.filter.clone())
+                (sp.active, sp.network, sp.filter.clone())
             };
-            if src_item.is_empty() {
-                send_panel_effect(world, conn.from, to_pos, false);
+            if !src_active {
                 return;
             }
-            let avail = stock_link::summary_of_network(world, src_net).get_count_of(&src_item);
-            if avail < conn.amount {
-                send_panel_effect(world, conn.from, to_pos, false);
-                return;
+            let group = consolidated.entry(src_net).or_default();
+            if let Some(existing) = group
+                .iter_mut()
+                .find(|entry| entry.item.are_items_and_components_equal(&src_item))
+            {
+                existing.total_amount += conn.amount;
+                existing.sources.push(conn.from);
+            } else {
+                group.push(ItemConnections {
+                    item: src_item,
+                    total_amount: conn.amount,
+                    sources: vec![conn.from],
+                });
             }
-            inputs.push((conn.from, src_net, src_item, conn.amount));
         }
 
-        // All inputs are available -> dispatch package requests per input network.
-        for (from, net, item, amount) in inputs {
-            let order = [BigItemStack {
-                stack: item.copy_with_count(1),
-                count: amount,
-            }];
-            let ok = stock_link::broadcast_package_request(
+        let mut failed = false;
+        let mut to_request: HashMap<Uuid, Vec<BigItemStack>> = HashMap::new();
+        for (net, entries) in &consolidated {
+            let summary = stock_link::summary_of_network(world, *net);
+            for entry in entries {
+                let ok = entry.total_amount > 0
+                    && !entry.item.is_empty()
+                    && summary.get_count_of(&entry.item) >= entry.total_amount;
+                for &from in &entry.sources {
+                    send_panel_effect(world, from, to_pos, ok);
+                }
+                if ok {
+                    to_request.entry(*net).or_default().push(BigItemStack::new(
+                        entry.item.copy_with_count(1),
+                        entry.total_amount,
+                    ));
+                } else {
+                    failed = true;
+                }
+            }
+        }
+        if failed || to_request.is_empty() {
+            return;
+        }
+
+        let craft_pattern: Vec<BigItemStack> = craft
+            .iter()
+            .map(|stack| {
+                if stack.is_empty() {
+                    BigItemStack::new(ItemStack::EMPTY.clone(), 0)
+                } else {
+                    BigItemStack::new(stack.copy_with_count(1), 1)
+                }
+            })
+            .collect();
+        let craft_opt = (!craft_pattern.is_empty()).then_some(craft_pattern.as_slice());
+
+        let mut any_sent = false;
+        for (net, stacks) in &to_request {
+            let order_ctx = package::order_context_with_crafts(stacks, craft_opt);
+            if stock_link::broadcast_package_request(
                 world,
-                net,
+                *net,
                 RequestType::Restock,
-                &order,
-                None,
+                stacks,
+                Some(order_ctx),
                 &address,
-            );
-            send_panel_effect(world, from, to_pos, ok);
+            ) {
+                any_sent = true;
+            }
         }
-
-        let mut s = self
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        s.panels[slot.index()].promises.push(RequestPromise {
-            ticks_existed: 0,
-            stack: BigItemStack {
-                stack: filter_item.copy_with_count(1),
-                count: output_count,
-            },
-        });
+        if any_sent && !filter_item.is_empty() {
+            stock_link::add_network_promise(panel_net, &filter_item, output_count);
+        }
     }
 
     fn open_set_item_menu(self: &Arc<Self>, player: &Player, slot: PanelSlot) {
@@ -817,6 +1036,7 @@ impl FactoryPanelBlockEntity {
         ghost.set_stack(0, cur);
         let factory = SetItemScreenFactory {
             panel: Arc::downgrade(self),
+            world: Arc::downgrade(&player.world()),
             slot,
             ghost,
         };
@@ -827,6 +1047,24 @@ impl FactoryPanelBlockEntity {
         };
         if panel_pos.encode(&mut extra) {
             let _ = player.open_modded_screen(&factory, menu_id, &extra, Some(self.position));
+        }
+    }
+
+    fn write_data(&self, nbt: &mut NbtCompound, client_packet: bool) {
+        let mut s = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        nbt.put_bool("Restocker", s.restocker);
+        for slot in PanelSlot::ALL {
+            let p = &s.panels[slot.index()];
+            if p.active {
+                nbt.put_compound(slot.nbt_name(), p.write_nbt(s.restocker, client_packet));
+            }
+        }
+        if client_packet && s.redraw {
+            nbt.put_compound("Redraw", NbtCompound::new());
+            s.redraw = false;
         }
     }
 }
@@ -845,17 +1083,7 @@ impl BlockEntity for FactoryPanelBlockEntity {
     }
 
     fn write_nbt(&self, nbt: &mut NbtCompound) {
-        let s = self
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        nbt.put_bool("Restocker", s.restocker);
-        for slot in PanelSlot::ALL {
-            let p = &s.panels[slot.index()];
-            if p.active {
-                nbt.put_compound(slot.nbt_name(), p.write_nbt(s.restocker));
-            }
-        }
+        self.write_data(nbt, false);
     }
 
     fn from_nbt(nbt: &NbtCompound, position: BlockPos) -> Self
@@ -867,8 +1095,53 @@ impl BlockEntity for FactoryPanelBlockEntity {
 
     fn chunk_data_nbt(&self) -> Option<NbtCompound> {
         let mut nbt = NbtCompound::new();
-        self.write_nbt(&mut nbt);
+        self.write_data(&mut nbt, true);
         Some(nbt)
+    }
+
+    fn on_block_replaced(self: Arc<Self>, world: &Arc<World>, position: &BlockPos) {
+        let (active_count, to_disconnect) = {
+            let mut s = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut count = 0usize;
+            let mut list = Vec::new();
+            for slot in PanelSlot::ALL {
+                let p = &mut s.panels[slot.index()];
+                if p.active {
+                    count += 1;
+                    let targets = std::mem::take(&mut p.targeting);
+                    let sources: Vec<PanelPos> = std::mem::take(&mut p.targeted_by)
+                        .into_iter()
+                        .map(|c| c.from)
+                        .collect();
+                    list.push((slot, targets, sources));
+                }
+            }
+            (count, list)
+        };
+        for (slot, targets, sources) in to_disconnect {
+            disconnect_peers(
+                world,
+                PanelPos {
+                    pos: *position,
+                    slot,
+                },
+                &targets,
+                &sources,
+            );
+        }
+        // `FactoryPanelBlockEntity.destroy`: drop extra gauges beyond the 1st.
+        if active_count > 1
+            && let Some(item) = Item::from_registry_key(FACTORY_GAUGE)
+        {
+            world.drop_stack_at(
+                position.to_centered_f64(),
+                Vector3::default(),
+                ItemStack::new((active_count - 1) as u8, item),
+            );
+        }
     }
 
     fn as_any(&self) -> &dyn Any {
@@ -876,8 +1149,43 @@ impl BlockEntity for FactoryPanelBlockEntity {
     }
 }
 
+fn disconnect_peers(
+    world: &Arc<World>,
+    self_pos: PanelPos,
+    targets: &[PanelPos],
+    sources: &[PanelPos],
+) {
+    for &src in sources {
+        if let Some(other) = panel_at(world, &src.pos) {
+            let mut os = other
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            os.panels[src.slot.index()]
+                .targeting
+                .retain(|&t| t != self_pos);
+            drop(os);
+            other.sync(world);
+        }
+    }
+    for &dst in targets {
+        if let Some(other) = panel_at(world, &dst.pos) {
+            let mut os = other
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            os.panels[dst.slot.index()]
+                .targeted_by
+                .retain(|c| c.from != self_pos);
+            drop(os);
+            other.sync(world);
+        }
+    }
+}
+
 struct SetItemScreenHandler {
     panel: Weak<FactoryPanelBlockEntity>,
+    world: Weak<World>,
     slot: PanelSlot,
     ghost: Arc<SlotBuffer>,
     behaviour: ScreenHandlerBehaviour,
@@ -904,11 +1212,35 @@ impl ScreenHandler for SetItemScreenHandler {
         ItemStack::EMPTY.clone()
     }
 
-    fn on_closed(&mut self, _player: &dyn InventoryPlayer) {}
+    /// `FactoryPanelSetItemMenu.saveData`: persist ghost slot filter on menu close.
+    fn on_closed(&mut self, _player: &dyn InventoryPlayer) {
+        let (Some(panel), Some(world)) = (self.panel.upgrade(), self.world.upgrade()) else {
+            return;
+        };
+        let stack = self.ghost.stack_in_slot(0);
+        if filter::is_filter_item(&stack) {
+            play_deny_sound(&world, &panel.position);
+            return;
+        }
+        let item = if stack.is_empty() {
+            ItemStack::EMPTY.clone()
+        } else {
+            stack.copy_with_count(1)
+        };
+        panel.configure_slot(&world, self.slot, None, Some(item), None, None);
+        world.play_sound_fine(
+            Sound::EntityItemFrameAddItem,
+            SoundCategory::Blocks,
+            &panel.position.to_centered_f64(),
+            0.25,
+            0.1,
+        );
+    }
 }
 
 struct SetItemScreenFactory {
     panel: Weak<FactoryPanelBlockEntity>,
+    world: Weak<World>,
     slot: PanelSlot,
     ghost: Arc<SlotBuffer>,
 }
@@ -922,6 +1254,7 @@ impl ScreenHandlerFactory for SetItemScreenFactory {
     ) -> Option<SharedScreenHandler> {
         let mut handler = SetItemScreenHandler {
             panel: self.panel.clone(),
+            world: self.world.clone(),
             slot: self.slot,
             ghost: Arc::clone(&self.ghost),
             behaviour: ScreenHandlerBehaviour::new(sync_id, None),
@@ -1025,6 +1358,16 @@ fn send_panel_effect(world: &World, from: PanelPos, to: PanelPos, success: bool)
     world.broadcast_to_chunk(to.pos.chunk_position(), &packet);
 }
 
+fn play_deny_sound(world: &World, pos: &BlockPos) {
+    world.play_sound_fine(
+        Sound::BlockNoteBlockBass,
+        SoundCategory::Blocks,
+        &pos.to_centered_f64(),
+        1.0,
+        0.5,
+    );
+}
+
 /// C2S `FactoryPanelConfigurationPacket` (`create:configure_factory_panel`).
 #[expect(clippy::too_many_lines)]
 pub fn handle_configure(player: &Arc<Player>, data: &[u8]) {
@@ -1112,6 +1455,8 @@ pub fn handle_configure(player: &Arc<Player>, data: &[u8]) {
     let Some(&reset) = rest.get(1) else {
         return;
     };
+    // 10th wire field in Create 6.0.10: `redstoneReset`.
+    let redstone_reset = rest.get(2).copied().unwrap_or(0);
 
     if player.is_spectator() || !player.may_build() {
         return;
@@ -1126,29 +1471,38 @@ pub fn handle_configure(player: &Arc<Player>, data: &[u8]) {
         return;
     };
 
-    {
+    let reset_peers = {
         let mut s = be
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let p = &mut s.panels[panel_pos.slot.index()];
         if reset != 0 {
+            let targets = std::mem::take(&mut p.targeting);
+            let sources: Vec<PanelPos> = std::mem::take(&mut p.targeted_by)
+                .into_iter()
+                .map(|c| c.from)
+                .collect();
+            p.targeted_by_links.clear();
             p.recipe_address.clear();
             p.recipe_output = 1;
             p.promise_clearing_interval = -1;
             p.craft.clear();
-            p.promises.clear();
-            p.targeted_by.clear();
-            p.targeting.clear();
+            p.force_clear_promises = true;
             p.filter = ItemStack::EMPTY.clone();
             p.count = 0;
+            s.redraw = true;
+            Some((targets, sources))
+        } else if redstone_reset != 0 {
+            p.targeted_by_links.clear();
+            None
         } else {
             p.recipe_address = address;
             p.recipe_output = output_amount.0.max(1);
             p.promise_clearing_interval = promise_interval.0;
             p.craft = craft;
             if clear_promises != 0 {
-                p.promises.clear();
+                p.force_clear_promises = true;
             }
             for (from, amt) in input_amounts {
                 if let Some(conn) = p.targeted_by.iter_mut().find(|c| c.from == from) {
@@ -1159,7 +1513,11 @@ pub fn handle_configure(player: &Arc<Player>, data: &[u8]) {
                 p.targeted_by.retain(|c| c.from != rem);
                 p.targeting.retain(|&t| t != rem);
             }
+            None
         }
+    };
+    if let Some((targets, sources)) = reset_peers {
+        disconnect_peers(&world, panel_pos, &targets, &sources);
     }
     if let Some(rem) = remove_conn
         && let Some(other) = panel_at(&world, &rem.pos)
@@ -1189,13 +1547,19 @@ pub fn handle_connect(player: &Arc<Player>, data: &[u8]) {
     let Some(&relocate) = rest.first() else {
         return;
     };
-    if player.is_spectator() || !player.may_build() || relocate != 0 || from_pos == to_pos {
+    if player.is_spectator() || !player.may_build() || from_pos == to_pos {
         return;
     }
     let world = player.world();
     if !world.level.is_chunk_loaded(&to_pos.pos.chunk_position())
         || !world.block_within_reach(player, &to_pos.pos, 40.0)
     {
+        return;
+    }
+    if relocate != 0 {
+        // In `FactoryPanelConnectionPacket.applySettings`: `toPos` is the
+        // existing panel being relocated, and `fromPos` is the destination.
+        relocate_panel(player, &world, to_pos, from_pos);
         return;
     }
     let (Some(from_be), Some(to_be)) = (
@@ -1212,7 +1576,8 @@ pub fn handle_connect(player: &Arc<Player>, data: &[u8]) {
         return;
     }
     let tp = &mut ts.panels[to_pos.slot.index()];
-    if tp.targeted_by.len() >= 9 || tp.targeted_by.iter().any(|c| c.from == from_pos) {
+    if !tp.active || tp.targeted_by.len() >= 9 || tp.targeted_by.iter().any(|c| c.from == from_pos)
+    {
         return;
     }
     tp.targeted_by.push(PanelConnection {
@@ -1226,7 +1591,7 @@ pub fn handle_connect(player: &Arc<Player>, data: &[u8]) {
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let fp = &mut fs.panels[from_pos.slot.index()];
-    if !fp.targeting.contains(&to_pos) {
+    if fp.active && !fp.targeting.contains(&to_pos) {
         fp.targeting.push(to_pos);
     }
     drop(fs);
@@ -1234,19 +1599,366 @@ pub fn handle_connect(player: &Arc<Player>, data: &[u8]) {
     to_be.sync(&world);
 }
 
+/// `FactoryPanelBehaviour.moveTo`: relocates `old_pos` to `new_pos`.
+#[expect(clippy::too_many_lines)]
+fn relocate_panel(player: &Arc<Player>, world: &Arc<World>, old_pos: PanelPos, new_pos: PanelPos) {
+    if !world.level.is_chunk_loaded(&new_pos.pos.chunk_position())
+        || !world.is_in_build_limit(new_pos.pos)
+    {
+        return;
+    }
+    let Some(old_be) = panel_at(world, &old_pos.pos) else {
+        return;
+    };
+    let old_state = world.get_block_state_id(&old_pos.pos);
+    let existing_state = world.get_block_state_id(&new_pos.pos);
+    let existing_block = Block::from_state_id(existing_state);
+    let is_other_gauge = existing_block.name == FACTORY_GAUGE;
+    if existing_block.id != Block::AIR.id && !is_other_gauge {
+        return;
+    }
+    if is_other_gauge && existing_state != old_state {
+        return;
+    }
+    if let Some(dest_be) = panel_at(world, &new_pos.pos)
+        && dest_be
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .panels[new_pos.slot.index()]
+        .active
+    {
+        return;
+    }
+
+    let moved = {
+        let s = old_be
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let p = &s.panels[old_pos.slot.index()];
+        if !p.active {
+            return;
+        }
+        let within_24 = |a: BlockPos, b: BlockPos| {
+            let dx = f64::from(a.0.x - b.0.x);
+            let dy = f64::from(a.0.y - b.0.y);
+            let dz = f64::from(a.0.z - b.0.z);
+            dx * dx + dy * dy + dz * dz < 24.0 * 24.0
+        };
+        if p.targeted_by_links
+            .iter()
+            .any(|c| !within_24(c.from.pos, new_pos.pos))
+            || p.targeted_by
+                .iter()
+                .any(|c| !within_24(c.from.pos, new_pos.pos))
+            || p.targeting.iter().any(|t| !within_24(t.pos, new_pos.pos))
+        {
+            return;
+        }
+        p.clone()
+    };
+
+    if !is_other_gauge {
+        world.set_block_state(&new_pos.pos, old_state, BlockFlags::NOTIFY_ALL);
+        if world.get_block_entity(&new_pos.pos).is_none() {
+            world.add_block_entity(Arc::new(FactoryPanelBlockEntity::new(new_pos.pos)));
+        }
+    }
+    let Some(new_be) = panel_at(world, &new_pos.pos) else {
+        return;
+    };
+    {
+        let mut ns = new_be
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        ns.panels[new_pos.slot.index()] = moved.clone();
+        ns.redraw = true;
+    };
+    {
+        let mut os = old_be
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        os.panels[old_pos.slot.index()] = PanelData::default();
+        os.redraw = true;
+    };
+    for &target in &moved.targeting {
+        if let Some(tbe) = panel_at(world, &target.pos) {
+            let mut ts = tbe
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(conn) = ts.panels[target.slot.index()]
+                .targeted_by
+                .iter_mut()
+                .find(|c| c.from == old_pos)
+            {
+                conn.from = new_pos;
+            }
+            drop(ts);
+            tbe.sync(world);
+        }
+    }
+    for conn in &moved.targeted_by {
+        if let Some(sbe) = panel_at(world, &conn.from.pos) {
+            let mut ss = sbe
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let list = &mut ss.panels[conn.from.slot.index()].targeting;
+            list.retain(|&t| t != old_pos);
+            if !list.contains(&new_pos) {
+                list.push(new_pos);
+            }
+            drop(ss);
+            sbe.sync(world);
+        }
+    }
+    new_be.check_restocker(world);
+    new_be.sync(world);
+    old_be.sync(world);
+    player.send_system_message_raw(
+        &TextComponent::translate("create.factory_panel.relocated", []),
+        true,
+    );
+    world.play_sound_fine(
+        Sound::BlockCopperBreak,
+        SoundCategory::Blocks,
+        &new_pos.pos.to_centered_f64(),
+        1.0,
+        1.0,
+    );
+}
+
 #[must_use]
 pub fn panel_at(world: &World, pos: &BlockPos) -> Option<Arc<FactoryPanelBlockEntity>> {
     inventory::downcast_block_entity(&world.get_block_entity(pos)?)
 }
 
+/// `FactoryPanelBlock.connectedDirection`: the face the gauge points away from
+/// its support block (`Up` on floor, `Down` on ceiling, `facing` on wall).
+#[must_use]
+pub fn connected_direction(state: BlockStateId) -> Option<BlockDirection> {
+    if Block::from_state_id(state).name != FACTORY_GAUGE {
+        return None;
+    }
+    match mods::state_prop(state, "face") {
+        Some("floor") => Some(BlockDirection::Up),
+        Some("ceiling") => Some(BlockDirection::Down),
+        Some("wall") => crate::mods::create::decoration::facing_of(state),
+        _ => None,
+    }
+}
+
 /// The direction pointing INTO the support block behind the gauge.
 fn attached_direction(state: BlockStateId) -> BlockDirection {
-    let facing = crate::mods::create::decoration::facing_of(state).unwrap_or(BlockDirection::North);
-    match mods::state_prop(state, "face") {
-        Some("floor") => BlockDirection::Down,
-        Some("ceiling") => BlockDirection::Up,
-        _ => facing.opposite(),
+    connected_direction(state).map_or(BlockDirection::North, |dir| dir.opposite())
+}
+
+/// `FactoryPanelBlock.canAttachLenient`: any block with a non-empty collision
+/// shape can support a factory gauge.
+fn can_attach_lenient(world: &World, pos: BlockPos, support_dir: BlockDirection) -> bool {
+    let support = pos.offset(support_dir.to_offset());
+    world
+        .get_block_state(&support)
+        .get_block_collision_shapes()
+        .next()
+        .is_some()
+}
+
+/// `FactoryPanelBlock.getStateForPlacement` blockstate properties.
+fn placement_state(
+    block: &Block,
+    clicked_face: BlockDirection,
+    player_facing: BlockDirection,
+    waterlogged: bool,
+) -> BlockStateId {
+    // Vanilla `FaceAttachedHorizontalDirectionalBlock` uses `player_facing.opposite()`
+    // for floor/ceiling; `FactoryPanelBlock.getStateForPlacement` flips `FLOOR` again.
+    let (face, facing) = match clicked_face {
+        BlockDirection::Up => ("floor", player_facing),
+        BlockDirection::Down => ("ceiling", player_facing.opposite()),
+        horiz => ("wall", horiz),
+    };
+    set_props(
+        block,
+        block.default_state.id,
+        &[
+            ("face", face),
+            ("facing", direction_name(facing)),
+            ("powered", "false"),
+            ("waterlogged", bool_str(waterlogged)),
+        ],
+    )
+}
+
+/// `AngleHelper.horizontalAngle` in degrees (`South = 0, East = 90, North = 180, West = 270`).
+const fn horizontal_angle_deg(dir: BlockDirection) -> f64 {
+    match dir {
+        BlockDirection::East => 90.0,
+        BlockDirection::North => 180.0,
+        BlockDirection::West => 270.0,
+        _ => 0.0,
     }
+}
+
+/// `VecHelper.rotateCentered` around X or Y axis by `deg` degrees.
+fn rotate_centered_x(v: (f64, f64, f64), deg: f64) -> (f64, f64, f64) {
+    let rad = deg * (PI / 180.0);
+    let (s, c) = rad.sin_cos();
+    let (dx, dy, dz) = (v.0 - 0.5, v.1 - 0.5, v.2 - 0.5);
+    (dx + 0.5, dy * c - dz * s + 0.5, dy * s + dz * c + 0.5)
+}
+
+fn rotate_centered_y(v: (f64, f64, f64), deg: f64) -> (f64, f64, f64) {
+    let rad = deg * (PI / 180.0);
+    let (s, c) = rad.sin_cos();
+    let (dx, dy, dz) = (v.0 - 0.5, v.1 - 0.5, v.2 - 0.5);
+    (dx * c + dz * s + 0.5, dy + 0.5, -dx * s + dz * c + 0.5)
+}
+
+/// `FactoryPanelBlock.getTargetedSlot`: maps a block-local click position
+/// (`[0, 1]^3`) on `state` to the closest quadrant slot.
+#[must_use]
+pub fn get_targeted_slot_local(state: BlockStateId, local_click: Vector3<f64>) -> PanelSlot {
+    let face = mods::state_prop(state, "face").unwrap_or("floor");
+    let facing = crate::mods::create::decoration::facing_of(state).unwrap_or(BlockDirection::South);
+    let x_rot = match face {
+        "ceiling" => 90.0,
+        "floor" => -90.0,
+        _ => 0.0,
+    };
+    let y_rot = if face == "ceiling" { 180.0 } else { 0.0 } + horizontal_angle_deg(facing);
+    let mut best_dist = f64::MAX;
+    let mut best_slot = PanelSlot::BottomLeft;
+    for slot in PanelSlot::ALL {
+        let (x_off, y_off) = slot.xy_offset();
+        let mut v = (
+            0.25 + f64::from(x_off) * 0.5,
+            0.0,
+            0.25 + f64::from(y_off) * 0.5,
+        );
+        v = rotate_centered_y(v, 180.0);
+        v = rotate_centered_x(v, x_rot + 90.0);
+        v = rotate_centered_y(v, y_rot);
+        let dx = v.0 - local_click.x;
+        let dy = v.1 - local_click.y;
+        let dz = v.2 - local_click.z;
+        let dist = dx * dx + dy * dy + dz * dz;
+        if dist <= best_dist {
+            best_dist = dist;
+            best_slot = slot;
+        }
+    }
+    best_slot
+}
+
+/// `FactoryPanelBlockItem.place`: handles placing a tuned `create:factory_gauge`
+/// onto a support block or adding a quadrant onto an existing factory gauge.
+pub(super) fn place_factory_gauge_item(
+    item: &mut ItemStack,
+    player: &Player,
+    world: &Arc<World>,
+    location: BlockPos,
+    face: BlockDirection,
+    cursor_pos: Vector3<f32>,
+) -> BlockActionResult {
+    let Some(freq) = stock_link::network_from_stack(item) else {
+        play_deny_sound(world, &location);
+        player.send_system_message_raw(
+            &TextComponent::translate("create.factory_panel.tune_before_placing", []),
+            true,
+        );
+        return BlockActionResult::Fail;
+    };
+    let Some(block) = Block::from_item_id(item.item.id) else {
+        return BlockActionResult::Pass;
+    };
+
+    let world_click = Vector3::new(
+        f64::from(location.0.x) + f64::from(cursor_pos.x),
+        f64::from(location.0.y) + f64::from(cursor_pos.y),
+        f64::from(location.0.z) + f64::from(cursor_pos.z),
+    );
+
+    let target_pos = if is_replaceable(world, &location) {
+        location
+    } else {
+        location.offset(face.to_offset())
+    };
+    if !world.is_in_build_limit(target_pos) || world.is_in_spawn_protection(player, &target_pos) {
+        return BlockActionResult::Fail;
+    }
+
+    let local_in_target = Vector3::new(
+        world_click.x - f64::from(target_pos.0.x),
+        world_click.y - f64::from(target_pos.0.y),
+        world_click.z - f64::from(target_pos.0.z),
+    );
+
+    // If the target cell already holds a factory gauge block, add a quadrant to it.
+    let existing_state = world.get_block_state_id(&target_pos);
+    if Block::from_state_id(existing_state).name == FACTORY_GAUGE {
+        let Some(be) = panel_at(world, &target_pos) else {
+            return BlockActionResult::Fail;
+        };
+        let slot = get_targeted_slot_local(existing_state, local_in_target);
+        if !be.add_panel(world, slot, freq) {
+            return BlockActionResult::Fail;
+        }
+        if player.gamemode.load() != GameMode::Creative {
+            item.decrement(1);
+        }
+        player.send_system_message_raw(
+            &TextComponent::translate("create.logistically_linked.connected", []),
+            true,
+        );
+        return BlockActionResult::Success;
+    }
+
+    if !is_replaceable(world, &target_pos)
+        || !can_attach_lenient(world, target_pos, face.opposite())
+    {
+        return BlockActionResult::Fail;
+    }
+
+    let player_facing = player
+        .get_entity()
+        .get_horizontal_facing()
+        .to_block_direction();
+    let waterlogged = existing_state == Block::WATER.default_state.id;
+    let state_id = placement_state(block, face, player_facing, waterlogged);
+    let initial_slot = get_targeted_slot_local(state_id, local_in_target);
+
+    world.set_block_state(&target_pos, state_id, BlockFlags::NOTIFY_ALL);
+    player.try_send_client_packet(&CBlockUpdate::new(
+        target_pos,
+        VarInt(state_id.as_u32() as i32),
+    ));
+    if world.get_block_entity(&target_pos).is_none() {
+        world.add_block_entity(Arc::new(FactoryPanelBlockEntity::new(target_pos)));
+    }
+    if let Some(be) = panel_at(world, &target_pos) {
+        be.add_panel(world, initial_slot, freq);
+        be.check_restocker(world);
+    }
+    world.play_sound_fine(
+        Sound::BlockCopperPlace,
+        SoundCategory::Blocks,
+        &target_pos.to_centered_f64(),
+        1.0,
+        0.8,
+    );
+    if player.gamemode.load() != GameMode::Creative {
+        item.decrement(1);
+    }
+    player.send_system_message_raw(
+        &TextComponent::translate("create.logistically_linked.connected", []),
+        true,
+    );
+    BlockActionResult::Success
 }
 
 /// Create's `FactoryPanelBlock` (`create:factory_gauge`).
@@ -1266,20 +1978,11 @@ impl BlockBehaviour for FactoryPanelBlock {
             .get_entity()
             .get_horizontal_facing()
             .to_block_direction();
-        let (face, facing) = match clicked_face {
-            BlockDirection::Up => ("floor", player_facing.opposite()),
-            BlockDirection::Down => ("ceiling", player_facing),
-            horiz => ("wall", horiz),
-        };
-        set_props(
+        placement_state(
             args.block,
-            args.block.default_state.id,
-            &[
-                ("face", face),
-                ("facing", direction_name(facing)),
-                ("powered", "false"),
-                ("waterlogged", bool_str(args.replacing.water_source())),
-            ],
+            clicked_face,
+            player_facing,
+            args.replacing.water_source(),
         )
     }
 
@@ -1295,10 +1998,11 @@ impl BlockBehaviour for FactoryPanelBlock {
 
     fn player_placed(&self, args: PlayerPlacedArgs<'_>) {
         let held = args.player.inventory.held_item();
-        if let Some(freq) = super::stock_link::read_tuned_freq(&held)
-            && let Some(be) = panel_at(args.world, args.position)
+        if let Some(be) = panel_at(args.world, args.position)
+            && be.active_panels() == 0
         {
-            be.configure_slot(args.world, PanelSlot::TopLeft, Some(freq), None, None, None);
+            let freq = stock_link::read_tuned_freq(&held).unwrap_or_else(Uuid::new_v4);
+            be.add_panel(args.world, PanelSlot::TopLeft, freq);
         }
     }
 
@@ -1310,9 +2014,81 @@ impl BlockBehaviour for FactoryPanelBlock {
     }
 
     fn use_with_item(&self, args: UseWithItemArgs<'_>) -> BlockActionResult {
+        let state = args.world.get_block_state_id(args.position);
+        let local_click = Vector3::new(
+            f64::from(args.hit.cursor_pos.x),
+            f64::from(args.hit.cursor_pos.y),
+            f64::from(args.hit.cursor_pos.z),
+        );
         if wrench::is_wrench(args.item_stack) {
-            return wrench::use_on(&args);
+            if !args.player.may_build() {
+                return BlockActionResult::PassToDefaultBlockAction;
+            }
+            if !args.player.get_entity().is_sneaking() {
+                return BlockActionResult::Pass;
+            }
+            let Some(be) = panel_at(args.world, args.position) else {
+                return BlockActionResult::SuccessServer;
+            };
+            let slot = get_targeted_slot_local(state, local_click);
+            if !be.remove_panel(args.world, slot) {
+                return BlockActionResult::SuccessServer;
+            }
+            if !args.player.is_creative()
+                && let Some(item) = Item::from_registry_key(FACTORY_GAUGE)
+            {
+                offer_or_drop_stack(args.player.as_ref(), ItemStack::new(1, item));
+            }
+            if be.active_panels() == 0 {
+                args.world.set_block_state(
+                    args.position,
+                    Block::AIR.default_state.id,
+                    BlockFlags::NOTIFY_ALL,
+                );
+            }
+            return BlockActionResult::SuccessServer;
         }
+
+        if is_item(args.item_stack, FACTORY_GAUGE) {
+            if !args.player.may_build() {
+                return BlockActionResult::Fail;
+            }
+            let Some(freq) = stock_link::network_from_stack(args.item_stack) else {
+                play_deny_sound(args.world, args.position);
+                args.player.send_system_message_raw(
+                    &TextComponent::translate("create.factory_panel.tune_before_placing", []),
+                    true,
+                );
+                return BlockActionResult::Fail;
+            };
+            let slot = get_targeted_slot_local(state, local_click);
+            if let Some(be) = panel_at(args.world, args.position)
+                && be.add_panel(args.world, slot, freq)
+            {
+                args.player.send_system_message_raw(
+                    &TextComponent::translate("create.logistically_linked.connected", []),
+                    true,
+                );
+                if !args.player.is_creative() {
+                    args.item_stack.decrement(1);
+                    let hand = if matches!(args.equipment_slot, EquipmentSlot::OffHand(_)) {
+                        Hand::Left
+                    } else {
+                        Hand::Right
+                    };
+                    let inv = args.player.inventory();
+                    let slot_idx = match hand {
+                        Hand::Right => inv.get_selected_slot() as usize,
+                        Hand::Left => PlayerInventory::OFF_HAND_SLOT,
+                    };
+                    args.player
+                        .sync_hand_slot(slot_idx, args.item_stack.clone());
+                    inv.set_stack_in_hand(hand, args.item_stack.clone());
+                }
+            }
+            return BlockActionResult::Success;
+        }
+
         BlockActionResult::PassToDefaultBlockAction
     }
 
@@ -1329,24 +2105,101 @@ impl BlockBehaviour for FactoryPanelBlock {
         let p = &mut s.panels[slot.index()];
         p.count = args.settings.value.clamp(0, 100);
         p.up_to = args.settings.row == 0;
+        p.timer = GAUGE_TIMER / 2;
+        s.redraw = true;
         drop(s);
         be.sync(args.world);
         feedback_sound(args.world, args.position);
     }
 
+    #[expect(clippy::too_many_lines)]
     fn on_short_interact(&self, args: OnShortInteractArgs<'_>) -> BlockActionResult {
         let Some(be) = panel_at(args.world, args.position) else {
             return BlockActionResult::Pass;
         };
-        let held = args.player.inventory().get_stack_in_hand(args.hand);
-        let slot = PanelSlot::TopLeft;
-        let is_empty_filter = be
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .panels[slot.index()]
-        .filter
-        .is_empty();
+        let slot = PanelSlot::from_ordinal(args.behaviour - 2).unwrap_or(PanelSlot::TopLeft);
+        let (active, network, is_empty_filter, targeting, has_links) = {
+            let s = be
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let p = &s.panels[slot.index()];
+            (
+                p.active,
+                p.network,
+                p.filter.is_empty(),
+                p.targeting.clone(),
+                !p.targeted_by_links.is_empty(),
+            )
+        };
+        if !active {
+            return BlockActionResult::Pass;
+        }
+        if !stock_link::may_interact(network, args.player) {
+            args.player.send_system_message_raw(
+                &TextComponent::translate("create.logistically_linked.protected", []),
+                true,
+            );
+            return BlockActionResult::Success;
+        }
+
+        let inv = args.player.inventory();
+        let mut held = inv.get_stack_in_hand(args.hand);
+
+        // Wrench on a connected gauge cycles outgoing arrow bend mode (0..=3).
+        if (!targeting.is_empty() || has_links) && wrench::is_wrench(&held) {
+            let self_pos = PanelPos {
+                pos: *args.position,
+                slot,
+            };
+            let mut shared_mode: Option<i32> = None;
+            for target in &targeting {
+                if let Some(tbe) = panel_at(args.world, &target.pos) {
+                    let mut ts = tbe
+                        .state
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    if let Some(conn) = ts.panels[target.slot.index()]
+                        .targeted_by
+                        .iter_mut()
+                        .find(|c| c.from == self_pos)
+                    {
+                        let mode = *shared_mode.get_or_insert((conn.arrow_bending + 1) % 4);
+                        conn.arrow_bending = mode;
+                        drop(ts);
+                        tbe.sync(args.world);
+                    }
+                }
+            }
+            if has_links {
+                let mut s = be
+                    .state
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                for conn in &mut s.panels[slot.index()].targeted_by_links {
+                    let mode = *shared_mode.get_or_insert((conn.arrow_bending + 1) % 4);
+                    conn.arrow_bending = mode;
+                }
+                drop(s);
+                be.sync(args.world);
+            }
+            if let Some(mode) = shared_mode {
+                let mut boxes = ['□'; 4];
+                if let Some(ch) = boxes.get_mut(mode as usize) {
+                    *ch = '■';
+                }
+                let indicator: String = boxes.iter().collect();
+                args.player.send_system_message_raw(
+                    &TextComponent::translate(
+                        "create.factory_panel.cycled_arrow_path",
+                        [TextComponent::text(indicator)],
+                    ),
+                    true,
+                );
+            }
+            return BlockActionResult::Success;
+        }
+
         if is_empty_filter {
             if held.is_empty() {
                 be.open_set_item_menu(args.player, slot);
@@ -1362,6 +2215,23 @@ impl BlockBehaviour for FactoryPanelBlock {
             }
             return BlockActionResult::Success;
         }
+
+        // Right-clicking a configured gauge with any logistically-linked item tunes it.
+        if stock_link::is_logistically_linked_item(&held) {
+            stock_link::assign_frequency_for_item(&mut held, network);
+            let slot_idx = match args.hand {
+                Hand::Right => inv.get_selected_slot() as usize,
+                Hand::Left => PlayerInventory::OFF_HAND_SLOT,
+            };
+            args.player.sync_hand_slot(slot_idx, held.clone());
+            inv.set_stack_in_hand(args.hand, held);
+            args.player.send_system_message_raw(
+                &TextComponent::translate("create.logistically_linked.tuned", []),
+                true,
+            );
+            return BlockActionResult::Success;
+        }
+
         BlockActionResult::Pass
     }
 
@@ -1385,5 +2255,77 @@ impl BlockBehaviour for FactoryPanelBlock {
         } else {
             0
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn slot_for_face_facing(
+        face: &str,
+        facing: BlockDirection,
+        local_click: (f64, f64, f64),
+    ) -> PanelSlot {
+        let x_rot = match face {
+            "ceiling" => 90.0,
+            "floor" => -90.0,
+            _ => 0.0,
+        };
+        let y_rot = if face == "ceiling" { 180.0 } else { 0.0 } + horizontal_angle_deg(facing);
+        let mut best_dist = f64::MAX;
+        let mut best_slot = PanelSlot::BottomLeft;
+        for slot in PanelSlot::ALL {
+            let (x_off, y_off) = slot.xy_offset();
+            let mut v = (
+                0.25 + f64::from(x_off) * 0.5,
+                0.0,
+                0.25 + f64::from(y_off) * 0.5,
+            );
+            v = rotate_centered_y(v, 180.0);
+            v = rotate_centered_x(v, x_rot + 90.0);
+            v = rotate_centered_y(v, y_rot);
+            let dx = v.0 - local_click.0;
+            let dy = v.1 - local_click.1;
+            let dz = v.2 - local_click.2;
+            let dist = dx * dx + dy * dy + dz * dz;
+            if dist <= best_dist {
+                best_dist = dist;
+                best_slot = slot;
+            }
+        }
+        best_slot
+    }
+
+    #[test]
+    fn targeted_slot_matches_java_quadrant_geometry() {
+        // South-facing wall (mounted at z=0, facing +Z): standing south looking north,
+        // West (x=0.25) is left, East (x=0.75) is right, y=0.75 is top, y=0.25 is bottom.
+        assert_eq!(
+            slot_for_face_facing("wall", BlockDirection::South, (0.25, 0.75, 0.0)),
+            PanelSlot::TopLeft
+        );
+        assert_eq!(
+            slot_for_face_facing("wall", BlockDirection::South, (0.75, 0.75, 0.0)),
+            PanelSlot::TopRight
+        );
+        assert_eq!(
+            slot_for_face_facing("wall", BlockDirection::South, (0.25, 0.25, 0.0)),
+            PanelSlot::BottomLeft
+        );
+        assert_eq!(
+            slot_for_face_facing("wall", BlockDirection::South, (0.75, 0.25, 0.0)),
+            PanelSlot::BottomRight
+        );
+
+        // Floor facing South (mounted at y=0): West (x=0.25) is left, North (z=0.25) is top.
+        assert_eq!(
+            slot_for_face_facing("floor", BlockDirection::South, (0.25, 0.0, 0.25)),
+            PanelSlot::TopLeft
+        );
+        assert_eq!(
+            slot_for_face_facing("floor", BlockDirection::South, (0.75, 0.0, 0.75)),
+            PanelSlot::BottomRight
+        );
     }
 }

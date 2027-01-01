@@ -116,9 +116,15 @@ pub fn set(player: &Arc<Player>, data: &[u8]) {
     }
     let (block, state) = world.get_block_and_state(&position);
     if let Some(hand) = packet.hand {
-        world
-            .block_registry
-            .on_short_interact(block, &position, player, &world, hand, packet.side);
+        world.block_registry.on_short_interact(
+            block,
+            &position,
+            player,
+            &world,
+            hand,
+            packet.side,
+            packet.behaviour,
+        );
         return;
     }
     world.block_registry.set_value_settings(

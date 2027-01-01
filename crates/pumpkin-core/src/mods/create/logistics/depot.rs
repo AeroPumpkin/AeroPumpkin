@@ -194,6 +194,8 @@ impl DepotBlockEntity {
             return transported.stack.clone();
         }
         let mut item = transported.clone();
+        // Depots hold at most one vanilla stack; any belt overflow stays on the feeding belt.
+        item.extra_count = 0;
         item.belt_position = if side.to_axis() == Axis::Y { 0.5 } else { 0.0 };
         item.inserted_from = side;
         item.prev_side_offset = item.side_offset;
@@ -652,11 +654,12 @@ fn on_use(
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .take()
         .map(|item| item.stack);
-    let output = std::mem::take(
+    let output = std::mem::replace(
         &mut *depot
             .output
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner),
+        vec![ItemStack::EMPTY.clone(); OUTPUT_SLOTS],
     );
     if let Some(stack) = taken {
         offer_or_drop_stack(player.as_ref(), stack);

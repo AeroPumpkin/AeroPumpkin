@@ -1084,6 +1084,7 @@ impl BlockRegistry {
 
     /// Carries a tap on a Create block's value box to the block
     /// (`ValueSettingsBehaviour.onShortInteract`).
+    #[expect(clippy::too_many_arguments)]
     pub fn on_short_interact(
         &self,
         block: &Block,
@@ -1092,6 +1093,7 @@ impl BlockRegistry {
         world: &Arc<World>,
         hand: pumpkin_util::Hand,
         side: BlockDirection,
+        behaviour: i32,
     ) -> BlockActionResult {
         let pumpkin_block = self.get_pumpkin_block(block.id);
         if let Some(pumpkin_block) = pumpkin_block {
@@ -1102,6 +1104,7 @@ impl BlockRegistry {
                 player,
                 hand,
                 side,
+                behaviour,
             });
         }
         BlockActionResult::Pass

@@ -773,7 +773,10 @@ impl FrogportBlockEntity {
             return;
         }
         if let Some(below_handler) = inventory::handler_at(world, &below) {
-            let is_packager = world.get_block(&below).name == "create:packager";
+            let is_packager = matches!(
+                world.get_block(&below).name,
+                "create:packager" | "create:repackager"
+            );
             let _ = self.try_pulling_from(world, below_handler.as_ref(), is_packager);
         }
     }

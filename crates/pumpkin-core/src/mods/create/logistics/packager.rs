@@ -498,11 +498,67 @@ impl PackagerBlockEntity {
         }
         self.stock_tracker
             .await_new_version(handler.as_ref(), target);
-        self.state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .available = Some(summary.clone());
+        let prev = {
+            let mut state = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            state.available.replace(summary.clone())
+        };
+        if let Some(before) = prev {
+            self.submit_new_arrivals(world, before, &summary);
+        }
         summary
+    }
+
+    /// `PackagerBlockEntity.submitNewArrivals`: diffs newly arrived items
+    /// against adjacent Restocker gauges and Stock Link networks so promises
+    /// decrement as deliveries land.
+    fn submit_new_arrivals(
+        &self,
+        world: &Arc<World>,
+        mut before: InventorySummary,
+        after: &InventorySummary,
+    ) {
+        if after.is_empty() {
+            return;
+        }
+        for entry in after.stacks() {
+            before.add(&entry.stack, -entry.count);
+        }
+        let arrivals: Vec<BigItemStack> = before
+            .stacks()
+            .into_iter()
+            .filter_map(|entry| {
+                (entry.count < 0).then(|| BigItemStack::new(entry.stack, -entry.count))
+            })
+            .collect();
+        if arrivals.is_empty() {
+            return;
+        }
+        for dir in BlockDirection::all() {
+            let adj = self.position.offset(dir.to_offset());
+            if !world.level.is_chunk_loaded(&adj.chunk_position()) {
+                continue;
+            }
+            let adj_state = world.get_block_state_id(&adj);
+            if super::factory_panel::connected_direction(adj_state) == Some(dir)
+                && let Some(panel) = super::factory_panel::panel_at(world, &adj)
+                && panel.is_restocker()
+            {
+                for arrived in &arrivals {
+                    panel.item_entered_restocker(&arrived.stack, arrived.count);
+                }
+            }
+            if stock_link::connected_direction(adj_state) == Some(dir)
+                && let Some(link) = stock_link::link_at(world, &adj)
+            {
+                let freq = link.freq_id();
+                for arrived in &arrivals {
+                    stock_link::item_entered_network(freq, &arrived.stack, arrived.count);
+                }
+            }
+        }
     }
 
     /// `triggerStockCheck`.
@@ -953,6 +1009,36 @@ impl PackagerBlockEntity {
             self.sync(world);
             return true;
         }
+        let target_pos = self.target_inventory_pos(world);
+        if world.get_block(&target_pos).name
+            == crate::mods::create::kinetics::machines::crafter::MECHANICAL_CRAFTER
+            && let Some(order_ctx) = package::get_order_context(box_stack)
+            && let Some(crafting_info) = package::get_crafting_information(&order_ctx)
+        {
+            drop(state);
+            if !crate::mods::create::kinetics::machines::crafter::unpack_from_packager(
+                world,
+                &target_pos,
+                &items,
+                &crafting_info,
+                simulate,
+            ) {
+                return false;
+            }
+            if simulate {
+                return true;
+            }
+            let mut state = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            state.previously_unwrapped = box_stack.clone();
+            state.animation_inward = true;
+            state.animation_ticks = CYCLE;
+            drop(state);
+            self.sync(world);
+            return true;
+        }
         if !can_fit_all(target.as_ref(), &items) {
             return false;
         }
@@ -1367,9 +1453,9 @@ impl BlockBehaviour for PackagerBlock {
                 set_props(args.block, state, &[("powered", bool_str(now_powered))]),
                 BlockFlags::NOTIFY_LISTENERS,
             );
-        }
-        if !previously_powered && let Some(be) = packager_at(args.world, args.position) {
-            be.activate(args.world);
+            if !previously_powered && let Some(be) = packager_at(args.world, args.position) {
+                be.activate(args.world);
+            }
         }
     }
 

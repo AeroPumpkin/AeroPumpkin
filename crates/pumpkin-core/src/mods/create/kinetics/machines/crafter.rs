@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::sync::{Arc, Mutex};
 
 use pumpkin_data::block_properties::Axis;
-use pumpkin_data::data_component_impl::EquipmentSlot;
+use pumpkin_data::data_component_impl::{EquipmentSlot, UseRemainderImpl};
 use pumpkin_data::item::Item;
 use pumpkin_data::item_stack::ItemStack;
 use pumpkin_data::sound::{Sound, SoundCategory};
@@ -36,6 +36,7 @@ use crate::entity::EntityBase;
 use crate::entity::player::Player;
 use crate::mods::create::decoration::set_props;
 use crate::mods::create::logistics::inventory::{self, Handler, ItemHandler};
+use crate::mods::create::logistics::package::BigItemStack;
 use crate::mods::create::wrench;
 use crate::mods::is_item;
 use crate::mods::simulated::directional_axis::{direction_name, facing};
@@ -80,10 +81,10 @@ impl Pointing {
 
     const fn next(self) -> Self {
         match self {
-            Self::Up => Self::Right,
-            Self::Right => Self::Down,
-            Self::Down => Self::Left,
-            Self::Left => Self::Up,
+            Self::Up => Self::Left,
+            Self::Left => Self::Down,
+            Self::Down => Self::Right,
+            Self::Right => Self::Up,
         }
     }
 
@@ -360,6 +361,8 @@ struct CrafterState {
     covered: bool,
     was_powered: bool,
     redraw: bool,
+    last_facing: Option<BlockDirection>,
+    last_pointing: Pointing,
 }
 
 impl Default for CrafterState {
@@ -373,6 +376,8 @@ impl Default for CrafterState {
             covered: false,
             was_powered: true,
             redraw: false,
+            last_facing: None,
+            last_pointing: Pointing::Up,
         }
     }
 }
@@ -442,7 +447,28 @@ impl CrafterBlockEntity {
     }
 
     fn facing(&self, world: &World) -> BlockDirection {
-        facing(world.get_block_state_id(&self.position)).unwrap_or(BlockDirection::North)
+        facing(world.get_block_state_id(&self.position)).unwrap_or_else(|| {
+            self.state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .last_facing
+                .unwrap_or(BlockDirection::North)
+        })
+    }
+
+    fn cache_block_state(&self, world: &World) {
+        let state_id = world.get_block_state_id(&self.position);
+        if Block::from_state_id(state_id).name == MECHANICAL_CRAFTER
+            && let Some(dir) = facing(state_id)
+        {
+            let pointing = Pointing::from_state(state_id);
+            let mut state = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            state.last_facing = Some(dir);
+            state.last_pointing = pointing;
+        }
     }
 
     fn pointing(&self, world: &World) -> Pointing {
@@ -579,9 +605,13 @@ impl CrafterBlockEntity {
     fn try_insert(&self, world: &Arc<World>) {
         let dir = self.target_direction(world);
         let target_pos = self.position.offset(dir.to_offset());
-        let direct = belt::direct_input_at(world, &target_pos)
+        let direct_any = belt::direct_input_at(world, &target_pos);
+        let direct = direct_any
+            .as_ref()
             .filter(|input| belt::can_insert_from_side(input, world, dir));
-        let handler = if direct.is_none() {
+        // Don't bypass a belt/depot/funnel that rejected `can_insert_from_side`
+        // by falling back to its raw `ItemHandler`.
+        let handler = if direct_any.is_none() {
             inventory::handler_at(world, &target_pos)
         } else {
             None
@@ -771,11 +801,22 @@ impl CrafterBlockEntity {
             .grouped
             .clone();
         if let Some(result) = apply_crafter_recipe(world, &grouped) {
+            let containers: Vec<ItemStack> = grouped
+                .grid
+                .values()
+                .filter_map(crafting_remaining_item)
+                .collect();
+            let mut next_grouped = GroupedItems::single(result);
+            for (i, container_stack) in containers.into_iter().enumerate() {
+                let mut container = GroupedItems::default();
+                container.grid.insert((i as i32, 0), container_stack);
+                container.merge_onto(&mut next_grouped, Pointing::Left);
+            }
             let mut state = self
                 .state
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            state.grouped = GroupedItems::single(result);
+            state.grouped = next_grouped;
             state.phase = Phase::Crafting;
             state.countdown = CRAFT_COUNTDOWN;
             drop(state);
@@ -843,6 +884,124 @@ impl CrafterBlockEntity {
             self.try_insert(world);
         }
     }
+
+    fn write_data(&self, nbt: &mut NbtCompound, client_packet: bool) {
+        let kinetic = *self
+            .kinetic
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        kinetics::write_nbt(&kinetic, nbt);
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut inv = NbtCompound::new();
+        inventory::write_stacks(std::slice::from_ref(&state.slot), &mut inv);
+        nbt.put_compound("Inventory", inv);
+        let mut conn = NbtCompound::new();
+        state.input.write(&mut conn);
+        nbt.put_compound("ConnectedInput", conn);
+        let mut grouped = NbtCompound::new();
+        state.grouped.write(&mut grouped);
+        nbt.put_compound("GroupedItems", grouped);
+        nbt.put_string("Phase", state.phase.as_str().to_owned());
+        nbt.put_int("CountDown", state.countdown);
+        nbt.put_bool("Cover", state.covered);
+        if client_packet && state.redraw {
+            nbt.put_bool("Redraw", true);
+            state.redraw = false;
+        }
+    }
+}
+
+/// Vanilla 1.21.1 `ItemStack.getCraftingRemainingItem` for containers used in
+/// mechanical crafting recipes (buckets, bottles, bowls).
+#[must_use]
+pub(crate) fn crafting_remaining_item(stack: &ItemStack) -> Option<ItemStack> {
+    if stack.is_empty() {
+        return None;
+    }
+    if let Some(rem) = stack
+        .get_data_component::<UseRemainderImpl>()
+        .and_then(|r| r.remainder.as_deref())
+        .and_then(|name| Item::from_registry_key(name.strip_prefix("minecraft:").unwrap_or(name)))
+    {
+        return Some(ItemStack::new(1, rem));
+    }
+    let id = stack.item.id;
+    if id == Item::WATER_BUCKET.id
+        || id == Item::LAVA_BUCKET.id
+        || id == Item::MILK_BUCKET.id
+        || id == Item::POWDER_SNOW_BUCKET.id
+    {
+        return Some(ItemStack::new(1, &Item::BUCKET));
+    }
+    if id == Item::HONEY_BOTTLE.id || id == Item::DRAGON_BREATH.id || id == Item::POTION.id {
+        return Some(ItemStack::new(1, &Item::GLASS_BOTTLE));
+    }
+    if id == Item::MUSHROOM_STEW.id
+        || id == Item::RABBIT_STEW.id
+        || id == Item::BEETROOT_SOUP.id
+        || id == Item::SUSPICIOUS_STEW.id
+    {
+        return Some(ItemStack::new(1, &Item::BOWL));
+    }
+    match stack.item.namespaced_key().as_ref() {
+        "create:chocolate_bucket" | "create:honey_bucket" => Some(ItemStack::new(1, &Item::BUCKET)),
+        "create:builders_tea" => Some(ItemStack::new(1, &Item::GLASS_BOTTLE)),
+        _ => None,
+    }
+}
+
+/// `CrafterUnpackingHandler.unpack`: distributes a packaged crafting order
+/// across connected crafters in pattern order.
+#[must_use]
+pub fn unpack_from_packager(
+    world: &Arc<World>,
+    pos: &BlockPos,
+    items: &[ItemStack],
+    crafting_context: &[BigItemStack],
+    simulate: bool,
+) -> bool {
+    let Some(crafter) = crafter_at(world, pos) else {
+        return false;
+    };
+    let members = connected_members(world, &crafter);
+    if members.is_empty() {
+        return false;
+    }
+    let mut remaining: Vec<ItemStack> = items.to_vec();
+    let max = members.len().min(crafting_context.len());
+    for (member, target) in members.iter().zip(crafting_context.iter()).take(max) {
+        if target.stack.is_empty() {
+            continue;
+        }
+        let slot_empty = member
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .slot
+            .is_empty();
+        if !slot_empty {
+            continue;
+        }
+        for stack in &mut remaining {
+            if !stack.is_empty() && stack.are_items_and_components_equal(&target.stack) {
+                let single = stack.copy_with_count(1);
+                if member.insert_single(world, &single, simulate).is_empty() {
+                    stack.decrement(1);
+                    break;
+                }
+            }
+        }
+    }
+    if remaining.iter().any(|s| !s.is_empty()) {
+        return false;
+    }
+    if !simulate {
+        crafter.check_completed_recipe(world, true);
+    }
+    true
 }
 
 fn play_crafter_click(world: &World, pos: BlockPos, pitch: f32) {
@@ -981,6 +1140,7 @@ fn connected_members(
 }
 
 /// `ConnectedInputHandler.toggleConnection`.
+#[expect(clippy::too_many_lines)]
 fn toggle_connection(world: &Arc<World>, pos1: BlockPos, pos2: BlockPos) {
     let (Some(c1), Some(c2)) = (crafter_at(world, &pos1), crafter_at(world, &pos2)) else {
         return;
@@ -1039,6 +1199,13 @@ fn toggle_connection(world: &Arc<World>, pos1: BlockPos, pos2: BlockPos) {
     let Some(root2) = crafter_at(world, &ctrl2) else {
         return;
     };
+    let offsets1 = root1
+        .state
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .input
+        .data
+        .clone();
     let offsets2 = root2
         .state
         .lock()
@@ -1046,6 +1213,24 @@ fn toggle_connection(world: &Arc<World>, pos1: BlockPos, pos2: BlockPos) {
         .input
         .data
         .clone();
+    for off in offsets1 {
+        if off == BlockPos::ZERO {
+            continue;
+        }
+        let member_pos = BlockPos::new(
+            ctrl1.0.x + off.0.x,
+            ctrl1.0.y + off.0.y,
+            ctrl1.0.z + off.0.z,
+        );
+        if let Some(member) = crafter_at(world, &member_pos) {
+            member
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .redraw = true;
+            member.sync(world);
+        }
+    }
     let mut added = Vec::new();
     for off in offsets2 {
         let member_pos = BlockPos::new(
@@ -1077,6 +1262,68 @@ fn toggle_connection(world: &Arc<World>, pos1: BlockPos, pos2: BlockPos) {
     rs.redraw = true;
     drop(rs);
     root1.sync(world);
+}
+
+/// Rebuilds connected-input groups for surviving members after `removed_pos`
+/// has already been removed from the world.
+fn disconnect_removed_crafter(
+    world: &Arc<World>,
+    removed_pos: BlockPos,
+    my_input: &ConnectedInput,
+) {
+    let ctrl_pos = my_input.controller_pos(removed_pos);
+    let mut survivors: HashSet<BlockPos> = if my_input.is_controller {
+        my_input
+            .data
+            .iter()
+            .map(|off| {
+                BlockPos::new(
+                    removed_pos.0.x + off.0.x,
+                    removed_pos.0.y + off.0.y,
+                    removed_pos.0.z + off.0.z,
+                )
+            })
+            .filter(|&p| p != removed_pos)
+            .collect()
+    } else if let Some(ctrl) = crafter_at(world, &ctrl_pos) {
+        ctrl.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .input
+            .data
+            .iter()
+            .map(|off| {
+                BlockPos::new(
+                    ctrl_pos.0.x + off.0.x,
+                    ctrl_pos.0.y + off.0.y,
+                    ctrl_pos.0.z + off.0.z,
+                )
+            })
+            .filter(|&p| p != removed_pos)
+            .collect()
+    } else {
+        return;
+    };
+    if survivors.is_empty() {
+        return;
+    }
+    while let Some(&seed) = survivors.iter().next() {
+        survivors.remove(&seed);
+        let mut frontier = VecDeque::from([seed]);
+        let mut rest = Vec::new();
+        while let Some(cur) = frontier.pop_front() {
+            for side in BlockDirection::all() {
+                let next = cur.offset(side.to_offset());
+                if survivors.remove(&next) {
+                    rest.push(next);
+                    frontier.push_back(next);
+                }
+            }
+        }
+        if let Some(root) = crafter_at(world, &seed) {
+            init_connected_group(world, &root, rest);
+        }
+    }
 }
 
 fn init_connected_group(
@@ -1443,6 +1690,7 @@ impl KineticEntity for CrafterBlockEntity {
 
 impl BlockEntity for CrafterBlockEntity {
     fn tick(&self, world: &Arc<World>) {
+        self.cache_block_state(world);
         if kinetics::blocks::count_down(
             &mut self
                 .kinetic
@@ -1477,31 +1725,7 @@ impl BlockEntity for CrafterBlockEntity {
     }
 
     fn write_nbt(&self, nbt: &mut NbtCompound) {
-        let kinetic = *self
-            .kinetic
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        kinetics::write_nbt(&kinetic, nbt);
-        let mut state = self
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let mut inv = NbtCompound::new();
-        inventory::write_stacks(std::slice::from_ref(&state.slot), &mut inv);
-        nbt.put_compound("Inventory", inv);
-        let mut conn = NbtCompound::new();
-        state.input.write(&mut conn);
-        nbt.put_compound("ConnectedInput", conn);
-        let mut grouped = NbtCompound::new();
-        state.grouped.write(&mut grouped);
-        nbt.put_compound("GroupedItems", grouped);
-        nbt.put_string("Phase", state.phase.as_str().to_owned());
-        nbt.put_int("CountDown", state.countdown);
-        nbt.put_bool("Cover", state.covered);
-        if state.redraw {
-            nbt.put_bool("Redraw", true);
-            state.redraw = false;
-        }
+        self.write_data(nbt, false);
     }
 
     fn from_nbt(nbt: &NbtCompound, position: BlockPos) -> Self {
@@ -1518,18 +1742,25 @@ impl BlockEntity for CrafterBlockEntity {
 
     fn chunk_data_nbt(&self) -> Option<NbtCompound> {
         let mut nbt = NbtCompound::new();
-        self.write_nbt(&mut nbt);
+        self.write_data(&mut nbt, true);
         Some(nbt)
     }
 
     fn on_block_replaced(self: Arc<Self>, world: &Arc<World>, position: &BlockPos) {
         let entity: Arc<dyn BlockEntity> = Arc::clone(&self) as Arc<dyn BlockEntity>;
         kinetics::removed(world, &entity);
-        let covered = self
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .covered;
+        let (covered, my_input, last_facing, last_pointing) = {
+            let state = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            (
+                state.covered,
+                state.input.clone(),
+                state.last_facing,
+                state.last_pointing,
+            )
+        };
         if covered && let Some(cover) = Item::from_registry_key(CRAFTER_SLOT_COVER) {
             world.drop_stack_at(
                 position.to_centered_f64(),
@@ -1537,28 +1768,27 @@ impl BlockEntity for CrafterBlockEntity {
                 ItemStack::new(1, cover),
             );
         }
-        self.eject_whole_grid(world);
-        // Disconnect from any coplanar neighbours sharing our connected input.
-        let my_ctrl = self
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .input
-            .controller_pos(*position);
+        // `World::set_block_state` has already cleared the block and BE at
+        // `position`, so eject `self` directly and notify connected neighbours
+        // (any neighbour pointing at `position`, plus our former target).
+        self.eject(world);
         for side in BlockDirection::all() {
             let other_pos = position.offset(side.to_offset());
             if let Some(other) = crafter_at(world, &other_pos) {
-                let other_ctrl = other
-                    .state
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .input
-                    .controller_pos(other_pos);
-                if other_ctrl == my_ctrl {
-                    toggle_connection(world, *position, other_pos);
+                let other_facing = other.facing(world);
+                let same_plane = last_facing.is_none_or(|f| f == other_facing);
+                let points_here = same_plane && other.target_direction(world) == side.opposite();
+                let was_my_target = last_facing.is_some_and(|f| {
+                    f == other_facing && last_pointing.target_direction(f) == side
+                });
+                if points_here || was_my_target {
+                    other.eject_whole_grid(world);
                 }
             }
         }
+        // Rebuild connected-input groups among surviving members without
+        // referencing the removed BE at `position`.
+        disconnect_removed_crafter(world, *position, &my_input);
     }
 
     fn as_any(&self) -> &dyn Any {
@@ -1584,7 +1814,7 @@ fn edge_connection_direction(
     if clicked_face == block_facing {
         return None;
     }
-    let margin = 3.0 / 16.0;
+    let margin = 4.0 / 16.0;
     for dir in BlockDirection::all() {
         if dir.to_axis() == clicked_face.to_axis() || dir.to_axis() == block_facing.to_axis() {
             continue;
@@ -1662,6 +1892,9 @@ impl BlockBehaviour for MechanicalCrafterBlock {
 
     fn placed(&self, args: PlacedArgs<'_>) {
         kinetics::reset(args.world, args.position);
+        if let Some(crafter) = crafter_at(args.world, args.position) {
+            crafter.cache_block_state(args.world);
+        }
     }
 
     fn normal_use(&self, args: NormalUseArgs<'_>) -> BlockActionResult {
@@ -1772,39 +2005,16 @@ fn crafter_front_interact(
         crafter.eject_whole_grid(world);
         return BlockActionResult::Success;
     }
-    if !stack.is_empty() {
-        if is_item(stack, CRAFTER_SLOT_COVER) {
-            if covered || !in_slot.is_empty() {
+
+    // `MechanicalCrafterBlock.useItemOn`: main-hand empty click extracts
+    // the slot item or removes a slot cover; any held item attempts insertion
+    // or cover placement and never falls through to extraction.
+    let is_hand = stack.is_empty() && hand == Hand::Right;
+    if is_hand {
+        if in_slot.is_empty() {
+            if !covered {
                 return BlockActionResult::PassToDefaultBlockAction;
             }
-            crafter
-                .state
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .covered = true;
-            if !player.is_creative() {
-                stack.decrement(1);
-            }
-            crafter.sync(world);
-            crafter.check_completed_recipe(world, false);
-            return BlockActionResult::SuccessServer;
-        }
-        let handler = crafter.item_handler(world);
-        let remainder = inventory::insert_stacked(handler.as_ref(), stack, false);
-        if remainder.item_count != stack.item_count {
-            let inventory = player.inventory();
-            let slot_index = match hand {
-                Hand::Right => inventory.get_selected_slot() as usize,
-                Hand::Left => PlayerInventory::OFF_HAND_SLOT,
-            };
-            player.sync_hand_slot(slot_index, remainder.clone());
-            inventory.set_stack_in_hand(hand, remainder.clone());
-            *stack = remainder;
-            return BlockActionResult::Success;
-        }
-    }
-    if in_slot.is_empty() {
-        if covered {
             crafter
                 .state
                 .lock()
@@ -1818,21 +2028,58 @@ fn crafter_front_interact(
             crafter.sync(world);
             return BlockActionResult::Success;
         }
+        let taken = std::mem::replace(
+            &mut crafter
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .slot,
+            ItemStack::EMPTY.clone(),
+        );
+        offer_or_drop_stack(player.as_ref(), taken);
+        crafter.sync(world);
+        return BlockActionResult::Success;
+    }
+
+    if stack.is_empty() {
         return BlockActionResult::PassToDefaultBlockAction;
     }
-    if !stack.is_empty() && !stack.are_items_and_components_equal(&in_slot) {
-        return BlockActionResult::PassToDefaultBlockAction;
-    }
-    let taken = std::mem::replace(
-        &mut crafter
+
+    if is_item(stack, CRAFTER_SLOT_COVER) {
+        if covered || !in_slot.is_empty() {
+            return BlockActionResult::PassToDefaultBlockAction;
+        }
+        crafter
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .slot,
-        ItemStack::EMPTY.clone(),
-    );
-    offer_or_drop_stack(player.as_ref(), taken);
-    crafter.sync(world);
+            .covered = true;
+        if !player.is_creative() {
+            stack.decrement(1);
+            let inventory = player.inventory();
+            let slot_index = match hand {
+                Hand::Right => inventory.get_selected_slot() as usize,
+                Hand::Left => PlayerInventory::OFF_HAND_SLOT,
+            };
+            player.sync_hand_slot(slot_index, stack.clone());
+            inventory.set_stack_in_hand(hand, stack.clone());
+        }
+        crafter.sync(world);
+        return BlockActionResult::SuccessServer;
+    }
+
+    let handler = crafter.item_handler(world);
+    let remainder = inventory::insert_stacked(handler.as_ref(), stack, false);
+    if remainder.item_count != stack.item_count && !player.is_creative() {
+        let inventory = player.inventory();
+        let slot_index = match hand {
+            Hand::Right => inventory.get_selected_slot() as usize,
+            Hand::Left => PlayerInventory::OFF_HAND_SLOT,
+        };
+        player.sync_hand_slot(slot_index, remainder.clone());
+        inventory.set_stack_in_hand(hand, remainder.clone());
+        *stack = remainder;
+    }
     BlockActionResult::Success
 }
 
@@ -1865,5 +2112,13 @@ mod tests {
         assert_eq!((w, h), (2, 1));
         assert_eq!(grid[0].item.id, Item::COAL.id);
         assert_eq!(grid[1].item.id, Item::STICK.id);
+
+        assert_eq!(Pointing::Up.next(), Pointing::Left);
+        assert_eq!(Pointing::Left.next(), Pointing::Down);
+        assert_eq!(Pointing::Down.next(), Pointing::Right);
+        assert_eq!(Pointing::Right.next(), Pointing::Up);
+
+        let rem = super::crafting_remaining_item(&ItemStack::new(1, &Item::MILK_BUCKET));
+        assert_eq!(rem.map(|s| s.item.id), Some(Item::BUCKET.id));
     }
 }
