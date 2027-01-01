@@ -18,12 +18,12 @@ pub fn is_rail(block: &Block) -> bool {
     block.has_tag(&tag::Block::MINECRAFT_RAILS) || is_create_rail(block)
 }
 
-/// Whether `entity` is one of the `AbstractMinecart` types.
+/// Whether `entity_type` is one of the `AbstractMinecart` types.
 #[must_use]
-pub const fn is_minecart(entity: &crate::entity::Entity) -> bool {
+pub const fn is_minecart_type(entity_type: &pumpkin_data::entity::EntityType) -> bool {
     use pumpkin_data::entity::EntityType;
     matches!(
-        entity.entity_type.id,
+        entity_type.id,
         id if id == EntityType::MINECART.id
             || id == EntityType::CHEST_MINECART.id
             || id == EntityType::FURNACE_MINECART.id
@@ -31,6 +31,12 @@ pub const fn is_minecart(entity: &crate::entity::Entity) -> bool {
             || id == EntityType::TNT_MINECART.id
             || id == EntityType::COMMAND_BLOCK_MINECART.id
     )
+}
+
+/// Whether `entity` is one of the `AbstractMinecart` types.
+#[must_use]
+pub const fn is_minecart(entity: &crate::entity::Entity) -> bool {
+    is_minecart_type(entity.entity_type)
 }
 
 /// `BaseRailBlock.getRailDirection`.

@@ -9,6 +9,7 @@ mod tnt;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use crossbeam::atomic::AtomicCell;
 use rand::RngExt;
 
 use crate::{
@@ -29,7 +30,7 @@ use pumpkin_inventory::Inventory;
 use pumpkin_nbt::compound::NbtCompound;
 use pumpkin_util::GameMode;
 use pumpkin_util::math::position::BlockPos;
-use pumpkin_util::math::vector3::Vector3;
+use pumpkin_util::math::vector3::{Axis, Vector3};
 use pumpkin_util::math::wrap_degrees;
 
 use crate::entity::vehicle::vehicle::VehicleEntity;
@@ -76,6 +77,8 @@ pub struct MinecartEntity {
     kind: MinecartKind,
     /// `AbstractMinecart.flipped`: whether the cart is drawn turned around.
     flipped: AtomicBool,
+    /// Vanilla `Entity.fallDistance`, used for `MinecartTNT.causeFallDamage`.
+    fall_distance: AtomicCell<f32>,
 }
 
 enum MinecartKind {
@@ -106,6 +109,7 @@ impl MinecartEntity {
             vehicle: VehicleEntity::new(entity),
             kind,
             flipped: AtomicBool::new(false),
+            fall_distance: AtomicCell::new(0.0),
         }
     }
 
@@ -177,6 +181,156 @@ impl MinecartEntity {
 }
 
 impl MinecartEntity {
+    /// Vanilla `Entity.move(MoverType.SELF, motion)` for minecarts: preserves momentum
+    /// along unblocked axes (matching `Entity.java:663-666`) and tracks `fall_distance`
+    /// for `MinecartTNT.causeFallDamage`.
+    #[expect(clippy::too_many_lines)]
+    fn move_minecart(&self, caller: &dyn EntityBase, motion: Vector3<f64>) {
+        let entity = &self.vehicle.entity;
+        if entity.no_physics.load(Ordering::Relaxed) {
+            entity.move_pos(motion);
+            entity.horizontal_collision.store(false, Ordering::Relaxed);
+            entity.vertical_collision.store(false, Ordering::Relaxed);
+            entity.on_ground.store(false, Ordering::Relaxed);
+            return;
+        }
+
+        let movement_multiplier = entity.movement_multiplier.swap(Vector3::default());
+        let motion = if movement_multiplier.length_squared() > 1.0e-7 {
+            entity.velocity.store(Vector3::default());
+            motion.multiply(
+                movement_multiplier.x,
+                movement_multiplier.y,
+                movement_multiplier.z,
+            )
+        } else {
+            motion
+        };
+
+        if motion.length_squared() == 0.0 {
+            entity.horizontal_collision.store(false, Ordering::Relaxed);
+            entity.vertical_collision.store(false, Ordering::Relaxed);
+            return;
+        }
+
+        let bounding_box = entity.bounding_box.load();
+        let mut final_move = entity.adjust_movement_for_collisions(motion, caller);
+
+        // Vanilla `Entity.collide` -> `Level.getEntityCollisions` with `AbstractMinecart.canCollideWith`
+        // (`Boat.canVehicleCollide`): minecarts collide with other pushable/collidable entities
+        // (other minecarts, boats, mobs, players), which also drives `MinecartTNT` collision blasts.
+        if final_move.length_squared() > 0.0 {
+            let world = entity.world.load();
+            let search = bounding_box.stretch(final_move);
+            let mut entity_boxes = Vec::new();
+            for other in world.get_entities_at_box(&search) {
+                let other_base = other.get_entity();
+                if other_base.entity_id == entity.entity_id
+                    || other_base.no_physics.load(Ordering::Relaxed)
+                    || (!other.is_collidable(None) && !other.is_pushable())
+                    || self.has_passenger(other.as_ref())
+                    || other_base.has_passenger(entity.entity_id)
+                {
+                    continue;
+                }
+                entity_boxes.push(other_base.bounding_box.load());
+            }
+            for player in world.get_players_at_box(&search) {
+                let other_base = player.get_entity();
+                if player.gamemode.load() == GameMode::Spectator
+                    || other_base.entity_id == entity.entity_id
+                    || other_base.no_physics.load(Ordering::Relaxed)
+                    || self.has_passenger(player.as_ref())
+                    || other_base.has_passenger(entity.entity_id)
+                {
+                    continue;
+                }
+                entity_boxes.push(other_base.bounding_box.load());
+            }
+            if !entity_boxes.is_empty() {
+                if final_move.y != 0.0 {
+                    let mut max_time = 1.0;
+                    for other_box in &entity_boxes {
+                        if let Some(t) = bounding_box.calculate_collision_time(
+                            other_box,
+                            final_move,
+                            Axis::Y,
+                            max_time,
+                        ) {
+                            max_time = t;
+                        }
+                    }
+                    if max_time != 1.0 {
+                        final_move.y *= max_time;
+                        entity.vertical_collision.store(true, Ordering::Relaxed);
+                        if motion.y < 0.0 {
+                            entity.on_ground.store(true, Ordering::Relaxed);
+                        }
+                    }
+                }
+                for axis in Axis::horizontal() {
+                    if final_move.get_axis(axis) == 0.0 {
+                        continue;
+                    }
+                    let mut max_time = 1.0;
+                    for other_box in &entity_boxes {
+                        if let Some(t) = bounding_box
+                            .calculate_collision_time(other_box, final_move, axis, max_time)
+                        {
+                            max_time = t;
+                        }
+                    }
+                    if max_time != 1.0 {
+                        let clamped = final_move.get_axis(axis) * max_time;
+                        final_move.set_axis(axis, clamped);
+                    }
+                }
+            }
+        }
+
+        if final_move.length_squared() > 0.0 {
+            entity.move_pos(final_move);
+        }
+
+        let blocked_x = (motion.x - final_move.x).abs() >= 1.0e-5;
+        let blocked_z = (motion.z - final_move.z).abs() >= 1.0e-5;
+        let blocked_y = (motion.y - final_move.y).abs() >= 1.0e-5;
+        entity
+            .horizontal_collision
+            .store(blocked_x || blocked_z, Ordering::Relaxed);
+
+        let on_ground = entity.on_ground.load(Ordering::Relaxed);
+        if on_ground {
+            let fell = self.fall_distance.swap(0.0);
+            if fell > 0.0
+                && let MinecartKind::Tnt(minecart) = &self.kind
+                && minecart.on_fall(entity, fell)
+            {
+                return;
+            }
+        } else if final_move.y < 0.0 {
+            self.fall_distance
+                .store(self.fall_distance.load() - final_move.y as f32);
+        }
+
+        if blocked_x || blocked_y || blocked_z {
+            let vel = entity.velocity.load();
+            entity.velocity.store(Vector3::new(
+                if blocked_x { 0.0 } else { vel.x },
+                if blocked_y { 0.0 } else { vel.y },
+                if blocked_z { 0.0 } else { vel.z },
+            ));
+        }
+
+        let speed_factor = f64::from(caller.get_block_speed_factor());
+        if (speed_factor - 1.0).abs() > f64::EPSILON {
+            let vel = entity.velocity.load();
+            entity
+                .velocity
+                .store(vel.multiply(speed_factor, 1.0, speed_factor));
+        }
+    }
+
     /// `AbstractMinecart.moveAlongTrack`.
     #[expect(clippy::too_many_lines)]
     fn move_along_track(
@@ -188,6 +342,7 @@ impl MinecartEntity {
         state_id: BlockStateId,
     ) {
         let entity = &self.vehicle.entity;
+        self.fall_distance.store(0.0);
         let in_water = entity.is_in_water();
         let Some(shape) = rail::shape(block, state_id) else {
             return;
@@ -308,7 +463,7 @@ impl MinecartEntity {
         let multiplier = if self.is_vehicle() { 0.75 } else { 1.0 };
         let max_speed = self.max_speed(in_water);
         let velocity = entity.velocity.load();
-        self.move_entity(
+        self.move_minecart(
             caller,
             Vector3::new(
                 (multiplier * velocity.x).clamp(-max_speed, max_speed),
@@ -317,15 +472,16 @@ impl MinecartEntity {
             ),
         );
 
-        // Onto the raised end of a slope, rise with it.
+        // Onto the raised end of a slope, rise with it (`AbstractMinecart.java:472-478`).
         let pos = entity.pos.load();
-        let (cell_x, cell_z) = (pos.x.floor() as i32, pos.z.floor() as i32);
-        if cell_x == rail_pos.0.x && cell_z == rail_pos.0.z {
-            if first.y != 0.0 {
-                entity.set_pos(Vector3::new(pos.x, pos.y + first.y, pos.z));
-            } else if second.y != 0.0 {
-                entity.set_pos(Vector3::new(pos.x, pos.y + second.y, pos.z));
-            }
+        let (dx_cell, dz_cell) = (
+            pos.x.floor() as i32 - rail_pos.0.x,
+            pos.z.floor() as i32 - rail_pos.0.z,
+        );
+        if first.y != 0.0 && dx_cell == first.x as i32 && dz_cell == first.z as i32 {
+            entity.set_pos(Vector3::new(pos.x, pos.y + first.y, pos.z));
+        } else if second.y != 0.0 && dx_cell == second.x as i32 && dz_cell == second.z as i32 {
+            entity.set_pos(Vector3::new(pos.x, pos.y + second.y, pos.z));
         }
 
         self.apply_natural_slowdown();
@@ -436,7 +592,10 @@ impl MinecartEntity {
             velocity
         };
         entity.velocity.store(velocity);
-        self.move_entity(caller, velocity);
+        self.move_minecart(caller, velocity);
+        if entity.is_removed() {
+            return;
+        }
         if !entity.on_ground.load(Ordering::Relaxed) {
             let velocity = entity.velocity.load();
             entity.velocity.store(velocity * 0.95);
@@ -524,10 +683,10 @@ impl MinecartEntity {
         let velocity = entity.velocity.load();
         let moving = velocity.x.mul_add(velocity.x, velocity.z * velocity.z) > 0.01;
         if !matches!(self.kind, MinecartKind::Rideable(_)) || !moving {
-            for other in world.get_entities_at_box(&around) {
-                if !self.has_passenger(other.as_ref())
+            for other in world.get_entities_of_type_at_box(&around, rail::is_minecart_type) {
+                if other.get_entity().entity_id != entity.entity_id
                     && other.is_pushable()
-                    && rail::is_minecart(other.get_entity())
+                    && !self.has_passenger(other.as_ref())
                 {
                     other.push(caller);
                 }
@@ -657,6 +816,13 @@ impl EntityBase for MinecartEntity {
             self.come_off_track(caller);
         }
 
+        if entity.is_in_water() {
+            self.fall_distance.store(0.0);
+        }
+        if entity.is_removed() {
+            return;
+        }
+
         // The cart faces the way it went, unless that turns it around: then it
         // is drawn flipped instead.
         let pos = entity.pos.load();
@@ -717,7 +883,8 @@ impl EntityBase for MinecartEntity {
         let self_entity = self.get_entity();
         let other_entity = entity.get_entity();
 
-        if self_entity.no_physics.load(Ordering::Relaxed)
+        if self_entity.entity_id == other_entity.entity_id
+            || self_entity.no_physics.load(Ordering::Relaxed)
             || other_entity.no_physics.load(Ordering::Relaxed)
         {
             return;
@@ -794,20 +961,20 @@ impl EntityBase for MinecartEntity {
                         new_self_vel.x += ovel.x - xa;
                         new_self_vel.z += ovel.z - za;
                         self_entity.velocity.store(new_self_vel);
-                        self_entity.send_velocity();
+                        self_entity.velocity_dirty.store(true, Ordering::Release);
 
                         other_entity.velocity.store(ovel.multiply(0.95, 1.0, 0.95));
-                        other_entity.send_velocity();
+                        other_entity.velocity_dirty.store(true, Ordering::Release);
                     } else if !is_other_furnace && is_self_furnace {
                         other_entity.velocity.store(ovel.multiply(0.2, 1.0, 0.2));
                         let mut new_other_vel = other_entity.velocity.load();
                         new_other_vel.x += vel.x + xa;
                         new_other_vel.z += vel.z + za;
                         other_entity.velocity.store(new_other_vel);
-                        other_entity.send_velocity();
+                        other_entity.velocity_dirty.store(true, Ordering::Release);
 
                         self_entity.velocity.store(vel.multiply(0.95, 1.0, 0.95));
-                        self_entity.send_velocity();
+                        self_entity.velocity_dirty.store(true, Ordering::Release);
                     } else {
                         #[allow(clippy::manual_midpoint)]
                         let xdd = (ovel.x + vel.x) / 2.0;
@@ -819,14 +986,14 @@ impl EntityBase for MinecartEntity {
                         new_self_vel.x += xdd - xa;
                         new_self_vel.z += zdd - za;
                         self_entity.velocity.store(new_self_vel);
-                        self_entity.send_velocity();
+                        self_entity.velocity_dirty.store(true, Ordering::Release);
 
                         other_entity.velocity.store(ovel.multiply(0.2, 1.0, 0.2));
                         let mut new_other_vel = other_entity.velocity.load();
                         new_other_vel.x += xdd + xa;
                         new_other_vel.z += zdd + za;
                         other_entity.velocity.store(new_other_vel);
-                        other_entity.send_velocity();
+                        other_entity.velocity_dirty.store(true, Ordering::Release);
                     }
                 }
             } else {
@@ -835,7 +1002,7 @@ impl EntityBase for MinecartEntity {
                     vel.x -= xa;
                     vel.z -= za;
                     self_entity.velocity.store(vel);
-                    self_entity.send_velocity();
+                    self_entity.velocity_dirty.store(true, Ordering::Release);
                 }
 
                 if !other_entity.has_passengers() && entity.is_pushable() {
@@ -843,7 +1010,7 @@ impl EntityBase for MinecartEntity {
                     vel.x += xa / 4.0;
                     vel.z += za / 4.0;
                     other_entity.velocity.store(vel);
-                    other_entity.send_velocity();
+                    other_entity.velocity_dirty.store(true, Ordering::Release);
                 }
             }
         }
@@ -971,7 +1138,10 @@ impl EntityBase for MinecartEntity {
     }
 
     fn audited_reach(&self) -> Option<crate::world::entity_islands::AuditedReach> {
-        if !matches!(self.kind, MinecartKind::Rideable(_)) {
+        if !matches!(
+            self.kind,
+            MinecartKind::Rideable(_) | MinecartKind::Chest(_) | MinecartKind::Furnace(_)
+        ) {
             return None;
         }
         let links = crate::world::entity_islands::links_of(self);

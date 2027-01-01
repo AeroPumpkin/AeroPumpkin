@@ -42,11 +42,15 @@ impl VehicleEntity {
             self.send_wobble_metadata();
         }
 
-        let mut update_event =
-            crate::plugin::api::events::vehicle::vehicle_update::VehicleUpdateEvent::new(
-                self.entity.entity_id,
-            );
-        if let Some(server) = self.entity.world.load().server.upgrade() {
+        if let Some(server) = self.entity.world.load().server.upgrade()
+            && server
+                .plugin_manager
+                .has_handlers::<crate::plugin::api::events::vehicle::vehicle_update::VehicleUpdateEvent>()
+        {
+            let mut update_event =
+                crate::plugin::api::events::vehicle::vehicle_update::VehicleUpdateEvent::new(
+                    self.entity.entity_id,
+                );
             server
                 .plugin_manager
                 .fire_blocking(&server, &mut update_event);

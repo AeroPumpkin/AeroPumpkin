@@ -3,7 +3,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::block::entities::hopper::HopperBlockEntity;
 use crate::entity::{Entity, player::Player};
+use pumpkin_data::entity::EntityType;
 use pumpkin_data::translation;
+use pumpkin_inventory::Inventory;
 use pumpkin_nbt::compound::NbtCompound;
 use pumpkin_util::math::boundingbox::BoundingBox;
 use pumpkin_util::math::position::BlockPos;
@@ -63,6 +65,14 @@ impl HopperMinecart {
             return;
         }
 
+        let has_room = (0..inventory.size()).any(|slot| {
+            let stack = inventory.get_stack(slot);
+            stack.is_empty() || stack.item_count < stack.get_max_stack_size()
+        });
+        if !has_room {
+            return;
+        }
+
         let suction_box = BoundingBox::new(
             Vector3::new(pos.x - 0.5, pos.y + 0.6875, pos.z - 0.5),
             Vector3::new(pos.x + 0.5, pos.y + 2.0, pos.z + 0.5),
@@ -78,7 +88,8 @@ impl HopperMinecart {
         inventory: &Arc<MinecartInventory>,
         search_box: &BoundingBox,
     ) -> bool {
-        for entity in world.get_entities_at_box(search_box) {
+        for entity in world.get_entities_of_type_at_box(search_box, |t| t.id == EntityType::ITEM.id)
+        {
             let Some(item) = entity.get_item_entity() else {
                 continue;
             };
