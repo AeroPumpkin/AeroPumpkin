@@ -148,7 +148,7 @@ impl Default for ItemMergeConfig {
             enabled: true,
             radius: 2.0,
             vertical_radius: 1.0,
-            max_items_per_stack: 10_000,
+            max_items_per_stack: 512,
             max_visual_amount: 64,
             merge_unstackable: false,
             merge_on_spawn: true,
@@ -263,7 +263,7 @@ mod tests {
         assert!(cfg.enabled);
         assert_eq!(cfg.effective_horizontal_radius(), 2.0);
         assert_eq!(cfg.effective_vertical_radius(), 1.0);
-        assert_eq!(cfg.effective_max_items(64), 10_000);
+        assert_eq!(cfg.effective_max_items(64), 512);
         assert_eq!(cfg.effective_max_items(1), 1);
 
         let custom = toml::from_str::<ItemMergeConfig>(

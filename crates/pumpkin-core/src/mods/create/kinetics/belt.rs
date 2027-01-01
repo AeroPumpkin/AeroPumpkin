@@ -308,10 +308,23 @@ pub fn as_belt(entity: &Arc<dyn BlockEntity>) -> Option<&BeltBlockEntity> {
     entity.as_any().downcast_ref()
 }
 
+/// NBT tag storing merged overflow count on a belt stack beyond one vanilla stack.
+const EXTRA_COUNT_NBT: &str = "AeroPumpkinExtraCount";
+
+fn item_merge_config(world: &World) -> pumpkin_config::world::ItemMergeConfig {
+    world
+        .server
+        .upgrade()
+        .map(|server| server.advanced_config.world.item_merge)
+        .unwrap_or_default()
+}
+
 /// One stack on a belt: `TransportedItemStack`. A depot holds one too.
 #[derive(Clone)]
 pub struct TransportedItemStack {
     pub(in crate::mods) stack: ItemStack,
+    /// Overflow items carried beyond `stack.item_count` when picked up from a merged `ItemEntity`.
+    pub(in crate::mods) extra_count: u32,
     pub(in crate::mods::create) belt_position: f32,
     pub(in crate::mods::create) side_offset: f32,
     pub(in crate::mods::create) angle: i32,
@@ -340,6 +353,7 @@ impl TransportedItemStack {
         };
         Self {
             stack,
+            extra_count: 0,
             belt_position: 0.0,
             side_offset: ((angle as f32) - 180.0) / 1080.0,
             angle,
@@ -355,6 +369,71 @@ impl TransportedItemStack {
         }
     }
 
+    /// Total items carried by this belt stack (active vanilla stack + merged overflow).
+    #[must_use]
+    pub(in crate::mods::create) const fn total_count(&self) -> u32 {
+        (self.stack.item_count as u32).saturating_add(self.extra_count)
+    }
+
+    /// Merges up to `amount` items matching `incoming` into this belt stack under `cfg`.
+    /// Returns the number of items absorbed.
+    fn try_absorb_amount(
+        &mut self,
+        incoming: &ItemStack,
+        amount: u32,
+        cfg: &pumpkin_config::world::ItemMergeConfig,
+        simulate: bool,
+    ) -> u32 {
+        if !cfg.enabled
+            || self.removed
+            || self.locked
+            || self.stack.is_empty()
+            || incoming.is_empty()
+            || amount == 0
+            || !self.stack.are_items_and_components_equal(incoming)
+        {
+            return 0;
+        }
+        let vanilla_max = self.stack.get_max_stack_size().max(1);
+        let limit = cfg.effective_max_items(vanilla_max);
+        let current = self.total_count();
+        let moved = amount.min(limit.saturating_sub(current));
+        if moved == 0 {
+            return 0;
+        }
+        if !simulate {
+            let new_total = current + moved;
+            let active = new_total.min(u32::from(vanilla_max)) as u8;
+            self.stack.item_count = active;
+            self.extra_count = new_total - u32::from(active);
+        }
+        moved
+    }
+
+    /// Refills `self.stack` up to its vanilla max stack size from `self.extra_count`.
+    /// Uses `template` to restore the item type if `self.stack` was completely emptied.
+    pub(in crate::mods::create) fn refill_from_extra(&mut self, template: &ItemStack) {
+        if self.extra_count == 0 {
+            return;
+        }
+        if self.stack.is_empty() {
+            if template.is_empty() {
+                self.extra_count = 0;
+                return;
+            }
+            let max = template.get_max_stack_size().max(1);
+            let take = self.extra_count.min(u32::from(max)) as u8;
+            self.stack = template.copy_with_count(take);
+            self.extra_count -= u32::from(take);
+        } else {
+            let max = self.stack.get_max_stack_size().max(1);
+            let room = max.saturating_sub(self.stack.item_count);
+            let take = self.extra_count.min(u32::from(room)) as u8;
+            self.stack.item_count += take;
+            self.extra_count -= u32::from(take);
+        }
+    }
+
     /// `getTargetSideOffset`.
     fn target_side_offset(&self) -> f32 {
         (self.angle as f32 - 180.0) / 1080.0
@@ -365,6 +444,7 @@ impl TransportedItemStack {
     pub(in crate::mods) fn similar(&self, stack: ItemStack) -> Self {
         let mut copy = self.clone();
         copy.stack = stack;
+        copy.extra_count = 0;
         copy.locked = true;
         let upright = mods::item_has_tag(copy.stack.item, "create:upright_on_belt");
         copy.angle = if upright {
@@ -423,6 +503,12 @@ impl TransportedItemStack {
         if self.locked_externally {
             nbt.put_bool("LockedExternally", true);
         }
+        if self.extra_count > 0 {
+            nbt.put_int(
+                EXTRA_COUNT_NBT,
+                self.extra_count.min(i32::MAX as u32) as i32,
+            );
+        }
         nbt
     }
 
@@ -445,6 +531,12 @@ impl TransportedItemStack {
         }
         item.locked = nbt.get_bool("Locked").unwrap_or(false);
         item.locked_externally = nbt.get_bool("LockedExternally").unwrap_or(false);
+        if let Some(extra) = nbt.get_int(EXTRA_COUNT_NBT)
+            && extra > 0
+            && !item.stack.is_empty()
+        {
+            item.extra_count = extra as u32;
+        }
         Some(item)
     }
 }
@@ -506,6 +598,34 @@ impl BeltInventory {
             })
             .unwrap_or(self.items.len());
         self.items.insert(index, item);
+    }
+
+    /// Merges up to `amount` items of `incoming` into compatible stack(s) already on `segment`.
+    /// Returns the total number of items absorbed.
+    fn try_merge_into_segment(
+        &mut self,
+        segment: i32,
+        incoming: &ItemStack,
+        amount: u32,
+        cfg: &pumpkin_config::world::ItemMergeConfig,
+        simulate: bool,
+    ) -> u32 {
+        if !cfg.enabled || incoming.is_empty() || amount == 0 {
+            return 0;
+        }
+        let center = segment as f32 + 0.5;
+        let mut remaining = amount;
+        for existing in self.items.iter_mut().chain(self.to_insert.iter_mut()) {
+            if (existing.belt_position - center).abs() > SPACING {
+                continue;
+            }
+            let moved = existing.try_absorb_amount(incoming, remaining, cfg, simulate);
+            remaining -= moved;
+            if remaining == 0 {
+                break;
+            }
+        }
+        amount - remaining
     }
 
     /// `canInsertAtFromSide`.
@@ -599,6 +719,63 @@ impl BeltInventory {
     }
 }
 
+/// Applies a [`super::TransportedResult`] produced during a belt tick,
+/// preserving any merged `extra_count` on `current`.
+fn apply_belt_result_into(
+    current: &mut TransportedItemStack,
+    before: &ItemStack,
+    segment: i32,
+    positive: bool,
+    result: super::TransportedResult,
+    out: &mut Vec<TransportedItemStack>,
+    notify: &mut bool,
+) {
+    if result.unchanged(before) {
+        return;
+    }
+    *notify = true;
+    let held_pos = segment as f32 + 0.5 - if positive { 1.0 / 512.0 } else { -1.0 / 512.0 };
+    match result {
+        super::TransportedResult::DoNothing => {}
+        super::TransportedResult::Remove => {
+            if current.extra_count > 0 {
+                current.stack = ItemStack::EMPTY.clone();
+                current.refill_from_extra(before);
+                current.clear_fan_processing();
+            } else {
+                current.removed = true;
+            }
+        }
+        super::TransportedResult::Convert { outputs, held } => {
+            let overflow = std::mem::take(&mut current.extra_count);
+            let mut overflow_attached = false;
+            if let Some(mut held) = held {
+                held.belt_position = held_pos;
+                if overflow > 0 && held.stack.are_items_and_components_equal(before) {
+                    held.extra_count = held.extra_count.saturating_add(overflow);
+                    held.refill_from_extra(before);
+                    overflow_attached = true;
+                }
+                out.push(held);
+            }
+            if overflow > 0 && !overflow_attached {
+                let mut remainder = current.clone();
+                remainder.stack = ItemStack::EMPTY.clone();
+                remainder.extra_count = overflow;
+                remainder.refill_from_extra(before);
+                remainder.clear_fan_processing();
+                remainder.locked = false;
+                remainder.removed = false;
+                remainder.belt_position = held_pos;
+                remainder.prev_belt_position = held_pos;
+                out.push(remainder);
+            }
+            out.extend(outputs);
+            current.removed = true;
+        }
+    }
+}
+
 /// Applies a [`super::TransportedResult`] produced during a belt tick.
 fn apply_belt_result(
     inventory: &mut BeltInventory,
@@ -608,27 +785,16 @@ fn apply_belt_result(
     result: super::TransportedResult,
     notify: &mut bool,
 ) {
-    if result.unchanged(before) {
-        return;
-    }
-    *notify = true;
-    match result {
-        super::TransportedResult::DoNothing => {}
-        super::TransportedResult::Remove => current.removed = true,
-        super::TransportedResult::Convert { outputs, held } => {
-            if let Some(mut held) = held {
-                held.belt_position = segment as f32 + 0.5
-                    - if inventory.movement_positive {
-                        1.0 / 512.0
-                    } else {
-                        -1.0 / 512.0
-                    };
-                inventory.to_insert.push(held);
-            }
-            inventory.to_insert.extend(outputs);
-            current.removed = true;
-        }
-    }
+    let positive = inventory.movement_positive;
+    apply_belt_result_into(
+        current,
+        before,
+        segment,
+        positive,
+        result,
+        &mut inventory.to_insert,
+        notify,
+    );
 }
 
 /// `BeltBlockEntity.CasingType`.
@@ -1103,6 +1269,7 @@ impl BeltBlockEntity {
         };
         if tick.horizontal {
             let before = current.stack.clone();
+            let before_extra = current.extra_count;
             if self.handle_belt_processing(
                 world,
                 inventory,
@@ -1114,7 +1281,8 @@ impl BeltBlockEntity {
                 tick.notify = true;
                 return true;
             }
-            if !ItemStack::are_equal(&before, &current.stack) {
+            if !ItemStack::are_equal(&before, &current.stack) || before_extra != current.extra_count
+            {
                 tick.notify = true;
             }
             if current.locked {
@@ -1182,18 +1350,30 @@ impl BeltBlockEntity {
                 if !can_insert_from_side(&input, world, movement_facing) {
                     return false;
                 }
+                let target_is_belt = as_belt(&input).is_some();
                 let before = current.stack.clone();
                 let remainder = handle_insertion(&input, world, current, movement_facing, false);
                 if ItemStack::are_equal(&remainder, &before) {
                     return false;
                 }
                 *notify = true;
-                if remainder.is_empty() {
+                if target_is_belt && remainder.is_empty() {
+                    current.extra_count = 0;
                     current.locked = false;
-                    inventory.lazy_client_item = Some(current.clone());
+                    let mut lazy = current.clone();
+                    lazy.extra_count = 0;
+                    inventory.lazy_client_item = Some(lazy);
                     return true;
                 }
                 current.stack = remainder;
+                current.refill_from_extra(&before);
+                if current.stack.is_empty() {
+                    current.locked = false;
+                    let mut lazy = current.clone();
+                    lazy.extra_count = 0;
+                    inventory.lazy_client_item = Some(lazy);
+                    return true;
+                }
                 false
             }
             Ending::Blocked => false,
@@ -1247,10 +1427,11 @@ impl BeltBlockEntity {
         if out_motion.length() > 0.0 {
             out_pos += out_motion.normalize() * 0.001;
         }
-        world.drop_stack_at(
+        world.drop_merged_stack_at(
             out_pos + Vector3::new(0.0, 0.375, 0.0),
             out_motion,
             item.stack.clone(),
+            item.extra_count,
         );
     }
 
@@ -1335,21 +1516,54 @@ impl BeltBlockEntity {
     }
 
     /// `ItemHandlerBeltSegment.insertItem` for an item entity on the belt:
-    /// whether it was taken.
+    /// whether it was taken. Merges into an existing compatible stack on the
+    /// segment when `[world.item_merge]` is enabled, or otherwise transfers
+    /// the merged `ItemEntity` onto the belt in one shot so stacks never jam
+    /// on the intake segment.
     fn insert_item_entity(&self, world: &Arc<World>, item: &ItemEntity, segment: i32) -> bool {
-        let mut stack = item
-            .get_item_stack()
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone();
+        let cfg = item_merge_config(world);
         let mut inventory = self.lock_inventory();
+        if cfg.enabled
+            && let Some((template, total)) = item.peek_stack_and_total()
+        {
+            let room = inventory.try_merge_into_segment(segment, &template, total, &cfg, true);
+            if room > 0
+                && let Some((taken_stack, taken_total)) = item.take_up_to(room)
+            {
+                let absorbed = inventory.try_merge_into_segment(
+                    segment,
+                    &taken_stack,
+                    taken_total,
+                    &cfg,
+                    false,
+                );
+                debug_assert_eq!(absorbed, taken_total);
+                drop(inventory);
+                self.send_data(world);
+                return true;
+            }
+        }
         if !inventory.can_insert_at_from_side(self, world, segment, BlockDirection::Up) {
             return false;
         }
-        let max = stack.get_max_stack_size();
-        let remainder = stack.item_count.saturating_sub(max);
-        stack.item_count -= remainder;
-        let mut transported = TransportedItemStack::new(stack.clone());
+        let Some((template, total)) = item.peek_stack_and_total() else {
+            return false;
+        };
+        let max = template.get_max_stack_size().max(1);
+        let take_limit = if cfg.enabled {
+            cfg.effective_max_items(max)
+        } else {
+            total
+        };
+        let Some((mut stack, taken_total)) = item.take_up_to(take_limit) else {
+            return false;
+        };
+        let active = taken_total.min(u32::from(max)) as u8;
+        let overflow = taken_total.saturating_sub(u32::from(active));
+        stack.item_count = active;
+
+        let mut transported = TransportedItemStack::new(stack);
+        transported.extra_count = overflow;
         transported.inserted_at = segment;
         let towards = if inventory.movement_positive {
             -1.0
@@ -1360,7 +1574,6 @@ impl BeltBlockEntity {
         transported.prev_belt_position = transported.belt_position;
         inventory.to_insert.push(transported);
         drop(inventory);
-        item.consume_or_remove(stack.item_count);
         self.send_data(world);
         true
     }
@@ -1680,23 +1893,9 @@ impl BeltBlockEntity {
             }
             let before = item.stack.clone();
             let result = process(item);
-            if result.unchanged(&before) {
-                continue;
-            }
-            dirty = true;
-            match result {
-                super::TransportedResult::DoNothing => {}
-                super::TransportedResult::Remove => item.removed = true,
-                super::TransportedResult::Convert { outputs, held } => {
-                    if let Some(mut held) = held {
-                        held.belt_position =
-                            index as f32 + 0.5 - if positive { 1.0 / 512.0 } else { -1.0 / 512.0 };
-                        added.push(held);
-                    }
-                    added.extend(outputs);
-                    item.removed = true;
-                }
-            }
+            apply_belt_result_into(
+                item, &before, index, positive, result, &mut added, &mut dirty,
+            );
         }
         inventory.to_insert.extend(added);
         drop(inventory);
@@ -1708,6 +1907,7 @@ impl BeltBlockEntity {
     /// `BeltFunnelInteractionHandler.checkForFunnels`: an item crossing a
     /// taking belt funnel goes into the funnel's inventory, or waits at a
     /// blocking funnel's face.
+    #[expect(clippy::too_many_lines)]
     fn check_for_funnels(
         &self,
         world: &Arc<World>,
@@ -1746,6 +1946,7 @@ impl BeltBlockEntity {
                     let prev_crossed = (current.belt_position > entry && positive)
                         || (current.belt_position < entry && !positive);
                     if crossed && !prev_crossed {
+                        let template = current.stack.clone();
                         let before_count = current.stack.item_count;
                         if crate::mods::create::logistics::tunnel::handle_belt_tunnel(
                             world,
@@ -1753,6 +1954,7 @@ impl BeltBlockEntity {
                             movement_facing,
                             current,
                         ) {
+                            current.refill_from_extra(&template);
                             if current.stack.is_empty() {
                                 current.removed = true;
                                 *notify = true;
@@ -1761,6 +1963,7 @@ impl BeltBlockEntity {
                             }
                             return true;
                         }
+                        current.refill_from_extra(&template);
                         if current.stack.item_count != before_count {
                             *notify = true;
                         }
@@ -1862,6 +2065,7 @@ impl BeltBlockEntity {
             return blocking;
         }
 
+        let template = current.stack.clone();
         let not_filled = current.stack.item_count - to_insert.item_count;
         current.stack = if !remainder.is_empty() {
             remainder.copy_with_count(remainder.item_count + not_filled)
@@ -1870,6 +2074,7 @@ impl BeltBlockEntity {
         } else {
             ItemStack::EMPTY.clone()
         };
+        current.refill_from_extra(&template);
         funnel_be.flap(world, true);
         *notify = true;
         blocking
@@ -1941,6 +2146,7 @@ impl BeltBlockEntity {
                     if ItemStack::are_equal(&to_insert, &remainder) {
                         return true;
                     }
+                    let template = current.stack.clone();
                     let not_filled = current.stack.item_count - to_insert.item_count;
                     current.stack = if !remainder.is_empty() {
                         remainder.copy_with_count(remainder.item_count + not_filled)
@@ -1949,6 +2155,7 @@ impl BeltBlockEntity {
                     } else {
                         ItemStack::EMPTY.clone()
                     };
+                    current.refill_from_extra(&template);
                     *notify = true;
                 }
                 return true;
@@ -1973,11 +2180,54 @@ impl BeltBlockEntity {
         let Some(controller) = controller.as_ref().and_then(|entity| as_belt(entity)) else {
             return transported.stack.clone();
         };
+        let cfg = item_merge_config(world);
         let mut inventory = controller.lock_inventory();
-        if !can_transport(self.state(world))
-            || self.speed() == 0.0
-            || !inventory.can_insert_at_from_side(self, world, segment, side)
-        {
+        if !can_transport(self.state(world)) || self.speed() == 0.0 {
+            return transported.stack.clone();
+        }
+        if cfg.enabled && !transported.stack.is_empty() {
+            let total = transported.total_count();
+            if transported.extra_count == 0 {
+                let absorbed = inventory.try_merge_into_segment(
+                    segment,
+                    &transported.stack,
+                    total,
+                    &cfg,
+                    simulate,
+                );
+                if absorbed > 0 {
+                    let remainder = transported
+                        .stack
+                        .copy_with_count(transported.stack.item_count - absorbed as u8);
+                    if !simulate {
+                        drop(inventory);
+                        controller.send_data(world);
+                    }
+                    return remainder;
+                }
+            } else if inventory.try_merge_into_segment(
+                segment,
+                &transported.stack,
+                total,
+                &cfg,
+                true,
+            ) == total
+            {
+                if !simulate {
+                    let _ = inventory.try_merge_into_segment(
+                        segment,
+                        &transported.stack,
+                        total,
+                        &cfg,
+                        false,
+                    );
+                    drop(inventory);
+                    controller.send_data(world);
+                }
+                return ItemStack::EMPTY.clone();
+            }
+        }
+        if !inventory.can_insert_at_from_side(self, world, segment, side) {
             return transported.stack.clone();
         }
         if simulate {
@@ -2276,6 +2526,7 @@ fn init_belt(world: &Arc<World>, position: &BlockPos) {
 impl BeltBlockEntity {
     /// `ejectAll`: everything on the belt leaves where it is.
     fn eject_all(&self, world: &Arc<World>, inventory: &mut BeltInventory) {
+        inventory.flush();
         for item in &inventory.items {
             self.eject(world, item);
         }
@@ -2481,7 +2732,25 @@ impl ItemHandler for BeltSegmentHandler {
         ) else {
             return stack.clone();
         };
+        let cfg = item_merge_config(&self.world);
         let mut inventory = controller.lock_inventory();
+        if cfg.enabled {
+            let absorbed = inventory.try_merge_into_segment(
+                self.offset,
+                stack,
+                u32::from(stack.item_count),
+                &cfg,
+                simulate,
+            );
+            if absorbed > 0 {
+                let remainder = stack.copy_with_count(stack.item_count - absorbed as u8);
+                if !simulate {
+                    drop(inventory);
+                    controller.send_data(&self.world);
+                }
+                return remainder;
+            }
+        }
         if !inventory.can_insert_at_from_side(segment, &self.world, self.offset, BlockDirection::Up)
         {
             return stack.clone();
@@ -2527,7 +2796,9 @@ impl ItemHandler for BeltSegmentHandler {
         let taken = amount.min(item.stack.item_count);
         let extracted = item.stack.copy_with_count(taken);
         if !simulate {
+            let template = item.stack.clone();
             item.stack.decrement(taken);
+            item.refill_from_extra(&template);
             if item.stack.is_empty() {
                 item.removed = true;
             }
@@ -3047,9 +3318,12 @@ fn take_items(world: &Arc<World>, belt: &BeltBlockEntity, player: &Player) -> Bl
     let index = belt.lock_chain().index;
     let mut taken = false;
     controller.apply_to_each_within(index as f32 + 0.5, 0.55, &mut |item| {
-        offer_or_drop_stack(player, item.stack.clone());
+        let template = item.stack.clone();
+        offer_or_drop_stack(player, template.clone());
+        item.stack = ItemStack::EMPTY.clone();
+        item.refill_from_extra(&template);
         taken = true;
-        true
+        item.stack.is_empty()
     });
     if taken {
         let at = belt.get_position().to_centered_f64();
@@ -3432,5 +3706,89 @@ mod tests {
         assert!(inventory.flush());
         let positions: Vec<f32> = inventory.items.iter().map(|i| i.belt_position).collect();
         assert_eq!(positions, vec![10.75, 5.25, 0.4375]);
+    }
+
+    #[test]
+    fn merged_belt_stack_roundtrips_refills_and_conserves_on_processing() {
+        let cobble = ItemStack::new(64, &Item::COBBLESTONE);
+        let mut transported = TransportedItemStack::new(cobble.clone());
+        transported.extra_count = 150;
+
+        // NBT round-trip keeps overflow count intact.
+        let nbt = transported.nbt();
+        let restored = TransportedItemStack::from_nbt(&nbt).expect("valid transported NBT");
+        assert_eq!(restored.stack.item_count, 64);
+        assert_eq!(restored.extra_count, 150);
+
+        // `similar` must never duplicate the source's overflow onto processor outputs.
+        let output = restored.similar(ItemStack::new(64, &Item::STONE));
+        assert_eq!(output.extra_count, 0);
+
+        // Refilling after partial consumption and full-stack empty restores from overflow.
+        let mut draining = restored;
+        draining.stack.decrement(20);
+        draining.refill_from_extra(&cobble);
+        assert_eq!(draining.stack.item_count, 64);
+        assert_eq!(draining.extra_count, 130);
+
+        draining.stack = ItemStack::EMPTY.clone();
+        draining.refill_from_extra(&cobble);
+        assert_eq!(draining.stack.item_count, 64);
+        assert_eq!(draining.extra_count, 66);
+
+        // Converting a merged stack preserves overflow as a remaining transported stack.
+        let before = draining.stack.clone();
+        let mut added = Vec::new();
+        let mut notify = false;
+        super::apply_belt_result_into(
+            &mut draining,
+            &before,
+            2,
+            true,
+            crate::mods::create::kinetics::TransportedResult::Convert {
+                outputs: vec![output],
+                held: None,
+            },
+            &mut added,
+            &mut notify,
+        );
+        assert!(notify);
+        assert!(draining.removed);
+        assert_eq!(added.len(), 2);
+        let remaining = added
+            .iter()
+            .find(|item| item.stack.item.id == Item::COBBLESTONE.id)
+            .expect("overflow remainder preserved");
+        assert_eq!(remaining.stack.item_count, 64);
+        assert_eq!(remaining.extra_count, 2);
+
+        // Adding items onto an occupied belt segment merges directly into the existing stack up to the limit.
+        let cfg = pumpkin_config::world::ItemMergeConfig {
+            max_items_per_stack: 512,
+            ..pumpkin_config::world::ItemMergeConfig::default()
+        };
+        let mut belt_inv = BeltInventory::default();
+        let mut seed = TransportedItemStack::new(ItemStack::new(40, &Item::COBBLESTONE));
+        seed.belt_position = 1.5;
+        belt_inv.items.push(seed);
+
+        assert_eq!(
+            belt_inv.try_merge_into_segment(1, &cobble, 64, &cfg, false),
+            64
+        );
+        assert_eq!(belt_inv.items[0].stack.item_count, 64);
+        assert_eq!(belt_inv.items[0].extra_count, 40);
+        assert_eq!(belt_inv.items[0].total_count(), 104);
+
+        // Merging stops cleanly at the configured cap (512) without exceeding it.
+        assert_eq!(
+            belt_inv.try_merge_into_segment(1, &cobble, 500, &cfg, false),
+            408
+        );
+        assert_eq!(belt_inv.items[0].total_count(), 512);
+        assert_eq!(
+            belt_inv.try_merge_into_segment(1, &cobble, 10, &cfg, false),
+            0
+        );
     }
 }

@@ -32,6 +32,194 @@ use super::{Entity, EntityBase, living::LivingEntity, player::Player};
 use crate::block::blocks::bubble_column::SURFACE_UPWARD_ACCELERATION;
 use crate::world::entity_islands::{self, AuditedReach};
 
+/// Spatial and environmental context used to decide which `ItemEntity` survives a merge.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct MergeAnchor {
+    pub(crate) pos: Vector3<f64>,
+    pub(crate) block_pos: BlockPos,
+    /// `4`: machine/collector, `3`: belt/water/ice transport, `2`: resting on ground, `1`: airborne.
+    pub(crate) tier: u8,
+    /// True when the item is inside or directly on a destructive hazard (lava, fire, cactus, etc.).
+    pub(crate) hazard: bool,
+}
+
+impl MergeAnchor {
+    pub(crate) const TIER_AIRBORNE: u8 = 1;
+    pub(crate) const TIER_GROUND: u8 = 2;
+    pub(crate) const TIER_TRANSPORT: u8 = 3;
+    pub(crate) const TIER_MACHINE: u8 = 4;
+
+    const LOWER_Y_EPSILON: f64 = 0.05;
+    const MAX_SPAWN_UPWARD_PULL: f64 = 0.25;
+
+    #[must_use]
+    pub(crate) fn classify(world: &World, pos: Vector3<f64>, on_ground: bool) -> Self {
+        let block_pos = BlockPos::floored_v(pos);
+        let below = block_pos.down();
+        let at_name = world.get_block(&block_pos).name;
+        let below_name = world.get_block(&below).name;
+
+        let hazard = Self::is_hazard_at(at_name) || Self::is_hazard_below(below_name);
+        let tier = if Self::is_machine_collector(at_name) || Self::is_machine_collector(below_name)
+        {
+            Self::TIER_MACHINE
+        } else if Self::is_transport_at(at_name) || Self::is_transport_below(below_name) {
+            Self::TIER_TRANSPORT
+        } else if on_ground {
+            Self::TIER_GROUND
+        } else {
+            Self::TIER_AIRBORNE
+        };
+
+        Self {
+            pos,
+            block_pos,
+            tier,
+            hazard,
+        }
+    }
+
+    fn is_hazard_at(name: &str) -> bool {
+        matches!(
+            name,
+            "lava"
+                | "fire"
+                | "soul_fire"
+                | "campfire"
+                | "soul_campfire"
+                | "cactus"
+                | "sweet_berry_bush"
+                | "wither_rose"
+                | "lava_cauldron"
+        )
+    }
+
+    fn is_hazard_below(name: &str) -> bool {
+        matches!(
+            name,
+            "lava"
+                | "fire"
+                | "soul_fire"
+                | "campfire"
+                | "soul_campfire"
+                | "cactus"
+                | "magma_block"
+                | "lava_cauldron"
+        )
+    }
+
+    fn is_machine_collector(name: &str) -> bool {
+        matches!(
+            name,
+            "hopper"
+                | "composter"
+                | "create:crushing_wheel_controller"
+                | "create:crushing_wheel"
+                | "create:millstone"
+                | "create:basin"
+                | "create:mechanical_saw"
+                | "create:depot"
+                | "create:weighted_ejector"
+                | "create:item_drain"
+                | "create:chute"
+                | "create:smart_chute"
+                | "create:andesite_funnel"
+                | "create:brass_funnel"
+                | "create:andesite_belt_funnel"
+                | "create:brass_belt_funnel"
+                | "create_enchantment_industry:mechanical_grindstone"
+                | "create_enchantment_industry:grindstone_drain"
+                | "createaddition:rolling_mill"
+        )
+    }
+
+    fn is_transport_at(name: &str) -> bool {
+        matches!(
+            name,
+            "create:belt" | "dndecor:belt" | "water" | "bubble_column"
+        )
+    }
+
+    fn is_transport_below(name: &str) -> bool {
+        matches!(
+            name,
+            "create:belt" | "dndecor:belt" | "ice" | "packed_ice" | "blue_ice" | "frosted_ice"
+        )
+    }
+
+    /// Whether two item positions are compatible for merging without crossing hazards,
+    /// stealing across parallel belts/machines, or pulling through solid walls.
+    #[must_use]
+    pub(crate) fn can_merge_with(&self, world: &World, other: &Self) -> bool {
+        if self.hazard != other.hazard {
+            return false;
+        }
+        if self.tier >= Self::TIER_TRANSPORT
+            && other.tier >= Self::TIER_TRANSPORT
+            && (self.block_pos.0.x != other.block_pos.0.x
+                || self.block_pos.0.z != other.block_pos.0.z)
+        {
+            return false;
+        }
+        if self.block_pos != other.block_pos {
+            let mid = BlockPos::floored_v(Vector3::new(
+                f64::midpoint(self.pos.x, other.pos.x),
+                f64::midpoint(self.pos.y, other.pos.y),
+                f64::midpoint(self.pos.z, other.pos.z),
+            ));
+            if mid != self.block_pos
+                && mid != other.block_pos
+                && world.get_block_state(&mid).is_full_cube()
+            {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Whether a newly dropped stack at `self` may be absorbed into an existing item at `candidate`.
+    #[must_use]
+    pub(crate) fn allows_spawn_absorption_into(&self, candidate: &Self) -> bool {
+        if self.tier >= Self::TIER_TRANSPORT && candidate.tier < self.tier {
+            return false;
+        }
+        if candidate.tier < Self::TIER_TRANSPORT
+            && candidate.pos.y > self.pos.y + Self::MAX_SPAWN_UPWARD_PULL
+        {
+            return false;
+        }
+        true
+    }
+
+    /// Whether `self` should be the surviving merge target over `other`.
+    #[must_use]
+    pub(crate) fn prefer_over(
+        &self,
+        self_total: u32,
+        self_age: u32,
+        self_id: i32,
+        other: &Self,
+        other_total: u32,
+        other_age: u32,
+        other_id: i32,
+    ) -> bool {
+        if self.tier != other.tier {
+            return self.tier > other.tier;
+        }
+        let dy = self.pos.y - other.pos.y;
+        if dy.abs() > Self::LOWER_Y_EPSILON {
+            return dy < 0.0;
+        }
+        if self_total != other_total {
+            return self_total > other_total;
+        }
+        if self_age != other_age {
+            return self_age > other_age;
+        }
+        self_id < other_id
+    }
+}
+
 pub struct ItemEntity {
     entity: Entity,
     item_age: AtomicU32,
@@ -133,6 +321,23 @@ impl ItemEntity {
         velocity: Vector3<f64>,
         pickup_delay: u8,
     ) -> Self {
+        Self::new_merged_with_velocity(entity, item_stack, 0, velocity, pickup_delay)
+    }
+
+    /// Creates an `ItemEntity` carrying `item_stack.item_count + extra_count` total items.
+    pub fn new_merged_with_velocity(
+        entity: Entity,
+        mut item_stack: ItemStack,
+        extra_count: u32,
+        velocity: Vector3<f64>,
+        pickup_delay: u8,
+    ) -> Self {
+        let vanilla_max = item_stack.get_max_stack_size().max(1);
+        let total = u32::from(item_stack.item_count).saturating_add(extra_count);
+        let active = total.min(u32::from(vanilla_max)) as u8;
+        let overflow = total.saturating_sub(u32::from(active));
+        item_stack.item_count = active;
+
         entity.velocity.store(velocity);
         entity.yaw.store(rand::random::<f32>() * 360.0);
         Self::update_fire_immune(&entity, &item_stack);
@@ -140,7 +345,7 @@ impl ItemEntity {
         Self {
             entity,
             item_stack: Mutex::new(item_stack),
-            extra_count: AtomicU32::new(0),
+            extra_count: AtomicU32::new(overflow),
             showing_count_name: AtomicBool::new(false),
             item_age: AtomicU32::new(0),
             thrower: crossbeam::atomic::AtomicCell::new(None),
@@ -235,6 +440,83 @@ impl ItemEntity {
         self.on_count_changed();
     }
 
+    /// Atomically takes all items (active stack + merged overflow) from this entity
+    /// and removes it from the world. Returns `None` if already empty or removed.
+    pub fn take_all(&self) -> Option<(ItemStack, u32)> {
+        let taken = {
+            let mut stack = self
+                .item_stack
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if self.entity.removed.load(Ordering::SeqCst) || stack.is_empty() {
+                return None;
+            }
+            let extra = self.extra_count.swap(0, Relaxed);
+            let out = stack.clone();
+            stack.item_count = 0;
+            (out, extra)
+        };
+        self.entity.remove();
+        Some(taken)
+    }
+
+    /// Returns a cloned template stack and total item count without mutating this entity.
+    #[must_use]
+    pub fn peek_stack_and_total(&self) -> Option<(ItemStack, u32)> {
+        let stack = self
+            .item_stack
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if self.entity.removed.load(Ordering::SeqCst) || stack.is_empty() {
+            return None;
+        }
+        let total = u32::from(stack.item_count).saturating_add(self.extra_count.load(Relaxed));
+        (total > 0).then(|| (stack.clone(), total))
+    }
+
+    /// Atomically takes up to `max_count` items from this entity, removing it if emptied.
+    /// Returns the template stack and the exact number of items taken.
+    pub fn take_up_to(&self, max_count: u32) -> Option<(ItemStack, u32)> {
+        if max_count == 0 {
+            return None;
+        }
+        let (template, taken, emptied) = {
+            let mut stack = self
+                .item_stack
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if self.entity.removed.load(Ordering::SeqCst) || stack.is_empty() {
+                return None;
+            }
+            let extra = self.extra_count.load(Relaxed);
+            let total = u32::from(stack.item_count).saturating_add(extra);
+            let taken = total.min(max_count);
+            if taken == 0 {
+                return None;
+            }
+            let remaining = total - taken;
+            let template = stack.clone();
+            if remaining == 0 {
+                stack.item_count = 0;
+                self.extra_count.store(0, Relaxed);
+                (template, taken, true)
+            } else {
+                let vanilla_max = stack.get_max_stack_size().max(1);
+                let active = remaining.min(u32::from(vanilla_max)) as u8;
+                stack.item_count = active;
+                self.extra_count
+                    .store(remaining - u32::from(active), Relaxed);
+                (template, taken, false)
+            }
+        };
+        if emptied {
+            self.entity.remove();
+        } else {
+            self.on_count_changed();
+        }
+        Some((template, taken))
+    }
+
     /// Subtracts `taken` items from this entity, refilling `item_stack` from `extra_count`.
     /// Removes the entity once no items remain. Returns `true` if removed.
     pub fn consume_or_remove(&self, taken: u8) -> bool {
@@ -305,6 +587,25 @@ impl ItemEntity {
         if incoming.is_empty() {
             return false;
         }
+        let mut total = u32::from(incoming.item_count);
+        let absorbed = self.try_absorb_merged(incoming, &mut total, incoming_pickup_delay);
+        if absorbed {
+            incoming.item_count = total as u8;
+        }
+        absorbed
+    }
+
+    /// Absorbs as much of `(template, total_incoming)` as fits under `item_merge.max_items_per_stack`.
+    /// Decrements `total_incoming` by the absorbed amount and returns `true` if at least 1 item moved.
+    pub fn try_absorb_merged(
+        &self,
+        template: &ItemStack,
+        total_incoming: &mut u32,
+        incoming_pickup_delay: u8,
+    ) -> bool {
+        if template.is_empty() || *total_incoming == 0 {
+            return false;
+        }
         let cfg = self.merge_config();
         if !cfg.enabled || !self.is_mergeable_with_config(&cfg) {
             return false;
@@ -323,7 +624,7 @@ impl ItemEntity {
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             if self.entity.removed.load(Ordering::SeqCst)
                 || stack.is_empty()
-                || !stack.are_items_and_components_equal(incoming)
+                || !stack.are_items_and_components_equal(template)
             {
                 0
             } else {
@@ -332,14 +633,14 @@ impl ItemEntity {
                 let current_total =
                     u32::from(stack.item_count).saturating_add(self.extra_count.load(Relaxed));
                 let space = limit.saturating_sub(current_total);
-                let moved = u32::from(incoming.item_count).min(space);
+                let moved = (*total_incoming).min(space);
                 if moved > 0 {
                     let new_total = current_total + moved;
                     let active = new_total.min(u32::from(vanilla_max)) as u8;
                     stack.item_count = active;
                     self.extra_count
                         .store(new_total - u32::from(active), Relaxed);
-                    incoming.decrement(moved as u8);
+                    *total_incoming -= moved;
                 }
                 moved
             }
@@ -475,6 +776,26 @@ impl ItemEntity {
 
     #[expect(clippy::too_many_lines)]
     fn try_merge_with(&self, other: &Self, cfg: &ItemMergeConfig) {
+        let anchors = if cfg.enabled {
+            let world = self.entity.world.load();
+            let self_anchor = MergeAnchor::classify(
+                &world,
+                self.entity.pos.load(),
+                self.entity.on_ground.load(Relaxed),
+            );
+            let other_anchor = MergeAnchor::classify(
+                &world,
+                other.entity.pos.load(),
+                other.entity.on_ground.load(Relaxed),
+            );
+            if !self_anchor.can_merge_with(&world, &other_anchor) {
+                return;
+            }
+            Some((self_anchor, other_anchor))
+        } else {
+            None
+        };
+
         // Always lock in entity_id order to prevent deadlock when two
         // items try to merge with each other concurrently.
         let (low, high) = if self.entity.entity_id < other.entity.entity_id {
@@ -484,6 +805,22 @@ impl ItemEntity {
         };
         let Some(_reservation) = ItemMergeReservation::acquire(low, high) else {
             return;
+        };
+
+        let pick_target_is_self = |self_total: u32, other_total: u32| -> bool {
+            if let Some((self_anchor, other_anchor)) = anchors {
+                self_anchor.prefer_over(
+                    self_total,
+                    self.item_age.load(Relaxed),
+                    self.entity.entity_id,
+                    &other_anchor,
+                    other_total,
+                    other.item_age.load(Relaxed),
+                    other.entity.entity_id,
+                )
+            } else {
+                other_total < self_total
+            }
         };
 
         let (expected_low, expected_low_extra, expected_high, expected_high_extra, target_is_self) = {
@@ -523,7 +860,7 @@ impl ItemEntity {
                 low_extra,
                 high_stack.clone(),
                 high_extra,
-                other_total < self_total,
+                pick_target_is_self(self_total, other_total),
             )
         };
         let (target, source) = if target_is_self {
@@ -583,7 +920,7 @@ impl ItemEntity {
                 (high_stack, high_total, low_stack, low_total)
             };
         if !Self::can_merge_pair(&self_stack, &other_stack, self_total, other_total, cfg)
-            || (other_total < self_total) != target_is_self
+            || pick_target_is_self(self_total, other_total) != target_is_self
         {
             return;
         }
@@ -1356,19 +1693,19 @@ mod tests {
             ItemStack::new(64, &Item::COBBLESTONE),
         );
 
-        // Absorb up to 10,000 items into a single entity (default max_items_per_stack = 10_000).
+        // Absorb up to 512 items into a single entity (default max_items_per_stack = 512).
         let mut dropped = 64u32;
-        while dropped < 10_000 {
-            let batch = (10_000 - dropped).min(64) as u8;
+        while dropped < 512 {
+            let batch = (512 - dropped).min(64) as u8;
             let mut incoming = ItemStack::new(batch, &Item::COBBLESTONE);
             assert!(entity.try_absorb_stack(&mut incoming, 10));
             assert!(incoming.is_empty());
             dropped += u32::from(batch);
         }
-        assert_eq!(entity.total_count(), 10_000);
+        assert_eq!(entity.total_count(), 512);
         assert!(entity.has_extra());
 
-        // Attempting to absorb beyond 10,000 leaves the excess untouched.
+        // Attempting to absorb beyond 512 leaves the excess untouched.
         let mut overflow = ItemStack::new(10, &Item::COBBLESTONE);
         assert!(!entity.try_absorb_stack(&mut overflow, 10));
         assert_eq!(overflow.item_count, 10);
@@ -1377,10 +1714,10 @@ mod tests {
         let visual = entity.visual_item_stack();
         assert_eq!(visual.item_count, 64);
 
-        // NBT round-trip preserves full 10,000 count and excludes synthetic custom name.
+        // NBT round-trip preserves full 512 count and excludes synthetic custom name.
         let mut saved = NbtCompound::new();
         entity.write_custom_nbt(&mut saved);
-        assert_eq!(saved.get_int(super::EXTRA_COUNT_NBT), Some(10_000 - 64));
+        assert_eq!(saved.get_int(super::EXTRA_COUNT_NBT), Some(512 - 64));
         assert!(saved.get_string("CustomName").is_none());
 
         let restored = ItemEntity::new_empty(Entity::new(
@@ -1389,7 +1726,7 @@ mod tests {
             &EntityType::ITEM,
         ));
         restored.read_custom_nbt(&saved);
-        assert_eq!(restored.total_count(), 10_000);
+        assert_eq!(restored.total_count(), 512);
 
         // Partial merge caps at max_items_per_stack and preserves remainder in source.
         let cfg = ItemMergeConfig {
@@ -1416,6 +1753,144 @@ mod tests {
         assert!(a.consume_or_remove(36));
         assert_eq!(a.total_count(), 0);
         assert!(a.get_entity().is_removed());
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn merge_priority_prefers_machines_belts_lower_y_and_respects_boundaries()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use super::MergeAnchor;
+        use crate::entity::Entity;
+        use pumpkin_config::world::ItemMergeConfig;
+        use pumpkin_data::Block;
+        use pumpkin_data::entity::EntityType;
+        use pumpkin_util::math::position::BlockPos;
+        use pumpkin_util::math::vector2::Vector2;
+        use pumpkin_util::math::vector3::Vector3;
+        use pumpkin_world::chunk::ChunkData;
+        use pumpkin_world::world::BlockFlags;
+        use std::sync::atomic::Ordering::Relaxed;
+
+        let folder = tempfile::tempdir()?;
+        let world = crate::entity::ai::test_support::world(&folder);
+        world
+            .level
+            .loaded_chunks
+            .insert(Vector2::new(0, 0), ChunkData::empty_sync(0, 0));
+        let cfg = ItemMergeConfig::default();
+
+        // 1. Lower stack wins over a larger higher stack on the same ground tier.
+        let high_big = ItemEntity::new(
+            Entity::new(
+                world.clone(),
+                Vector3::new(0.5, 66.0, 0.5),
+                &EntityType::ITEM,
+            ),
+            ItemStack::new(64, &Item::COBBLESTONE),
+        );
+        high_big.get_entity().on_ground.store(true, Relaxed);
+        let low_small = ItemEntity::new(
+            Entity::new(
+                world.clone(),
+                Vector3::new(0.5, 64.0, 0.5),
+                &EntityType::ITEM,
+            ),
+            ItemStack::new(2, &Item::COBBLESTONE),
+        );
+        low_small.get_entity().on_ground.store(true, Relaxed);
+        high_big.try_merge_with(&low_small, &cfg);
+        assert_eq!(low_small.total_count(), 66);
+        assert!(high_big.get_entity().is_removed());
+
+        // 2. Hopper/machine beats a larger nearby ground stack even when higher.
+        world.set_block_state(
+            &BlockPos::new(4, 65, 4),
+            Block::HOPPER.default_state.id,
+            BlockFlags::empty(),
+        );
+        let in_hopper = ItemEntity::new(
+            Entity::new(
+                world.clone(),
+                Vector3::new(4.5, 65.5, 4.5),
+                &EntityType::ITEM,
+            ),
+            ItemStack::new(1, &Item::IRON_INGOT),
+        );
+        let floor_pile = ItemEntity::new(
+            Entity::new(
+                world.clone(),
+                Vector3::new(5.5, 64.0, 4.5),
+                &EntityType::ITEM,
+            ),
+            ItemStack::new(64, &Item::IRON_INGOT),
+        );
+        floor_pile.get_entity().on_ground.store(true, Relaxed);
+        floor_pile.try_merge_with(&in_hopper, &cfg);
+        assert_eq!(in_hopper.total_count(), 65);
+        assert!(floor_pile.get_entity().is_removed());
+
+        // 3. Adjacent hoppers do not steal items from each other.
+        world.set_block_state(
+            &BlockPos::new(5, 65, 4),
+            Block::HOPPER.default_state.id,
+            BlockFlags::empty(),
+        );
+        let hopper_a = ItemEntity::new(
+            Entity::new(
+                world.clone(),
+                Vector3::new(4.5, 65.5, 4.5),
+                &EntityType::ITEM,
+            ),
+            ItemStack::new(10, &Item::GOLD_INGOT),
+        );
+        let hopper_b = ItemEntity::new(
+            Entity::new(
+                world.clone(),
+                Vector3::new(5.5, 65.5, 4.5),
+                &EntityType::ITEM,
+            ),
+            ItemStack::new(10, &Item::GOLD_INGOT),
+        );
+        hopper_a.try_merge_with(&hopper_b, &cfg);
+        assert_eq!(hopper_a.total_count(), 10);
+        assert_eq!(hopper_b.total_count(), 10);
+
+        // 4. Safe stack never merges across a lava hazard boundary.
+        world.set_block_state(
+            &BlockPos::new(8, 64, 8),
+            Block::LAVA.default_state.id,
+            BlockFlags::empty(),
+        );
+        let in_lava = ItemEntity::new(
+            Entity::new(
+                world.clone(),
+                Vector3::new(8.5, 64.2, 8.5),
+                &EntityType::ITEM,
+            ),
+            ItemStack::new(32, &Item::STONE),
+        );
+        let safe_item = ItemEntity::new(
+            Entity::new(
+                world.clone(),
+                Vector3::new(9.5, 64.2, 8.5),
+                &EntityType::ITEM,
+            ),
+            ItemStack::new(4, &Item::STONE),
+        );
+        safe_item.try_merge_with(&in_lava, &cfg);
+        assert_eq!(in_lava.total_count(), 32);
+        assert_eq!(safe_item.total_count(), 4);
+
+        // 5. Solid full-cube wall blocks merging across rooms.
+        world.set_block_state(
+            &BlockPos::new(12, 64, 12),
+            Block::STONE.default_state.id,
+            BlockFlags::empty(),
+        );
+        let side_a = MergeAnchor::classify(&world, Vector3::new(11.5, 64.2, 12.5), true);
+        let side_b = MergeAnchor::classify(&world, Vector3::new(13.5, 64.2, 12.5), true);
+        assert!(!side_a.can_merge_with(&world, &side_b));
 
         Ok(())
     }

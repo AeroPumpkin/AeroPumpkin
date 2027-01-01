@@ -5533,6 +5533,53 @@ impl World {
         }
     }
 
+    /// Collects nearby `ItemEntity` candidates eligible to absorb a freshly dropped stack at `pos`,
+    /// ordered by merge priority (machines/collectors > belts/water > ground > airborne, then lower Y,
+    /// then closest distance).
+    fn collect_merge_candidates(
+        &self,
+        pos: Vector3<f64>,
+        cfg: &pumpkin_config::world::ItemMergeConfig,
+    ) -> Vec<Arc<ItemEntity>> {
+        use crate::entity::item::MergeAnchor;
+
+        let hr = cfg.effective_horizontal_radius();
+        let vr = cfg.effective_vertical_radius();
+        let half = f64::from(EntityType::ITEM.dimension[0]) / 2.0;
+        let area = BoundingBox::new(
+            Vector3::new(pos.x - half - hr, pos.y - vr, pos.z - half - hr),
+            Vector3::new(
+                pos.x + half + hr,
+                pos.y + f64::from(EntityType::ITEM.dimension[1]) + vr,
+                pos.z + half + hr,
+            ),
+        );
+        let spawn_anchor = MergeAnchor::classify(self, pos, false);
+        let mut ranked: Vec<(u8, f64, f64, Arc<ItemEntity>)> = Vec::new();
+        for entity in self.get_entities_of_type_at_box(&area, |t| t.id == EntityType::ITEM.id) {
+            let Ok(item_entity) = Arc::downcast::<ItemEntity>(entity) else {
+                continue;
+            };
+            let base = item_entity.get_entity();
+            let cand_pos = base.pos.load();
+            let cand_anchor =
+                MergeAnchor::classify(self, cand_pos, base.on_ground.load(Ordering::Relaxed));
+            if !spawn_anchor.can_merge_with(self, &cand_anchor)
+                || !spawn_anchor.allows_spawn_absorption_into(&cand_anchor)
+            {
+                continue;
+            }
+            let dist_sq = cand_pos.sub(&pos).length_squared();
+            ranked.push((cand_anchor.tier, cand_pos.y, dist_sq, item_entity));
+        }
+        ranked.sort_by(|a, b| {
+            b.0.cmp(&a.0)
+                .then_with(|| a.1.total_cmp(&b.1))
+                .then_with(|| a.2.total_cmp(&b.2))
+        });
+        ranked.into_iter().map(|(_, _, _, item)| item).collect()
+    }
+
     /// Attempts to absorb `stack` into a compatible nearby `ItemEntity` when
     /// `[world.item_merge]` `enabled` and `merge_on_spawn` are active.
     /// Returns the absorbing `ItemEntity` once `stack` is completely absorbed.
@@ -5557,21 +5604,7 @@ impl World {
         }) {
             return None;
         }
-        let hr = cfg.effective_horizontal_radius();
-        let vr = cfg.effective_vertical_radius();
-        let half = f64::from(EntityType::ITEM.dimension[0]) / 2.0;
-        let area = BoundingBox::new(
-            Vector3::new(pos.x - half - hr, pos.y - vr, pos.z - half - hr),
-            Vector3::new(
-                pos.x + half + hr,
-                pos.y + f64::from(EntityType::ITEM.dimension[1]) + vr,
-                pos.z + half + hr,
-            ),
-        );
-        for entity in self.get_entities_of_type_at_box(&area, |t| t.id == EntityType::ITEM.id) {
-            let Ok(item_entity) = Arc::downcast::<ItemEntity>(entity) else {
-                continue;
-            };
+        for item_entity in self.collect_merge_candidates(pos, &cfg) {
             if item_entity.try_absorb_stack(stack, pickup_delay) && stack.is_empty() {
                 return Some(item_entity);
             }
@@ -5753,6 +5786,107 @@ impl World {
         ));
         self.spawn_entity(item_entity.clone());
         Some(item_entity)
+    }
+
+    /// Drops `stack.item_count + extra_count` items at `position` with `velocity`,
+    /// preserving merged super-stacks without exploding them into many entities.
+    pub fn drop_merged_stack_at(
+        self: &Arc<Self>,
+        position: Vector3<f64>,
+        velocity: Vector3<f64>,
+        stack: ItemStack,
+        extra_count: u32,
+    ) -> Option<Arc<ItemEntity>> {
+        if extra_count == 0 {
+            return self.drop_stack_at(position, velocity, stack);
+        }
+        if stack.is_empty() {
+            return None;
+        }
+
+        let position = if self.has_sublevels.load(Ordering::Relaxed)
+            && sublevel::SubLevelManager::is_plot_chunk(
+                BlockPos::floored_v(position).chunk_position(),
+            )
+            && let Some(shown) = self.lock_sublevels().parked_to_world(position)
+        {
+            shown
+        } else {
+            position
+        };
+
+        let mut remaining = u32::from(stack.item_count).saturating_add(extra_count);
+        let cfg = self
+            .server
+            .upgrade()
+            .map(|server| server.advanced_config.world.item_merge)
+            .unwrap_or_default();
+        let has_spawn_handlers = self.server.upgrade().is_some_and(|server| {
+            server
+                .plugin_manager
+                .has_handlers::<crate::plugin::api::events::entity::item_spawn::ItemSpawnEvent>()
+        });
+
+        let mut last_entity: Option<Arc<ItemEntity>> = None;
+        if cfg.enabled && cfg.merge_on_spawn && !has_spawn_handlers {
+            for item_entity in self.collect_merge_candidates(position, &cfg) {
+                if item_entity.try_absorb_merged(
+                    &stack,
+                    &mut remaining,
+                    ItemEntity::DEFAULT_PICKUP_DELAY,
+                ) {
+                    last_entity = Some(item_entity);
+                    if remaining == 0 {
+                        return last_entity;
+                    }
+                }
+            }
+        }
+
+        let vanilla_max = stack.get_max_stack_size().max(1);
+        let per_entity_limit = if cfg.enabled {
+            cfg.effective_max_items(vanilla_max)
+        } else {
+            u32::from(vanilla_max)
+        }
+        .max(1);
+
+        while remaining > 0 {
+            let take = remaining.min(per_entity_limit);
+            remaining -= take;
+            let active = take.min(u32::from(vanilla_max)) as u8;
+            let overflow = take - u32::from(active);
+
+            let entity = Entity::new(self.clone(), position, &EntityType::ITEM);
+            if has_spawn_handlers {
+                let mut item_event =
+                    crate::plugin::api::events::entity::item_spawn::ItemSpawnEvent::new(
+                        entity.entity_id,
+                        position,
+                        stack.item.registry_key.to_string(),
+                    );
+                if let Some(server) = self.server.upgrade() {
+                    server
+                        .plugin_manager
+                        .fire_blocking(&server, &mut item_event);
+                }
+                if item_event.cancelled {
+                    continue;
+                }
+            }
+
+            let item_entity = Arc::new(ItemEntity::new_merged_with_velocity(
+                entity,
+                stack.copy_with_count(active),
+                overflow,
+                velocity,
+                ItemEntity::DEFAULT_PICKUP_DELAY,
+            ));
+            self.spawn_entity(item_entity.clone());
+            last_entity = Some(item_entity);
+        }
+
+        last_entity
     }
 
     pub fn strike_lightning(self: &Arc<Self>, pos: Vector3<f64>, effect_only: bool) {
