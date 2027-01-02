@@ -1274,6 +1274,7 @@ struct DisplayLinkData {
     source_id: Option<String>,
     source_config: NbtCompound,
     refresh_ticks: i32,
+    linked_gauges: Vec<(BlockPos, String)>,
 }
 
 impl Default for DisplayLinkData {
@@ -1285,6 +1286,7 @@ impl Default for DisplayLinkData {
             source_id: None,
             source_config: NbtCompound::new(),
             refresh_ticks: 0,
+            linked_gauges: Vec::new(),
         }
     }
 }
@@ -1320,6 +1322,16 @@ impl DisplayLinkBlockEntity {
         if let Some(src) = nbt.get_compound("Source") {
             d.source_id = src.get_string("Id").map(str::to_owned);
             d.source_config = src.clone();
+        }
+        if let Some(list) = nbt.get_list("LinkedGauges") {
+            for tag in list {
+                if let Some(c) = tag.extract_compound()
+                    && let Some(p) = inventory::read_block_pos(c, "pos")
+                    && let Some(slot) = c.get_string("slot")
+                {
+                    d.linked_gauges.push((p, slot.to_owned()));
+                }
+            }
         }
         drop(d);
         be
@@ -1375,7 +1387,54 @@ impl DisplayLinkBlockEntity {
         }
     }
 
+    /// `FactoryPanelSupportBehaviour.connect` on a Display Link.
+    pub fn connect_gauge(&self, world: &Arc<World>, pos: BlockPos, slot_name: &str) {
+        let added = {
+            let mut d = self
+                .data
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let entry = (pos, slot_name.to_owned());
+            if d.linked_gauges.contains(&entry) {
+                false
+            } else {
+                d.linked_gauges.push(entry);
+                true
+            }
+        };
+        if added {
+            self.sync(world);
+            self.update_gathered_data(world);
+        }
+    }
+
+    /// `FactoryPanelSupportBehaviour.disconnect` on a Display Link.
+    pub fn disconnect_gauge(&self, world: &Arc<World>, pos: BlockPos, slot_name: &str) {
+        let removed = {
+            let mut d = self
+                .data
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let before = d.linked_gauges.len();
+            d.linked_gauges.retain(|(p, s)| *p != pos || s != slot_name);
+            d.linked_gauges.len() != before
+        };
+        if removed {
+            self.sync(world);
+            self.update_gathered_data(world);
+        }
+    }
+
     fn source_pos(&self, world: &World) -> BlockPos {
+        if let Some((gauge_pos, _)) = self
+            .data
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .linked_gauges
+            .first()
+        {
+            return *gauge_pos;
+        }
         let facing =
             facing_of(world.get_block_state_id(&self.position)).unwrap_or(BlockDirection::North);
         self.position.offset(facing.opposite().to_offset())
@@ -1411,7 +1470,7 @@ impl DisplayLinkBlockEntity {
             return;
         }
         let src_pos = self.source_pos(world);
-        let (target_offset, target_line, source_id, source_config) = {
+        let (target_offset, target_line, source_id, source_config, linked_gauges) = {
             let mut d = self
                 .data
                 .lock()
@@ -1428,6 +1487,7 @@ impl DisplayLinkBlockEntity {
                 d.target_line.max(0) as usize,
                 d.source_id.clone(),
                 d.source_config.clone(),
+                d.linked_gauges.clone(),
             )
         };
         if target_offset == BlockPos::new(0, 0, 0) {
@@ -1437,7 +1497,7 @@ impl DisplayLinkBlockEntity {
             return;
         };
         let target_pos = BlockPos(self.position.0 + target_offset.0);
-        let lines = evaluate_display_source(world, &src_pos, sid, &source_config);
+        let lines = evaluate_display_source(world, &src_pos, sid, &source_config, &linked_gauges);
         if write_to_display_target(world, &target_pos, target_line, &lines) {
             self.pulse.store(true, Ordering::Relaxed);
             self.sync(world);
@@ -1480,6 +1540,7 @@ fn evaluate_display_source(
     src_pos: &BlockPos,
     source_id: &str,
     config: &NbtCompound,
+    linked_gauges: &[(BlockPos, String)],
 ) -> Vec<String> {
     let label = config.get_string("Label").unwrap_or("").trim();
     let with_label = |val: String| -> String {
@@ -1643,23 +1704,28 @@ fn evaluate_display_source(
             vec![with_label(text)]
         }
         "gauge_status" | "factory_gauge_source" => {
-            let text = world
-                .get_block_entity(src_pos)
-                .map(|be| {
-                    let mut nbt = NbtCompound::new();
-                    be.write_nbt(&mut nbt);
-                    let mut parts = Vec::new();
-                    for slot in ["top_left", "top_right", "bottom_left", "bottom_right"] {
-                        if let Some(comp) = nbt.get_compound(slot) {
-                            let count = comp.get_int("Count").unwrap_or(0);
-                            let in_stock = comp.get_int("LastReportedLevelInStorage").unwrap_or(0);
-                            parts.push(format!("{in_stock}/{count}"));
-                        }
-                    }
-                    parts.join(" ")
+            if !linked_gauges.is_empty() {
+                let lines: Vec<String> = linked_gauges
+                    .iter()
+                    .filter_map(|(pos, slot)| {
+                        super::logistics::factory_panel::format_gauge_display_line(world, pos, slot)
+                    })
+                    .collect();
+                if !lines.is_empty() {
+                    return lines;
+                }
+            }
+            let lines: Vec<String> = ["top_left", "top_right", "bottom_left", "bottom_right"]
+                .iter()
+                .filter_map(|slot| {
+                    super::logistics::factory_panel::format_gauge_display_line(world, src_pos, slot)
                 })
-                .unwrap_or_default();
-            vec![with_label(text)]
+                .collect();
+            if lines.is_empty() {
+                vec![with_label(String::new())]
+            } else {
+                lines
+            }
         }
         "enchant_power" | "enchant_power_display_source" => {
             let mut shelves = 0i32;
@@ -1861,6 +1927,17 @@ impl BlockEntity for DisplayLinkBlockEntity {
             src.put_string("Id", sid.clone());
             nbt.put_compound("Source", src);
         }
+        let linked: Vec<NbtTag> = d
+            .linked_gauges
+            .iter()
+            .map(|(p, slot)| {
+                let mut c = NbtCompound::new();
+                inventory::write_block_pos(&mut c, "pos", *p);
+                c.put_string("slot", slot.clone());
+                NbtTag::Compound(c)
+            })
+            .collect();
+        nbt.put("LinkedGauges", NbtTag::List(linked));
     }
 
     fn from_nbt(nbt: &NbtCompound, position: BlockPos) -> Self
@@ -1877,6 +1954,19 @@ impl BlockEntity for DisplayLinkBlockEntity {
             nbt.put_bool("Pulse", true);
         }
         Some(nbt)
+    }
+
+    fn on_block_replaced(self: Arc<Self>, world: &Arc<World>, position: &BlockPos) {
+        let gauges = {
+            let mut d = self
+                .data
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            std::mem::take(&mut d.linked_gauges)
+        };
+        if !gauges.is_empty() {
+            super::logistics::factory_panel::on_support_link_destroyed(world, *position, &gauges);
+        }
     }
 
     fn as_any(&self) -> &dyn Any {

@@ -1457,6 +1457,11 @@ impl BlockBehaviour for PackagerBlock {
                 be.activate(args.world);
             }
         }
+        // `PackagerBlock.onNeighborChange`: refresh stock & deduct arrival promises
+        // when the attached inventory changes.
+        if let Some(be) = packager_at(args.world, args.position) {
+            be.trigger_stock_check(args.world);
+        }
     }
 
     fn normal_use(&self, args: NormalUseArgs<'_>) -> BlockActionResult {

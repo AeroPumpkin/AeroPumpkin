@@ -806,23 +806,56 @@ pub fn broadcast_package_request(
     )
 }
 
-/// Like [`broadcast_package_request`], excluding `ignored_inventory` (used by
-/// Restocker gauges so they don't order from their own attached container).
-pub fn broadcast_package_request_ignoring(
+/// Planned packager dispatches produced by [`plan_package_request_ignoring`].
+///
+/// Lets callers validate `is_too_busy_for` across all packagers before executing.
+pub struct PlannedPackageRequests {
+    per_packager: HashMap<BlockPos, (Arc<PackagerBlockEntity>, Vec<PackagingRequest>)>,
+}
+
+impl PlannedPackageRequests {
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.per_packager.is_empty()
+    }
+
+    #[must_use]
+    pub fn any_too_busy_for(&self, req_type: RequestType) -> bool {
+        self.per_packager
+            .values()
+            .any(|(packager, _)| packager.is_too_busy_for(req_type))
+    }
+
+    /// `LogisticsManager.performPackageRequests`.
+    pub fn execute(self, world: &Arc<World>) {
+        for (packager, mut requests) in self.per_packager.into_values() {
+            if !requests.is_empty() {
+                packager.flash_link(world);
+            }
+            packager.attempt_to_send_requests(world, &mut requests);
+        }
+    }
+}
+
+/// `LogisticsManager.findPackagersForRequest`: allocates an order across live
+/// stock links without sending any packages yet.
+#[must_use]
+pub fn plan_package_request_ignoring(
     world: &Arc<World>,
     freq_id: Uuid,
-    req_type: RequestType,
     ordered_stacks: &[BigItemStack],
     order_context: Option<NbtCompound>,
     ignored_inventory: Option<InventoryKey>,
     address: &str,
-) -> bool {
+) -> PlannedPackageRequests {
     let stacks: Vec<&BigItemStack> = ordered_stacks
         .iter()
         .filter(|entry| !entry.stack.is_empty() && entry.count > 0)
         .collect();
     if stacks.is_empty() {
-        return false;
+        return PlannedPackageRequests {
+            per_packager: HashMap::new(),
+        };
     }
 
     // One stock link per inventory, the first by priority.
@@ -908,18 +941,32 @@ pub fn broadcast_package_request_ignoring(
         }
     }
 
-    for (packager, _) in per_packager.values() {
-        if packager.is_too_busy_for(req_type) {
-            return false;
-        }
+    PlannedPackageRequests { per_packager }
+}
+
+/// Like [`broadcast_package_request`], excluding `ignored_inventory` (used by
+/// Restocker gauges so they don't order from their own attached container).
+pub fn broadcast_package_request_ignoring(
+    world: &Arc<World>,
+    freq_id: Uuid,
+    req_type: RequestType,
+    ordered_stacks: &[BigItemStack],
+    order_context: Option<NbtCompound>,
+    ignored_inventory: Option<InventoryKey>,
+    address: &str,
+) -> bool {
+    let planned = plan_package_request_ignoring(
+        world,
+        freq_id,
+        ordered_stacks,
+        order_context,
+        ignored_inventory,
+        address,
+    );
+    if planned.is_empty() || planned.any_too_busy_for(req_type) {
+        return false;
     }
-    for (packager, requests) in per_packager.into_values() {
-        if !requests.is_empty() {
-            packager.flash_link(world);
-        }
-        let mut requests = requests;
-        packager.attempt_to_send_requests(world, &mut requests);
-    }
+    planned.execute(world);
     true
 }
 

@@ -610,6 +610,109 @@ impl RedstoneLinkBlockEntity {
         }
     }
 
+    /// `FactoryPanelSupportBehaviour.shouldPanelBePowered`: true when this link
+    /// is a receiver currently receiving a redstone signal.
+    #[must_use]
+    pub fn should_panel_be_powered(&self) -> bool {
+        let d = self
+            .data
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        !d.transmitter && d.receive > 0
+    }
+
+    /// `FactoryPanelSupportBehaviour.connect`: links a factory gauge to this redstone link.
+    pub fn connect_gauge(&self, world: &Arc<World>, pos: BlockPos, slot_name: &str) {
+        let added = {
+            let mut d = self
+                .data
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let entry = (pos, slot_name.to_owned());
+            if d.linked_gauges.contains(&entry) {
+                false
+            } else {
+                d.linked_gauges.push(entry);
+                true
+            }
+        };
+        if added {
+            if self.is_transmitter() {
+                self.update_transmitted_signal(world);
+            }
+            self.sync(world);
+        }
+    }
+
+    /// `FactoryPanelSupportBehaviour.disconnect`: unlinks a factory gauge from this redstone link.
+    pub fn disconnect_gauge(&self, world: &Arc<World>, pos: BlockPos, slot_name: &str) {
+        let removed = {
+            let mut d = self
+                .data
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let before = d.linked_gauges.len();
+            d.linked_gauges.retain(|(p, s)| *p != pos || s != slot_name);
+            d.linked_gauges.len() != before
+        };
+        if removed {
+            if self.is_transmitter() {
+                self.update_transmitted_signal(world);
+            }
+            self.sync(world);
+        }
+    }
+
+    /// `RedstoneLinkBlock.updateTransmittedSignal`: combines world redstone
+    /// input with any satisfied linked factory gauges (`FactoryPanelSupportBehaviour`).
+    pub fn update_transmitted_signal(&self, world: &Arc<World>) {
+        use super::logistics::factory_panel::{PanelPowerCheck, check_panel_power};
+
+        let state = world.get_block_state_id(&self.position);
+        let state_block = Block::from_state_id(state);
+        if state_block.name != REDSTONE_LINK || flag(state, "receiver") {
+            return;
+        }
+        let gauges = {
+            self.data
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .linked_gauges
+                .clone()
+        };
+        let mut panel_powered = false;
+        let mut dead: Vec<(BlockPos, String)> = Vec::new();
+        for (gpos, gslot) in &gauges {
+            match check_panel_power(world, gpos, gslot) {
+                PanelPowerCheck::Unloaded => return,
+                PanelPowerCheck::Missing => dead.push((*gpos, gslot.clone())),
+                PanelPowerCheck::Powered => {
+                    panel_powered = true;
+                    break;
+                }
+                PanelPowerCheck::Unpowered => {}
+            }
+        }
+        if !dead.is_empty() {
+            let mut d = self
+                .data
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            d.linked_gauges.retain(|entry| !dead.contains(entry));
+            drop(d);
+            self.sync(world);
+        }
+        let facing = facing_of(state).unwrap_or(BlockDirection::Up);
+        let world_power = redstone_link_power(world, &self.position, facing);
+        let total_power = world_power.max(if panel_powered { 15 } else { 0 });
+        let powered = total_power > 0;
+        if flag(state, "powered") != powered {
+            let next = set_props(state_block, state, &[("powered", bool_str(powered))]);
+            world.set_block_state(&self.position, next, BlockFlags::NOTIFY_LISTENERS);
+        }
+        self.transmit(world, i32::from(total_power));
+    }
+
     fn sync(&self, world: &Arc<World>) {
         if let Some(be) = world.get_block_entity(&self.position) {
             world.update_block_entity(&be);
@@ -658,6 +761,18 @@ impl BlockEntity for RedstoneLinkBlockEntity {
             unregister_link(world, old_freq, self.position);
             register_link(world, new_freq, self.position, want_tx);
             update_network(world, new_freq);
+            let gauges = self
+                .data
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .linked_gauges
+                .clone();
+            if !gauges.is_empty() {
+                super::logistics::factory_panel::notify_gauges_redstone_changed(world, &gauges);
+            }
+            if want_tx {
+                self.update_transmitted_signal(world);
+            }
         }
 
         if !want_tx {
@@ -671,6 +786,15 @@ impl BlockEntity for RedstoneLinkBlockEntity {
                 if let Some(facing) = facing_of(state) {
                     let attached = self.position.offset(facing.opposite().to_offset());
                     world.update_neighbors(&attached, None);
+                }
+                let gauges = self
+                    .data
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .linked_gauges
+                    .clone();
+                if !gauges.is_empty() {
+                    super::logistics::factory_panel::notify_gauges_redstone_changed(world, &gauges);
                 }
                 self.sync(world);
             }
@@ -697,19 +821,17 @@ impl BlockEntity for RedstoneLinkBlockEntity {
         }
         nbt.put_compound("FrequencyLast", f2);
         nbt.put_long("LastKnownPosition", self.position.as_long());
-        if !d.linked_gauges.is_empty() {
-            let list: Vec<NbtTag> = d
-                .linked_gauges
-                .iter()
-                .map(|(p, slot)| {
-                    let mut c = NbtCompound::new();
-                    inventory::write_block_pos(&mut c, "pos", *p);
-                    c.put_string("slot", slot.clone());
-                    NbtTag::Compound(c)
-                })
-                .collect();
-            nbt.put("LinkedGauges", NbtTag::List(list));
-        }
+        let list: Vec<NbtTag> = d
+            .linked_gauges
+            .iter()
+            .map(|(p, slot)| {
+                let mut c = NbtCompound::new();
+                inventory::write_block_pos(&mut c, "pos", *p);
+                c.put_string("slot", slot.clone());
+                NbtTag::Compound(c)
+            })
+            .collect();
+        nbt.put("LinkedGauges", NbtTag::List(list));
     }
 
     fn from_nbt(nbt: &NbtCompound, position: BlockPos) -> Self
@@ -726,6 +848,16 @@ impl BlockEntity for RedstoneLinkBlockEntity {
     }
 
     fn on_block_replaced(self: Arc<Self>, world: &Arc<World>, position: &BlockPos) {
+        let gauges = {
+            let mut d = self
+                .data
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            std::mem::take(&mut d.linked_gauges)
+        };
+        if !gauges.is_empty() {
+            super::logistics::factory_panel::on_support_link_destroyed(world, *position, &gauges);
+        }
         let freq = self.frequency_pair();
         unregister_link(world, freq, *position);
         update_network(world, freq);
@@ -826,19 +958,12 @@ impl BlockBehaviour for RedstoneLinkBlock {
                 .add_block_entity(Arc::new(RedstoneLinkBlockEntity::new(*args.position)));
         }
         let state = args.world.get_block_state_id(args.position);
-        let facing = facing_of(state).unwrap_or(BlockDirection::Up);
         let is_tx = !flag(state, "receiver");
         if let Some(link) = link_at(args.world, args.position) {
             let freq = link.frequency_pair();
             register_link(args.world, freq, *args.position, is_tx);
             if is_tx {
-                let p = redstone_link_power(args.world, args.position, facing);
-                link.transmit(args.world, i32::from(p));
-                if (p > 0) != flag(state, "powered") {
-                    let next = set_props(args.block, state, &[("powered", bool_str(p > 0))]);
-                    args.world
-                        .set_block_state(args.position, next, BlockFlags::NOTIFY_ALL);
-                }
+                link.update_transmitted_signal(args.world);
             } else {
                 update_network(args.world, freq);
             }
@@ -865,16 +990,8 @@ impl BlockBehaviour for RedstoneLinkBlock {
         if flag(state, "receiver") {
             return;
         }
-        let facing = facing_of(state).unwrap_or(BlockDirection::Up);
-        let p = redstone_link_power(args.world, args.position, facing);
-        let powered = p > 0;
-        if flag(state, "powered") != powered {
-            let next = set_props(args.block, state, &[("powered", bool_str(powered))]);
-            args.world
-                .set_block_state(args.position, next, BlockFlags::NOTIFY_ALL);
-        }
         if let Some(link) = link_at(args.world, args.position) {
-            link.transmit(args.world, i32::from(p));
+            link.update_transmitted_signal(args.world);
         }
     }
 

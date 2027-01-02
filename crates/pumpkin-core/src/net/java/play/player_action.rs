@@ -102,6 +102,16 @@ impl JavaClient {
                     // TODO: do validation
                     // TODO: Config
                     if player.gamemode.load() == GameMode::Creative {
+                        if block.name
+                            == crate::mods::create::logistics::factory_panel::FACTORY_GAUGE
+                            && crate::mods::create::logistics::factory_panel::try_destroy_sub_panel_first(
+                                &world, player, &position, state.id,
+                            )
+                        {
+                            self.sync_block_state_to_client(&world, position);
+                            self.update_sequence(player_action.sequence.0);
+                            return;
+                        }
                         // Block break & play sound
                         let new_state = world.break_block(
                             &position,
@@ -130,6 +140,19 @@ impl JavaClient {
                         // Instant break
                         if speed >= 1.0 {
                             let broken_state = world.get_block_state(&position);
+                            if block.name
+                                == crate::mods::create::logistics::factory_panel::FACTORY_GAUGE
+                                && crate::mods::create::logistics::factory_panel::try_destroy_sub_panel_first(
+                                    &world,
+                                    player,
+                                    &position,
+                                    broken_state.id,
+                                )
+                            {
+                                self.sync_block_state_to_client(&world, position);
+                                self.update_sequence(player_action.sequence.0);
+                                return;
+                            }
                             let can_harvest = player.can_harvest(broken_state, block);
                             let flags = if can_harvest {
                                 BlockFlags::NOTIFY_ALL
@@ -238,6 +261,15 @@ impl JavaClient {
                     world.set_block_breaking(entity, location, BlockBreakingProgress::Stop);
 
                     let (block, state) = world.get_block_and_state(&location);
+                    if block.name == crate::mods::create::logistics::factory_panel::FACTORY_GAUGE
+                        && crate::mods::create::logistics::factory_panel::try_destroy_sub_panel_first(
+                            &world, player, &location, state.id,
+                        )
+                    {
+                        self.sync_block_state_to_client(&world, location);
+                        self.update_sequence(player_action.sequence.0);
+                        return;
+                    }
                     let block_drop = player.gamemode.load() != GameMode::Creative
                         && player.can_harvest(state, block);
 
