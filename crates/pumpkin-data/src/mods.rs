@@ -55,6 +55,10 @@ pub struct Modded {
     /// raw recipe payloads.
     #[cfg(feature = "item")]
     pub mechanical_crafting: Vec<MechanicalCraftingRecipe>,
+    /// Create's `create:sequenced_assembly` recipes, decoded from the dump's
+    /// raw recipe payloads.
+    #[cfg(feature = "item")]
+    pub sequenced_assembly: Vec<SequencedAssemblyRecipe>,
     /// `minecraft:recipe_serializer` numeric ids by serializer name, for
     /// sending modded processing recipes in `CUpdateRecipes`.
     #[cfg(feature = "item")]
@@ -216,6 +220,19 @@ pub struct MechanicalCraftingRecipe {
     pub ingredients: Box<[Box<[&'static Item]>]>,
     pub result: ItemStack,
     pub accept_mirrored: bool,
+}
+
+/// Create's `SequencedAssemblyRecipe`: a looped sequence of processing steps
+/// (`create:deploying`, `create:pressing`, `create:cutting`, `create:filling`)
+/// advancing a transitional item to a weighted result pool.
+#[cfg(feature = "item")]
+pub struct SequencedAssemblyRecipe {
+    pub id: &'static str,
+    pub ingredient: Box<[&'static Item]>,
+    pub transitional_item: ItemStack,
+    pub sequence: Box<[ProcessingRecipe]>,
+    pub results: Box<[(ItemStack, f32)]>,
+    pub loops: u32,
 }
 
 /// Blocks and block states, by ids past the vanilla ones.
@@ -566,6 +583,15 @@ pub fn all_processing_recipes() -> &'static [ProcessingRecipe] {
     MODDED
         .get()
         .map_or(&[], |modded| modded.processing.as_slice())
+}
+
+/// All decoded `create:sequenced_assembly` recipes.
+#[cfg(feature = "item")]
+#[must_use]
+pub fn all_sequenced_assembly_recipes() -> &'static [SequencedAssemblyRecipe] {
+    MODDED
+        .get()
+        .map_or(&[], |modded| modded.sequenced_assembly.as_slice())
 }
 
 /// Every `create:mechanical_crafting` recipe loaded from the pack profile.

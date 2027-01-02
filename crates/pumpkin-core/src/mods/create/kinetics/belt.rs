@@ -2653,7 +2653,16 @@ pub(in crate::mods::create) fn can_support_belt_funnels(
     world: &World,
     position: &BlockPos,
 ) -> bool {
-    depot::depot_at(world, position).is_some()
+    if depot::depot_at(world, position).is_some()
+        || crate::mods::create::logistics::ejector::ejector_at(world, position).is_some()
+    {
+        return true;
+    }
+    world.get_block_entity(position).is_some_and(|be| {
+        be.as_any()
+            .downcast_ref::<super::breaking::BreakingBlockEntity>()
+            .is_some_and(|b| b.tool().is_some() && b.can_process(world))
+    })
 }
 
 /// `BeltPoint.keepAlive`: locks the first item on the belt segment at
@@ -2867,6 +2876,13 @@ pub fn direct_input_at(world: &Arc<World>, position: &BlockPos) -> Option<Arc<dy
             crate::mods::create_enchantment_industry::blaze::classic_enchanter_at(world, position)
                 .map(|enc| enc as Arc<dyn BlockEntity>)
         })
+        .or_else(|| {
+            let be = world.get_block_entity(position)?;
+            let saw = be
+                .as_any()
+                .downcast_ref::<super::breaking::BreakingBlockEntity>()?;
+            (saw.tool().is_some() && saw.can_process(world)).then_some(be)
+        })
 }
 
 /// `canInsertFromSide` of the input at `entity`.
@@ -2920,6 +2936,13 @@ pub fn can_insert_from_side(
     ) {
         return enc.can_accept_item();
     }
+    if let Some(saw) = entity
+        .as_any()
+        .downcast_ref::<super::breaking::BreakingBlockEntity>()
+        && let Some(super::breaking::Tool::Saw(state)) = saw.tool()
+    {
+        return saw.can_process(world) && state.can_accept_item();
+    }
     let Some(belt) = as_belt(entity) else {
         return false;
     };
@@ -2949,6 +2972,13 @@ pub(in crate::mods::create) fn is_occupied(
         .downcast_ref::<crate::mods::create_enchantment_industry::blaze::ClassicBlazeEnchanterBlockEntity>(
     ) {
         return !enc.can_accept_item();
+    }
+    if let Some(saw) = entity
+        .as_any()
+        .downcast_ref::<super::breaking::BreakingBlockEntity>()
+        && let Some(super::breaking::Tool::Saw(state)) = saw.tool()
+    {
+        return !state.can_accept_item();
     }
     if let Some(belt) = as_belt(entity) {
         return belt.is_segment_occupied(world, side);
@@ -3011,6 +3041,13 @@ fn handle_insertion(
         .downcast_ref::<crate::mods::create_enchantment_industry::blaze::ClassicBlazeEnchanterBlockEntity>(
     ) {
         return enc.insert_direct(world, &transported.stack, simulate);
+    }
+    if let Some(saw) = entity
+        .as_any()
+        .downcast_ref::<super::breaking::BreakingBlockEntity>()
+        && let Some(super::breaking::Tool::Saw(state)) = saw.tool()
+    {
+        return state.insert_direct(saw, world, &transported.stack, simulate);
     }
     match as_belt(entity) {
         Some(belt) => belt.try_inserting_from_side(world, transported, side, simulate),

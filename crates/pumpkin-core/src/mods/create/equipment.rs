@@ -2777,6 +2777,147 @@ pub fn block_entity_from_nbt(
     }
 }
 
+/// Create's `ExperienceNuggetItem` (`create:experience_nugget`): right-click
+/// consumes the stack (or 1 while sneaking) and releases 3 XP per nugget in up
+/// to 5 experience orbs.
+pub struct ExperienceNuggetItem;
+
+impl ItemMetadata for ExperienceNuggetItem {
+    fn ids() -> Box<[u16]> {
+        crate::mods::ported_items("create", &["create:experience_nugget"])
+    }
+}
+
+impl ItemBehaviour for ExperienceNuggetItem {
+    fn normal_use(&self, _item: &Item, player: &Player) {
+        let world = player.world();
+        let sneaking = player.get_entity().is_sneaking();
+        let main = player.inventory.held_item();
+        let (hand, mut stack) = if crate::mods::is_item(&main, "create:experience_nugget") {
+            (Hand::Right, main)
+        } else {
+            let off = player.inventory.get_stack_in_hand(Hand::Left);
+            if crate::mods::is_item(&off, "create:experience_nugget") {
+                (Hand::Left, off)
+            } else {
+                return;
+            }
+        };
+        let amount_used = if sneaking { 1 } else { stack.item_count.max(1) };
+        let total = u32::from(amount_used) * 3;
+        let max_orbs = if amount_used == 1 { 1 } else { 5 };
+        let value_per = (1 + total / max_orbs).max(1);
+
+        let eye = player.eye_position();
+        let (yaw, pitch) = player.rotation();
+        let yaw_rad = f64::from(yaw).to_radians();
+        let pitch_rad = f64::from(pitch).to_radians();
+        let look = Vector3::new(
+            -yaw_rad.sin() * pitch_rad.cos(),
+            -pitch_rad.sin(),
+            yaw_rad.cos() * pitch_rad.cos(),
+        );
+        let spawn_pos = eye + look * 0.5;
+        for i in 0..max_orbs {
+            let remaining = total.saturating_sub(i * value_per);
+            let value = value_per.min(remaining);
+            if value == 0 {
+                break;
+            }
+            crate::entity::experience_orb::ExperienceOrbEntity::spawn(&world, spawn_pos, value);
+        }
+        world.play_sound_fine(
+            Sound::BlockAmethystBlockBreak,
+            SoundCategory::Players,
+            &eye,
+            0.5,
+            1.0,
+        );
+        if player.gamemode.load() != GameMode::Creative {
+            stack.decrement(amount_used);
+            player.inventory.set_stack_in_hand(hand, stack);
+        }
+    }
+
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+}
+
+/// Create's `TreeFertilizerItem` (`create:tree_fertilizer`): right-clicking a
+/// sapling forces instant tree growth regardless of stage.
+pub struct TreeFertilizerItem;
+
+impl ItemMetadata for TreeFertilizerItem {
+    fn ids() -> Box<[u16]> {
+        crate::mods::ported_items("create", &["create:tree_fertilizer"])
+    }
+}
+
+impl ItemBehaviour for TreeFertilizerItem {
+    fn use_on_block(
+        &self,
+        item: &mut ItemStack,
+        player: &Player,
+        location: BlockPos,
+        _face: BlockDirection,
+        _cursor_pos: Vector3<f32>,
+        block: &Block,
+        _server: &crate::server::Server,
+    ) -> BlockActionResult {
+        use pumpkin_data::block_properties::{BlockProperties, OakSaplingLikeProperties};
+        use pumpkin_data::tag::{self, Taggable};
+        if !block.has_tag(&tag::Block::MINECRAFT_SAPLINGS) {
+            return BlockActionResult::Pass;
+        }
+        let world = player.world();
+        let state_id = world.get_block_state_id(&location);
+        if block.id == Block::MANGROVE_PROPAGULE.id
+            && pumpkin_data::block_properties::MangrovePropaguleLikeProperties::from_state_id(
+                state_id,
+            )
+            .hanging
+        {
+            return BlockActionResult::Pass;
+        }
+        // Set stage=1 on all matching saplings in 3x3 so both 1x1 and 2x2 trees grow immediately.
+        let mut grow_state = state_id;
+        if OakSaplingLikeProperties::handles_block_id(block.id) {
+            for dx in -1..=1 {
+                for dz in -1..=1 {
+                    let p = location.offset(Vector3::new(dx, 0, dz));
+                    let (b, st) = world.get_block_and_state(&p);
+                    if b.id == block.id {
+                        let mut props = OakSaplingLikeProperties::from_state_id(st.id);
+                        props.stage = 1;
+                        let s1 = props.to_state_id(b);
+                        world.set_block_state(&p, s1, BlockFlags::NOTIFY_ALL);
+                        if dx == 0 && dz == 0 {
+                            grow_state = s1;
+                        }
+                    }
+                }
+            }
+        }
+        crate::block::blocks::plant::sapling::SaplingBlock::advance_tree(
+            &world, &location, block, grow_state, true,
+        );
+        world.sync_world_event(
+            pumpkin_data::world::WorldEvent::ParticlesAndSoundPlantGrowth,
+            location,
+            15,
+        );
+        if player.gamemode.load() != GameMode::Creative {
+            item.decrement(1);
+        }
+        BlockActionResult::SuccessServer
+    }
+
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

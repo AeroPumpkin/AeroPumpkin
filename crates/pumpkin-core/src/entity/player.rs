@@ -949,6 +949,9 @@ impl Player {
             );
         }
 
+        if crate::mods::create::wrench::try_instakill_minecart(self, victim, &item_stack) {
+            return;
+        }
         if crate::mods::create::equipment::handle_cardboard_sword_attack(self, victim, &item_stack)
         {
             return;

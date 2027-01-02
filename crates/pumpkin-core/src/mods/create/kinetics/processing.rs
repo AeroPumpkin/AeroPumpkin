@@ -1,10 +1,129 @@
 //! Create's `ProcessingInventory` and what a processing recipe does to it.
 //! `C:` is `com.simibubi.create.content.processing.recipe`.
 
-use pumpkin_data::item_stack::ItemStack;
-use pumpkin_data::mods::ProcessingRecipe;
+use pumpkin_data::item_stack::{ItemStack, ModdedComponent};
+use pumpkin_data::mods::{self, ProcessingRecipe, SequencedAssemblyRecipe};
 use pumpkin_nbt::compound::NbtCompound;
 use pumpkin_nbt::tag::NbtTag;
+
+/// `AllDataComponents.SEQUENCED_ASSEMBLY`.
+pub const SEQUENCED_ASSEMBLY: &str = "create:sequenced_assembly";
+
+/// Reads `(recipe_id, step)` from `stack`'s `create:sequenced_assembly` component.
+#[must_use]
+pub fn sequenced_assembly_state(stack: &ItemStack) -> Option<(String, i32)> {
+    let type_id = mods::data_component_type_id(SEQUENCED_ASSEMBLY)?;
+    let comp = stack.modded.iter().find(|c| c.type_id == type_id)?;
+    let NbtTag::Compound(tag) = comp.value.as_ref()? else {
+        return None;
+    };
+    let id = tag.get_string("id")?.to_owned();
+    let step = tag.get_int("step").unwrap_or(0).max(0);
+    Some((id, step))
+}
+
+/// `SequencedAssemblyRecipe.getRecipe`: finds the matching sequenced assembly
+/// step for `stack` when `kind` matches.
+#[must_use]
+pub fn sequenced_assembly_step(
+    stack: &ItemStack,
+    kind: &str,
+    held_item: Option<&ItemStack>,
+    fluid: Option<&crate::mods::create::fluids::FluidStack>,
+) -> Option<(&'static SequencedAssemblyRecipe, &'static ProcessingRecipe)> {
+    if stack.is_empty() {
+        return None;
+    }
+    let state = sequenced_assembly_state(stack);
+    for recipe in mods::all_sequenced_assembly_recipes() {
+        if recipe.sequence.is_empty() {
+            continue;
+        }
+        let step_num = match &state {
+            None => {
+                if !recipe.ingredient.contains(&stack.item) {
+                    continue;
+                }
+                0usize
+            }
+            Some((id, step)) => {
+                if recipe.transitional_item.item.id != stack.item.id || id != recipe.id {
+                    continue;
+                }
+                *step as usize
+            }
+        };
+        let next = &recipe.sequence[step_num % recipe.sequence.len()];
+        if next.kind != kind {
+            continue;
+        }
+        if let Some(held) = held_item
+            && (next.ingredients.len() < 2 || !next.ingredients[1].contains(&held.item))
+        {
+            continue;
+        }
+        if let Some(f) = fluid
+            && (next.fluid_ingredients.is_empty()
+                || !f.matches_ingredient(&next.fluid_ingredients[0]))
+        {
+            continue;
+        }
+        return Some((recipe, next));
+    }
+    None
+}
+
+/// Returns whether `stack` has a pending `create:filling` sequenced assembly
+/// step (regardless of current spout fluid amount).
+#[must_use]
+pub fn sequenced_assembly_needs_filling(stack: &ItemStack) -> bool {
+    sequenced_assembly_step(stack, "create:filling", None, None).is_some()
+}
+
+/// `SequencedAssemblyRecipe.advance`: returns the next transitional item with
+/// updated `create:sequenced_assembly` component, or rolls the weighted final
+/// output pool once all loops complete.
+#[must_use]
+pub fn advance_sequenced_assembly(
+    recipe: &SequencedAssemblyRecipe,
+    input: &ItemStack,
+) -> ItemStack {
+    let step = sequenced_assembly_state(input).map_or(0, |(_, s)| s);
+    let seq_len = recipe.sequence.len().max(1) as i32;
+    let total_steps = seq_len * (recipe.loops.max(1) as i32);
+    if step + 1 >= total_steps {
+        let total_weight: f32 = recipe.results.iter().map(|(_, c)| *c).sum();
+        if total_weight <= 0.0 {
+            return ItemStack::EMPTY.clone();
+        }
+        let mut roll = rand::random::<f32>() * total_weight;
+        for (out, chance) in &recipe.results {
+            roll -= *chance;
+            if roll < 0.0 {
+                return out.clone();
+            }
+        }
+        return recipe
+            .results
+            .first()
+            .map_or_else(|| ItemStack::EMPTY.clone(), |(s, _)| s.clone());
+    }
+    let mut advanced = recipe.transitional_item.copy_with_count(1);
+    if let Some(type_id) = mods::data_component_type_id(SEQUENCED_ASSEMBLY) {
+        let next_step = step + 1;
+        let progress = next_step as f32 / total_steps as f32;
+        let mut tag = NbtCompound::new();
+        tag.put_string("id", recipe.id.to_owned());
+        tag.put_int("step", next_step);
+        tag.put_float("progress", progress);
+        advanced.modded.retain(|c| c.type_id != type_id);
+        advanced.modded.push(ModdedComponent {
+            type_id,
+            value: Some(NbtTag::Compound(tag)),
+        });
+    }
+    advanced
+}
 
 /// The slots of a `ProcessingInventory`.
 pub(super) const SLOTS: usize = 32;

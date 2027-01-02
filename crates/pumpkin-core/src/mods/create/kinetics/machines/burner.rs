@@ -172,6 +172,7 @@ impl BlazeBurnerBlockEntity {
             set_props(block, state_id, &[("blaze", heat_name(heat))]),
             BlockFlags::NOTIFY_ALL,
         );
+        notify_basin_above(world, &self.position);
         self.changed.store(true, Ordering::Relaxed);
     }
 
@@ -468,6 +469,14 @@ pub fn try_insert_from_arm(
     if stack.is_empty() || !burner.try_insert(world, stack, false, simulate) {
         return stack.clone();
     }
+    if let Some(container) = super::crafter::crafting_remaining_item(stack) {
+        if stack.item_count == 1 {
+            return container;
+        }
+        if !simulate {
+            world.drop_stack_at(position.to_centered_f64(), Vector3::default(), container);
+        }
+    }
     let mut remainder = stack.clone();
     remainder.decrement(1);
     remainder
@@ -574,7 +583,15 @@ fn burner_used(args: &mut UseWithItemArgs<'_>) -> BlockActionResult {
     // A player forces a normal fuel onto a nearly full burner.
     if burner.try_insert(args.world, args.item_stack, true, false) {
         if !args.player.is_creative() {
+            let container = super::crafter::crafting_remaining_item(args.item_stack);
             args.item_stack.decrement(1);
+            if let Some(rem) = container {
+                if args.item_stack.is_empty() {
+                    *args.item_stack = rem;
+                } else {
+                    offer_or_drop_stack(args.player.as_ref(), rem);
+                }
+            }
         }
         return BlockActionResult::SuccessServer;
     }
@@ -779,7 +796,9 @@ impl ItemBehaviour for EmptyBlazeBurnerItem {
     }
 
     fn use_on_entity(&self, item: &mut ItemStack, player: &Player, entity: Arc<dyn EntityBase>) {
-        if !mods::entity_has_tag(entity.get_entity().entity_type, CAPTURABLE_TAG) {
+        if !entity.get_entity().is_alive()
+            || !mods::entity_has_tag(entity.get_entity().entity_type, CAPTURABLE_TAG)
+        {
             return;
         }
         capture_blaze(&player.world(), entity.get_entity().pos.load());
@@ -792,14 +811,21 @@ impl ItemBehaviour for EmptyBlazeBurnerItem {
     }
 }
 
-/// `spawnCaptureEffects`' sound.
+/// `spawnCaptureEffects`' sounds (`BLAZE_HURT` + `FIRE_EXTINGUISH`).
 fn capture_blaze(world: &Arc<World>, at: Vector3<f64>) {
     world.play_sound_fine(
-        Sound::EntityGenericEat,
+        Sound::EntityBlazeHurt,
+        SoundCategory::Blocks,
+        &at,
+        0.25,
+        0.75,
+    );
+    world.play_sound_fine(
+        Sound::BlockFireExtinguish,
         SoundCategory::Blocks,
         &at,
         0.5,
-        1.0,
+        0.75,
     );
 }
 

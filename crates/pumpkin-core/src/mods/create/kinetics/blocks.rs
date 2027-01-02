@@ -9,7 +9,9 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use pumpkin_data::block_properties::Axis;
 use pumpkin_data::item_stack::ItemStack;
 use pumpkin_data::sound::{Sound, SoundCategory};
-use pumpkin_data::{Block, BlockDirection, BlockId, BlockState, BlockStateId, FacingExt, mods};
+use pumpkin_data::{
+    Block, BlockDirection, BlockId, BlockState, BlockStateId, FacingExt, HorizontalFacingExt, mods,
+};
 use pumpkin_nbt::compound::NbtCompound;
 use pumpkin_util::GameMode;
 use pumpkin_util::math::position::BlockPos;
@@ -1756,9 +1758,55 @@ impl BlockMetadata for GearboxBlock {
 }
 
 impl BlockBehaviour for GearboxBlock {
-    /// Placed upright.
+    /// Horizontal gearbox places upright (`axis=y`); `create:vertical_gearbox`
+    /// mirrors `VerticalGearboxItem.updateCustomBlockEntityTag`.
     fn on_place(&self, args: OnPlaceArgs<'_>) -> BlockStateId {
-        with(args.block, args.block.default_state.id, "axis", "y")
+        let held = pumpkin_util::Hand::from_packet_id(args.use_item_on.hand.0)
+            .ok()
+            .map_or_else(
+                || args.player.inventory().held_item(),
+                |hand| args.player.inventory().get_stack_in_hand(hand),
+            );
+        let axis_str = if crate::mods::is_item(&held, "create:vertical_gearbox") {
+            let mut preferred: Option<Axis> = None;
+            for side in [
+                BlockDirection::North,
+                BlockDirection::South,
+                BlockDirection::East,
+                BlockDirection::West,
+            ] {
+                let adj = args.position.offset(side.to_offset());
+                let (b, st) = args.world.get_block_and_state(&adj);
+                if kinetics::rotation::rotation(b, st.id)
+                    .is_some_and(|r| r.has_shaft_towards(st.id, side.opposite()))
+                {
+                    if preferred.is_some_and(|a| a != side.to_axis()) {
+                        preferred = None;
+                        break;
+                    }
+                    preferred = Some(side.to_axis());
+                }
+            }
+            let axis = match preferred {
+                Some(Axis::X) => Axis::Z,
+                Some(Axis::Z) => Axis::X,
+                _ => args
+                    .player
+                    .get_entity()
+                    .get_horizontal_facing()
+                    .to_block_direction()
+                    .clockwise_around(Axis::Y)
+                    .to_axis(),
+            };
+            match axis {
+                Axis::X => "x",
+                Axis::Z => "z",
+                Axis::Y => "y",
+            }
+        } else {
+            "y"
+        };
+        with(args.block, args.block.default_state.id, "axis", axis_str)
             .unwrap_or(args.block.default_state.id)
     }
 

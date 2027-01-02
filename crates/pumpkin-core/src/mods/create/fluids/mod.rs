@@ -654,6 +654,9 @@ pub fn can_item_be_filled(item: &ItemStack) -> bool {
     if item.item.id == Item::BUCKET.id || item.item.id == Item::GLASS_BOTTLE.id {
         return true;
     }
+    if crate::mods::create::kinetics::processing::sequenced_assembly_needs_filling(item) {
+        return true;
+    }
     mods::all_processing_recipes().iter().any(|r| {
         r.kind == "create:filling"
             && !r.ingredients.is_empty()
@@ -679,6 +682,20 @@ pub fn required_fluid_amount_for_item(item: &ItemStack, available: &FluidStack) 
 pub fn fill_item_with_fluid(item: &ItemStack, available: &FluidStack) -> Option<(ItemStack, i32)> {
     if item.is_empty() || available.is_empty() {
         return None;
+    }
+    // 0. `SequencedAssemblyRecipe` `create:filling` steps (e.g. Sturdy Sheet).
+    if let Some((seq_recipe, step)) =
+        crate::mods::create::kinetics::processing::sequenced_assembly_step(
+            item,
+            "create:filling",
+            None,
+            Some(available),
+        )
+        && let Some(fluid_ing) = step.fluid_ingredients.first()
+    {
+        let out =
+            crate::mods::create::kinetics::processing::advance_sequenced_assembly(seq_recipe, item);
+        return Some((out, fluid_ing.amount));
     }
     // 1. `create:filling` recipes.
     for recipe in mods::all_processing_recipes() {

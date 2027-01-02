@@ -156,6 +156,7 @@ enum PointKind {
     Composter,
     Jukebox,
     RespawnAnchor,
+    ItemDrain,
 }
 
 impl PointKind {
@@ -177,6 +178,7 @@ impl PointKind {
             Self::Composter => "create:composter",
             Self::Jukebox => "create:jukebox",
             Self::RespawnAnchor => "create:respawn_anchor",
+            Self::ItemDrain => "create:item_drain",
         }
     }
 
@@ -198,6 +200,7 @@ impl PointKind {
             "create:composter" => Some(Self::Composter),
             "create:jukebox" => Some(Self::Jukebox),
             "create:respawn_anchor" => Some(Self::RespawnAnchor),
+            "create:item_drain" => Some(Self::ItemDrain),
             _ => None,
         }
     }
@@ -210,6 +213,7 @@ impl PointKind {
                 | Self::BlazeBurner
                 | Self::Campfire
                 | Self::RespawnAnchor
+                | Self::ItemDrain
         )
     }
 
@@ -254,6 +258,7 @@ impl PointKind {
             Self::Composter => name == "composter",
             Self::Jukebox => name == "jukebox",
             Self::RespawnAnchor => name == "respawn_anchor",
+            Self::ItemDrain => name == crate::mods::create::fluids::processing::ITEM_DRAIN,
         }
     }
 }
@@ -262,7 +267,7 @@ impl PointKind {
 /// mechanical arm selects it instead of placing the arm.
 #[must_use]
 pub fn is_interactable(world: &World, pos: &BlockPos, state: BlockStateId) -> bool {
-    const ALL: [PointKind; 16] = [
+    const ALL: [PointKind; 17] = [
         PointKind::Basin,
         PointKind::Belt,
         PointKind::BlazeBurner,
@@ -279,6 +284,7 @@ pub fn is_interactable(world: &World, pos: &BlockPos, state: BlockStateId) -> bo
         PointKind::Composter,
         PointKind::Jukebox,
         PointKind::RespawnAnchor,
+        PointKind::ItemDrain,
     ];
     ALL.iter().any(|kind| kind.matches_block(world, pos, state))
 }
@@ -340,17 +346,83 @@ impl InteractionPoint {
         if self.kind.is_deposit_only() {
             return 0;
         }
-        inventory::handler_at(world, &self.pos).map_or(0, |handler| handler.slots())
+        match self.kind {
+            PointKind::Composter | PointKind::Jukebox => 1,
+            _ => inventory::handler_at(world, &self.pos).map_or(0, |handler| handler.slots()),
+        }
     }
 
     fn extract(&self, world: &Arc<World>, slot: usize, amount: u8, simulate: bool) -> ItemStack {
-        if self.kind.is_deposit_only() {
+        if self.kind.is_deposit_only() || amount == 0 {
             return ItemStack::EMPTY.clone();
         }
-        let Some(handler) = inventory::handler_at(world, &self.pos) else {
-            return ItemStack::EMPTY.clone();
-        };
-        handler.extract(slot, amount, simulate)
+        match self.kind {
+            PointKind::Composter => {
+                let state = world.get_block_state_id(&self.pos);
+                let props =
+                    pumpkin_data::block_properties::ComposterLikeProperties::from_state_id(state);
+                if slot != 0 || props.level < 8 {
+                    return ItemStack::EMPTY.clone();
+                }
+                if !simulate {
+                    let mut next = props;
+                    next.level = 0;
+                    world.set_block_state(
+                        &self.pos,
+                        next.to_state_id(&Block::COMPOSTER),
+                        BlockFlags::NOTIFY_ALL,
+                    );
+                    world.play_sound_fine(
+                        Sound::BlockComposterEmpty,
+                        SoundCategory::Blocks,
+                        &self.pos.to_centered_f64(),
+                        1.0,
+                        1.0,
+                    );
+                }
+                ItemStack::new(1, &pumpkin_data::item::Item::BONE_MEAL)
+            }
+            PointKind::Jukebox => {
+                if slot != 0 {
+                    return ItemStack::EMPTY.clone();
+                }
+                let Some(be) = world.get_block_entity(&self.pos) else {
+                    return ItemStack::EMPTY.clone();
+                };
+                let Some(jb) = be
+                    .as_any()
+                    .downcast_ref::<crate::block::entities::jukebox::JukeboxBlockEntity>()
+                else {
+                    return ItemStack::EMPTY.clone();
+                };
+                let record = jb.get_record();
+                if record.is_empty() {
+                    return ItemStack::EMPTY.clone();
+                }
+                if !simulate {
+                    jb.stop_playing();
+                    let taken = jb.clear_record();
+                    let mut props =
+                        pumpkin_data::block_properties::JukeboxLikeProperties::from_state_id(
+                            world.get_block_state_id(&self.pos),
+                        );
+                    props.has_record = false;
+                    world.set_block_state(
+                        &self.pos,
+                        props.to_state_id(&Block::JUKEBOX),
+                        BlockFlags::NOTIFY_ALL,
+                    );
+                    return taken;
+                }
+                record
+            }
+            _ => {
+                let Some(handler) = inventory::handler_at(world, &self.pos) else {
+                    return ItemStack::EMPTY.clone();
+                };
+                handler.extract(slot, amount, simulate)
+            }
+        }
     }
 
     fn insert(&self, world: &Arc<World>, stack: &ItemStack, simulate: bool) -> ItemStack {
@@ -373,6 +445,18 @@ impl InteractionPoint {
             PointKind::BlazeBurner => {
                 super::machines::burner::try_insert_from_arm(world, &self.pos, stack, simulate)
             }
+            PointKind::ItemDrain => {
+                if let Some(drain) =
+                    crate::mods::create::fluids::processing::drain_at(world, &self.pos)
+                {
+                    return drain.insert_direct(world, stack, BlockDirection::Up, simulate);
+                }
+                stack.clone()
+            }
+            PointKind::Campfire => insert_campfire(world, &self.pos, stack, simulate),
+            PointKind::Composter => insert_composter(world, &self.pos, stack, simulate),
+            PointKind::Jukebox => insert_jukebox(world, &self.pos, stack, simulate),
+            PointKind::RespawnAnchor => insert_respawn_anchor(world, &self.pos, stack, simulate),
             _ => {
                 let Some(handler) = inventory::handler_at(world, &self.pos) else {
                     return stack.clone();
@@ -381,6 +465,157 @@ impl InteractionPoint {
             }
         }
     }
+}
+
+fn insert_campfire(
+    world: &Arc<World>,
+    pos: &BlockPos,
+    stack: &ItemStack,
+    simulate: bool,
+) -> ItemStack {
+    if stack.is_empty() {
+        return stack.clone();
+    }
+    let Some(be) = world.get_block_entity(pos) else {
+        return stack.clone();
+    };
+    let Some(cf) = be
+        .as_any()
+        .downcast_ref::<crate::block::entities::campfire::CampfireBlockEntity>()
+    else {
+        return stack.clone();
+    };
+    let Some(recipe) = pumpkin_data::recipes::get_cooking_recipe_with_ingredient(
+        stack.item,
+        pumpkin_data::recipes::CookingRecipeKind::CampfireCooking,
+    ) else {
+        return stack.clone();
+    };
+    let cook_time = recipe.cookingtime;
+    for i in 0..cf.items.len() {
+        let mut slot = cf.items[i]
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if slot.is_empty() {
+            if !simulate {
+                *slot = stack.copy_with_count(1);
+                drop(slot);
+                *cf.cooking_times[i]
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = 0;
+                *cf.cooking_total_times[i]
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = cook_time;
+                world.update_block_entity(&be);
+            }
+            let mut rem = stack.clone();
+            rem.decrement(1);
+            return rem;
+        }
+    }
+    stack.clone()
+}
+
+fn insert_composter(
+    world: &Arc<World>,
+    pos: &BlockPos,
+    stack: &ItemStack,
+    simulate: bool,
+) -> ItemStack {
+    if stack.is_empty()
+        || stack
+            .get_data_component::<pumpkin_data::data_component_impl::CompostableImpl>()
+            .is_none()
+    {
+        return stack.clone();
+    }
+    let state = world.get_block_state_id(pos);
+    let level = pumpkin_data::block_properties::ComposterLikeProperties::from_state_id(state).level;
+    if level >= 7 {
+        return stack.clone();
+    }
+    let mut rem = stack.clone();
+    if simulate {
+        rem.decrement(1);
+        return rem;
+    }
+    crate::block::blocks::composter::ComposterBlock::insert_item(None, state, world, &mut rem, pos);
+    rem
+}
+
+fn insert_jukebox(
+    world: &Arc<World>,
+    pos: &BlockPos,
+    stack: &ItemStack,
+    simulate: bool,
+) -> ItemStack {
+    if stack.is_empty()
+        || stack
+            .get_data_component::<pumpkin_data::data_component_impl::JukeboxPlayableImpl>()
+            .is_none()
+    {
+        return stack.clone();
+    }
+    let Some(be) = world.get_block_entity(pos) else {
+        return stack.clone();
+    };
+    let Some(jb) = be
+        .as_any()
+        .downcast_ref::<crate::block::entities::jukebox::JukeboxBlockEntity>()
+    else {
+        return stack.clone();
+    };
+    if !jb.get_record().is_empty() {
+        return stack.clone();
+    }
+    if !simulate {
+        jb.set_record(stack.copy_with_count(1));
+        let mut props = pumpkin_data::block_properties::JukeboxLikeProperties::from_state_id(
+            world.get_block_state_id(pos),
+        );
+        props.has_record = true;
+        world.set_block_state(
+            pos,
+            props.to_state_id(&Block::JUKEBOX),
+            BlockFlags::NOTIFY_ALL,
+        );
+    }
+    let mut rem = stack.clone();
+    rem.decrement(1);
+    rem
+}
+
+fn insert_respawn_anchor(
+    world: &Arc<World>,
+    pos: &BlockPos,
+    stack: &ItemStack,
+    simulate: bool,
+) -> ItemStack {
+    if stack.is_empty() || stack.item.id != pumpkin_data::item::Item::GLOWSTONE.id {
+        return stack.clone();
+    }
+    let state = world.get_block_state_id(pos);
+    let mut props =
+        pumpkin_data::block_properties::RespawnAnchorLikeProperties::from_state_id(state);
+    if props.charges >= 4 {
+        return stack.clone();
+    }
+    if !simulate {
+        props.charges += 1;
+        world.set_block_state(
+            pos,
+            props.to_state_id(&Block::RESPAWN_ANCHOR),
+            BlockFlags::NOTIFY_ALL,
+        );
+        world.play_sound(
+            Sound::BlockRespawnAnchorCharge,
+            SoundCategory::Blocks,
+            &pos.to_f64(),
+        );
+    }
+    let mut rem = stack.clone();
+    rem.decrement(1);
+    rem
 }
 
 /// `ItemHandlerHelper.insertItem`: tries slots in order until the stack is
@@ -638,7 +873,7 @@ impl ArmBlockEntity {
 
     /// `ArmBlockEntity.searchForItem`.
     fn search_for_item(&self, world: &Arc<World>) {
-        let (inputs, outputs, mode, last_input, locked) = {
+        let (inputs, outputs, mode, last_input, last_output, locked) = {
             let state = self
                 .state
                 .lock()
@@ -648,12 +883,21 @@ impl ArmBlockEntity {
                 state.outputs.clone(),
                 state.selection_mode,
                 state.last_input_index,
+                state.last_output_index,
                 state.redstone_locked,
             )
         };
-        if locked || inputs.is_empty() {
+        if locked || inputs.is_empty() || outputs.is_empty() {
             return;
         }
+        // In `ForcedRoundRobin`, only the next scheduled output may receive the item;
+        // if that specific output is full, wait rather than picking for a different output.
+        let active_outputs: &[InteractionPoint] = if mode == SelectionMode::ForcedRoundRobin {
+            let next_out = ((last_output + 1).max(0) as usize) % outputs.len();
+            &outputs[next_out..=next_out]
+        } else {
+            &outputs[..]
+        };
 
         let start = if mode == SelectionMode::PreferFirst {
             0
@@ -672,7 +916,7 @@ impl ArmBlockEntity {
                 continue;
             }
             for slot in 0..point.slot_count(world) {
-                if Self::distributable_amount(world, &outputs, point, slot) > 0 {
+                if Self::distributable_amount(world, active_outputs, point, slot) > 0 {
                     found = Some(idx as i32);
                     break 'scan;
                 }
@@ -1056,16 +1300,27 @@ impl BlockEntity for ArmBlockEntity {
     fn on_block_replaced(self: Arc<Self>, world: &Arc<World>, position: &BlockPos) {
         let entity: Arc<dyn BlockEntity> = Arc::clone(&self) as Arc<dyn BlockEntity>;
         kinetics::removed(world, &entity);
-        let held = std::mem::replace(
-            &mut self
+        let (held, goggles) = {
+            let mut st = self
                 .state
                 .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .held_item,
-            ItemStack::EMPTY.clone(),
-        );
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let h = std::mem::replace(&mut st.held_item, ItemStack::EMPTY.clone());
+            let g = std::mem::replace(&mut st.goggles, false);
+            (h, g)
+        };
         if !held.is_empty() {
             world.drop_stack_at(position.to_centered_f64(), Vector3::default(), held);
+        }
+        if goggles
+            && let Some(goggles_item) =
+                pumpkin_data::item::Item::from_registry_key("create:goggles")
+        {
+            world.drop_stack_at(
+                position.to_centered_f64(),
+                Vector3::default(),
+                ItemStack::new(1, goggles_item),
+            );
         }
     }
 
@@ -1237,18 +1492,32 @@ fn take_held_item(
     let Some(arm) = arm_at(world, position) else {
         return BlockActionResult::PassToDefaultBlockAction;
     };
-    let held = {
+    let (held, removed_goggles) = {
         let mut state = arm
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if state.held_item.is_empty() {
+        if !state.held_item.is_empty() {
+            state.phase = Phase::SearchInputs;
+            (
+                std::mem::replace(&mut state.held_item, ItemStack::EMPTY.clone()),
+                false,
+            )
+        } else if state.goggles {
+            state.goggles = false;
+            (ItemStack::EMPTY.clone(), true)
+        } else {
             return BlockActionResult::PassToDefaultBlockAction;
         }
-        state.phase = Phase::SearchInputs;
-        std::mem::replace(&mut state.held_item, ItemStack::EMPTY.clone())
     };
-    offer_or_drop_stack(player.as_ref(), held);
+    if !held.is_empty() {
+        offer_or_drop_stack(player.as_ref(), held);
+    } else if removed_goggles
+        && player.gamemode.load() != GameMode::Creative
+        && let Some(goggles_item) = pumpkin_data::item::Item::from_registry_key("create:goggles")
+    {
+        offer_or_drop_stack(player.as_ref(), ItemStack::new(1, goggles_item));
+    }
     arm.sync(world);
     BlockActionResult::Success
 }

@@ -21,18 +21,24 @@ use rustc_hash::FxHashSet;
 
 use super::belt;
 use super::breaking::{BreakingBlockEntity, Tool, destroy_block_as, entity_inside};
-use super::processing::{ProcessingInventory, apply_recipe};
+use super::processing::{
+    ProcessingInventory, advance_sequenced_assembly, apply_recipe, sequenced_assembly_step,
+};
 use super::rotation::nearest;
 use crate::block::registry::BlockActionResult;
 use crate::block::{
-    BlockBehaviour, BlockMetadata, OnEntityCollisionArgs, OnPlaceArgs, PathComputationType,
-    PlacedArgs, UpdateEntityMovementAfterFallOnArgs, UseWithItemArgs,
+    BlockBehaviour, BlockMetadata, OnEntityCollisionArgs, OnPlaceArgs, OnShortInteractArgs,
+    PathComputationType, PlacedArgs, SetValueSettingsArgs, UpdateEntityMovementAfterFallOnArgs,
+    UseWithItemArgs,
 };
 use crate::entity::EntityBase;
 use crate::entity::item::ItemEntity;
 use crate::entity::player::Player;
+use crate::mods::create::logistics::inventory::{ItemHandler, extract_from_slot};
+use crate::mods::create::logistics::package;
 use crate::mods::create::wrench;
 use crate::mods::simulated::directional_axis::{direction_name, facing};
+use crate::server::recipe::DynamicRecipe;
 use crate::world::World;
 
 /// The saw's recipe type.
@@ -151,17 +157,12 @@ impl SawState {
         let processing_speed = (speed.abs() / 24.0).clamp(1.0, 128.0);
         inventory.remaining_time -= processing_speed;
         if inventory.remaining_time < APPLY_BEFORE && !inventory.applied_recipe {
-            let recipe = self.cutting_recipe(&inventory.stacks[0]);
+            let input_stack = inventory.stacks[0].clone();
             *self
                 .play_event
                 .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner) =
-                Some(inventory.stacks[0].clone());
-            // `applyRecipe`: the recipe the start picked turns the first slot
-            // into the rest; a stack without one stays.
-            if let Some(recipe) = recipe {
-                apply_recipe(&mut inventory, recipe);
-            }
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(input_stack.clone());
+            self.apply_saw_processing(world, &mut inventory, &input_stack);
             inventory.applied_recipe = true;
             inventory.recipe_duration = RESULTS_TIME;
             inventory.remaining_time = RESULTS_TIME;
@@ -217,21 +218,88 @@ impl SawState {
         send_data(world, saw);
     }
 
+    /// `SawBlockEntity.applyRecipe`: sequenced assembly -> package unpacking
+    /// -> filtered `create:cutting` / vanilla `stonecutting` recipes.
+    fn apply_saw_processing(
+        &self,
+        world: &Arc<World>,
+        inventory: &mut ProcessingInventory,
+        input_stack: &ItemStack,
+    ) {
+        if let Some((seq_recipe, _)) = sequenced_assembly_step(input_stack, CUTTING, None, None) {
+            let rolls = input_stack.item_count;
+            for stack in &mut inventory.stacks {
+                *stack = ItemStack::EMPTY.clone();
+            }
+            let mut slot = 1usize;
+            for _ in 0..rolls {
+                let out = advance_sequenced_assembly(seq_recipe, input_stack);
+                if !out.is_empty() && slot < inventory.stacks.len() {
+                    inventory.stacks[slot] = out;
+                    slot += 1;
+                }
+            }
+            return;
+        }
+        if package::is_package(input_stack) {
+            let contents = package::get_contents(input_stack);
+            for stack in &mut inventory.stacks {
+                *stack = ItemStack::EMPTY.clone();
+            }
+            for (i, item) in contents.into_iter().filter(|s| !s.is_empty()).enumerate() {
+                if i + 1 < inventory.stacks.len() {
+                    inventory.stacks[i + 1] = item;
+                }
+            }
+            return;
+        }
+        if let Some(choice) = self.select_recipe(world, input_stack) {
+            match choice {
+                SawRecipe::Cutting(recipe) => apply_recipe(inventory, recipe),
+                SawRecipe::Stonecutting(result) => {
+                    let rolls = input_stack.item_count;
+                    for stack in &mut inventory.stacks {
+                        *stack = ItemStack::EMPTY.clone();
+                    }
+                    let mut total = u32::from(rolls) * u32::from(result.item_count);
+                    let max = u32::from(result.get_max_stack_size().max(1));
+                    let mut slot = 1usize;
+                    while total > 0 && slot < inventory.stacks.len() {
+                        let take = total.min(max) as u8;
+                        inventory.stacks[slot] = result.copy_with_count(take);
+                        total -= u32::from(take);
+                        slot += 1;
+                    }
+                }
+            }
+        }
+    }
+
     /// `start`: how long the stack in the first slot takes: the cutting
     /// recipe it goes round to, `recipeIndex`; a stack without one is
     /// passed on in a moment.
     fn start(&self, world: &Arc<World>, saw: &BreakingBlockEntity, inserted: &ItemStack) {
         let mut inventory = self.lock_inventory();
-        let recipes = cutting_recipes(inserted.item).collect::<Vec<_>>();
-        let time = if recipes.is_empty() {
-            PASSING_TIME
+        let time = if let Some((_, step)) = sequenced_assembly_step(inserted, CUTTING, None, None) {
+            (step.time.max(50) as f32) * f32::from((inserted.item_count / 5).max(1))
+        } else if package::is_package(inserted) {
+            50.0
         } else {
-            let mut index = self.lock_recipe_index();
-            *index += 1;
-            if *index >= recipes.len() as i32 {
-                *index = 0;
+            let recipes = self.matching_recipes(world, inserted);
+            if recipes.is_empty() {
+                PASSING_TIME
+            } else {
+                let mut index = self.lock_recipe_index();
+                *index += 1;
+                if *index >= recipes.len() as i32 {
+                    *index = 0;
+                }
+                let base_time = match &recipes[*index as usize] {
+                    SawRecipe::Cutting(r) => r.time.max(1) as f32,
+                    SawRecipe::Stonecutting(_) => 50.0,
+                };
+                base_time * f32::from((inserted.item_count / 5).max(1))
             }
-            recipes[*index as usize].time as f32 * f32::from((inserted.item_count / 5).max(1))
         };
         inventory.remaining_time = time;
         inventory.recipe_duration = time;
@@ -240,10 +308,37 @@ impl SawState {
         send_data(world, saw);
     }
 
-    /// `getRecipes().get(recipeIndex)`: the cutting recipe the saw goes
-    /// round to for the stack in the first slot.
-    fn cutting_recipe(&self, inserted: &ItemStack) -> Option<&'static ProcessingRecipe> {
-        let recipes: Vec<_> = cutting_recipes(inserted.item).collect();
+    /// `SawBlockEntity.getRecipes`: `create:cutting` + vanilla `stonecutting`
+    /// recipes matching `inserted` and `self.filtering`.
+    fn matching_recipes(&self, world: &Arc<World>, inserted: &ItemStack) -> Vec<SawRecipe> {
+        let mut out: Vec<SawRecipe> = cutting_recipes(inserted.item)
+            .filter(|r| {
+                r.results
+                    .first()
+                    .is_some_and(|(stack, _)| self.filtering.test(stack))
+            })
+            .map(SawRecipe::Cutting)
+            .collect();
+        if let Some(server) = world.server.upgrade() {
+            server.recipe_manager.with_recipes(|recipes| {
+                for recipe in recipes {
+                    if let DynamicRecipe::Stonecutting(sc) = recipe
+                        && sc.ingredient.match_item(inserted.item)
+                        && let Some(item) = Item::from_registry_key(&sc.result.item_id)
+                    {
+                        let stack = ItemStack::new(sc.result.count, item);
+                        if self.filtering.test(&stack) {
+                            out.push(SawRecipe::Stonecutting(stack));
+                        }
+                    }
+                }
+            });
+        }
+        out
+    }
+
+    fn select_recipe(&self, world: &Arc<World>, inserted: &ItemStack) -> Option<SawRecipe> {
+        let recipes = self.matching_recipes(world, inserted);
         if recipes.is_empty() {
             return None;
         }
@@ -251,7 +346,57 @@ impl SawState {
         if *index < 0 || *index as usize >= recipes.len() {
             *index = 0;
         }
-        Some(recipes[*index as usize])
+        Some(recipes[*index as usize].clone())
+    }
+
+    /// Whether an upright saw currently has space for a direct belt/arm insert.
+    #[must_use]
+    pub(in crate::mods::create) fn can_accept_item(&self) -> bool {
+        self.lock_inventory().is_empty()
+    }
+
+    /// Inserts `stack` directly into slot 0 of an upright saw and starts processing.
+    pub(in crate::mods::create) fn insert_direct(
+        &self,
+        saw: &BreakingBlockEntity,
+        world: &Arc<World>,
+        stack: &ItemStack,
+        simulate: bool,
+    ) -> ItemStack {
+        if stack.is_empty() || !saw.can_process(world) {
+            return stack.clone();
+        }
+        let mut inventory = self.lock_inventory();
+        if !inventory.is_empty() {
+            return stack.clone();
+        }
+        let accepted = stack
+            .item_count
+            .min(stack.get_max_stack_size())
+            .min(SLOT_LIMIT);
+        let rem_count = stack.item_count.saturating_sub(accepted);
+        if !simulate {
+            let taken = stack.copy_with_count(accepted);
+            inventory.clear();
+            inventory.stacks[0] = taken.clone();
+            drop(inventory);
+            self.start(world, saw, &taken);
+        }
+        if rem_count == 0 {
+            ItemStack::EMPTY.clone()
+        } else {
+            stack.copy_with_count(rem_count)
+        }
+    }
+
+    /// `ItemHandler` adapter for Mechanical Arms, Funnels, and Chutes interacting
+    /// with an upright saw.
+    #[must_use]
+    pub(in crate::mods::create) fn item_handler(
+        saw: Arc<BreakingBlockEntity>,
+        world: Arc<World>,
+    ) -> Arc<dyn ItemHandler> {
+        Arc::new(SawItemHandler { saw, world })
     }
 
     fn lock_recipe_index(&self) -> MutexGuard<'_, i32> {
@@ -301,7 +446,7 @@ impl SawState {
         send_data(world, saw);
     }
 
-    /// `destroy`: what the saw held falls.
+    /// `destroy`: what the saw held falls, along with any filter item.
     pub(crate) fn drop_contents(&self, world: &Arc<World>, position: BlockPos) {
         let inventory = self.lock_inventory();
         for stack in &inventory.stacks {
@@ -309,6 +454,75 @@ impl SawState {
                 world.drop_stack(&position, stack.clone());
             }
         }
+        drop(inventory);
+        self.filtering.destroy(world, &position);
+    }
+}
+
+#[derive(Clone)]
+enum SawRecipe {
+    Cutting(&'static ProcessingRecipe),
+    Stonecutting(ItemStack),
+}
+
+struct SawItemHandler {
+    saw: Arc<BreakingBlockEntity>,
+    world: Arc<World>,
+}
+
+impl ItemHandler for SawItemHandler {
+    fn slots(&self) -> usize {
+        super::processing::SLOTS
+    }
+
+    fn stack_in_slot(&self, slot: usize) -> ItemStack {
+        let Some(Tool::Saw(state)) = self.saw.tool() else {
+            return ItemStack::EMPTY.clone();
+        };
+        state
+            .lock_inventory()
+            .stacks
+            .get(slot)
+            .cloned()
+            .unwrap_or_else(|| ItemStack::EMPTY.clone())
+    }
+
+    fn insert(&self, slot: usize, stack: &ItemStack, simulate: bool) -> ItemStack {
+        if slot != 0 {
+            return stack.clone();
+        }
+        let Some(Tool::Saw(state)) = self.saw.tool() else {
+            return stack.clone();
+        };
+        state.insert_direct(&self.saw, &self.world, stack, simulate)
+    }
+
+    fn extract(&self, slot: usize, amount: u8, simulate: bool) -> ItemStack {
+        let Some(Tool::Saw(state)) = self.saw.tool() else {
+            return ItemStack::EMPTY.clone();
+        };
+        let mut inv = state.lock_inventory();
+        if !inv.applied_recipe && slot == 0 {
+            return ItemStack::EMPTY.clone();
+        }
+        let out = extract_from_slot(&mut inv.stacks, slot, amount, simulate);
+        if !simulate && !out.is_empty() {
+            if inv.is_empty() {
+                inv.remaining_time = -1.0;
+                inv.applied_recipe = false;
+            }
+            drop(inv);
+            send_data(&self.world, &self.saw);
+        }
+        out
+    }
+
+    fn slot_limit(&self, _slot: usize) -> u8 {
+        SLOT_LIMIT
+    }
+
+    fn is_item_valid(&self, slot: usize, _stack: &ItemStack) -> bool {
+        slot == 0
     }
 }
 
@@ -764,11 +978,42 @@ impl BlockBehaviour for SawBlock {
 
     fn use_with_item(&self, args: UseWithItemArgs<'_>) -> BlockActionResult {
         if !args.item_stack.is_empty() {
-            return if wrench::is_wrench(args.item_stack) {
-                wrench::use_on(&args)
-            } else {
-                BlockActionResult::PassToDefaultBlockAction
-            };
+            if wrench::is_wrench(args.item_stack) {
+                if !args.player.get_entity().is_sneaking() && args.player.may_build() {
+                    let state = args.world.get_block_state_id(args.position);
+                    if facing(state) == Some(BlockDirection::Up)
+                        && args.hit.face.to_axis() == Axis::Y
+                    {
+                        let along = mods::state_prop(state, "axis_along_first") == Some("true");
+                        let flipped = mods::state_prop(state, "flipped") == Some("true");
+                        // Rotating an upright saw 90° around Y swaps `axis_along_first`,
+                        // and flips `flipped` every second turn.
+                        let next_along = !along;
+                        let next_flipped = if along { !flipped } else { flipped };
+                        if let Some(next) = mods::state_with(
+                            args.block,
+                            &[
+                                ("facing", "up"),
+                                (
+                                    "axis_along_first",
+                                    if next_along { "true" } else { "false" },
+                                ),
+                                ("flipped", if next_flipped { "true" } else { "false" }),
+                            ],
+                        ) {
+                            return wrench::apply(
+                                args.world,
+                                args.block,
+                                args.position,
+                                state,
+                                next.id,
+                            );
+                        }
+                    }
+                }
+                return wrench::use_on(&args);
+            }
+            return BlockActionResult::PassToDefaultBlockAction;
         }
         if args.player.is_spectator()
             || facing(args.world.get_block_state_id(args.position)) != Some(BlockDirection::Up)
@@ -786,6 +1031,47 @@ impl BlockBehaviour for SawBlock {
         };
         state.take_stacks(args.player, args.world, saw);
         BlockActionResult::Success
+    }
+
+    fn on_short_interact(&self, args: OnShortInteractArgs<'_>) -> BlockActionResult {
+        if facing(args.world.get_block_state_id(args.position)) != Some(BlockDirection::Up) {
+            return BlockActionResult::Pass;
+        }
+        let Some(entity) = args.world.get_block_entity(args.position) else {
+            return BlockActionResult::Pass;
+        };
+        let Some(saw) = entity.as_any().downcast_ref::<BreakingBlockEntity>() else {
+            return BlockActionResult::Pass;
+        };
+        let Some(Tool::Saw(state)) = saw.tool() else {
+            return BlockActionResult::Pass;
+        };
+        if state
+            .filtering
+            .on_short_interact(args.world, args.position, args.player, args.hand)
+        {
+            send_data(args.world, saw);
+            return BlockActionResult::Success;
+        }
+        BlockActionResult::Pass
+    }
+
+    fn set_value_settings(&self, args: SetValueSettingsArgs<'_>) {
+        let Some(entity) = args.world.get_block_entity(args.position) else {
+            return;
+        };
+        let Some(saw) = entity.as_any().downcast_ref::<BreakingBlockEntity>() else {
+            return;
+        };
+        let Some(Tool::Saw(state)) = saw.tool() else {
+            return;
+        };
+        if state
+            .filtering
+            .set_value_settings(args.world, args.position, args.settings)
+        {
+            send_data(args.world, saw);
+        }
     }
 
     /// `entityInside`: what stands in a turning saw is cut.

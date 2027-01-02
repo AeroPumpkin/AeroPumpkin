@@ -30,7 +30,9 @@ use pumpkin_world::world::BlockFlags;
 use uuid::Uuid;
 
 use super::super::belt::{self, TransportedItemStack};
-use super::super::processing::apply_recipe_on;
+use super::super::processing::{
+    advance_sequenced_assembly, apply_recipe_on, sequenced_assembly_step,
+};
 use super::super::{
     self as kinetics, BeltProcessor, KineticCell, KineticData, KineticEntity, Processing,
     TransportedResult,
@@ -484,10 +486,11 @@ impl DeployerBlockEntity {
             state.break_progress = 0.0;
             return;
         }
-        if held.is_empty() {
-            return;
-        }
-        let speed = tool_speed(&held, block);
+        let speed = if held.is_empty() {
+            1.0
+        } else {
+            tool_speed(&held, block)
+        };
         let step = if block_state.hardness <= 0.0 {
             1.0
         } else {
@@ -595,6 +598,7 @@ impl DeployerBlockEntity {
     }
 
     fn swap_held(&self, world: &Arc<World>, player: &Arc<Player>, hand: Hand, incoming: ItemStack) {
+        let is_creative = player.is_creative();
         let previous = {
             let mut state = self
                 .state
@@ -605,13 +609,15 @@ impl DeployerBlockEntity {
             }
             std::mem::replace(&mut state.held_item, incoming)
         };
-        let inventory = player.inventory();
-        let slot_index = match hand {
-            Hand::Right => inventory.get_selected_slot() as usize,
-            Hand::Left => PlayerInventory::OFF_HAND_SLOT,
-        };
-        player.sync_hand_slot(slot_index, previous.clone());
-        inventory.set_stack_in_hand(hand, previous);
+        if !is_creative || !previous.is_empty() {
+            let inventory = player.inventory();
+            let slot_index = match hand {
+                Hand::Right => inventory.get_selected_slot() as usize,
+                Hand::Left => PlayerInventory::OFF_HAND_SLOT,
+            };
+            player.sync_hand_slot(slot_index, previous.clone());
+            inventory.set_stack_in_hand(hand, previous);
+        }
         self.sync(world);
     }
 
@@ -786,7 +792,15 @@ impl BeltProcessor for DeployerBlockEntity {
         if state.held_item.is_empty() {
             return (Processing::Hold, TransportedResult::DoNothing);
         }
-        if Self::recipe_for(&item.stack, &state.held_item).is_none() {
+        if Self::recipe_for(&item.stack, &state.held_item).is_none()
+            && sequenced_assembly_step(
+                &item.stack,
+                "create:deploying",
+                Some(&state.held_item),
+                None,
+            )
+            .is_none()
+        {
             return (Processing::Pass, TransportedResult::DoNothing);
         }
         drop(state);
@@ -818,77 +832,20 @@ impl BeltProcessor for DeployerBlockEntity {
         if held_item.is_empty() {
             return (Processing::Hold, TransportedResult::DoNothing);
         }
-        let Some(recipe) = Self::recipe_for(&item.stack, &held_item) else {
-            return (Processing::Pass, TransportedResult::DoNothing);
+        let seq = sequenced_assembly_step(&item.stack, "create:deploying", Some(&held_item), None);
+        let recipe = if seq.is_none() {
+            Self::recipe_for(&item.stack, &held_item)
+        } else {
+            None
         };
+        if seq.is_none() && recipe.is_none() {
+            return (Processing::Pass, TransportedResult::DoNothing);
+        }
         if phase == State::Retracting && timer == TIMER_EXTEND {
-            let one = item.stack.copy_with_count(1);
-            let outputs: Vec<TransportedItemStack> = apply_recipe_on(&one, recipe)
-                .into_iter()
-                .map(|stack| {
-                    let mut copy = item.similar(stack);
-                    copy.locked = false;
-                    copy
-                })
-                .collect();
-            item.clear_fan_processing();
-            let mut left = item.clone();
-            left.stack.decrement(1);
-            let result = if outputs.is_empty() {
-                if left.stack.is_empty() {
-                    TransportedResult::Remove
-                } else {
-                    TransportedResult::Convert {
-                        outputs: vec![left],
-                        held: None,
-                    }
-                }
-            } else {
-                TransportedResult::Convert {
-                    outputs,
-                    held: (!left.stack.is_empty()).then_some(left),
-                }
-            };
-            let mut next_held = held_item;
-            consume_held(&mut next_held, recipe.keep_held_item);
-            let broke = next_held.is_empty();
-            let mut state = self
-                .state
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            state.held_item = next_held;
-            state.particle = Some(item.stack.clone());
-            drop(state);
-            let at = self.position.to_centered_f64();
-            if broke {
-                world.play_sound_fine(
-                    Sound::EntityItemBreak,
-                    SoundCategory::Blocks,
-                    &at,
-                    0.25,
-                    1.0,
-                );
-            }
-            world.play_sound_fine(
-                Sound::EntityItemPickup,
-                SoundCategory::Blocks,
-                &at,
-                0.25,
-                0.75,
+            return (
+                Processing::Hold,
+                self.finish_belt_deploy(world, item, held_item, seq, recipe),
             );
-            if recipe.kind == "create:sandpaper_polishing" {
-                play_named_sound(
-                    world,
-                    SANDING_SHORT,
-                    SoundCategory::Blocks,
-                    &at,
-                    0.35,
-                    1.0,
-                    None,
-                );
-            }
-            self.changed.store(true, Ordering::Relaxed);
-            return (Processing::Hold, result);
         }
         if phase == State::Waiting {
             if locked {
@@ -897,6 +854,100 @@ impl BeltProcessor for DeployerBlockEntity {
             self.start(world);
         }
         (Processing::Hold, TransportedResult::DoNothing)
+    }
+}
+
+impl DeployerBlockEntity {
+    fn finish_belt_deploy(
+        &self,
+        world: &Arc<World>,
+        item: &mut TransportedItemStack,
+        mut next_held: ItemStack,
+        seq: Option<(
+            &'static pumpkin_data::mods::SequencedAssemblyRecipe,
+            &'static ProcessingRecipe,
+        )>,
+        recipe: Option<&'static ProcessingRecipe>,
+    ) -> TransportedResult {
+        let one = item.stack.copy_with_count(1);
+        let (raw_outputs, keep_held, is_sandpaper_recipe) = if let Some((seq_recipe, step)) = seq {
+            let out = advance_sequenced_assembly(seq_recipe, &one);
+            let outs = if out.is_empty() { vec![] } else { vec![out] };
+            (outs, step.keep_held_item, false)
+        } else if let Some(recipe) = recipe {
+            (
+                apply_recipe_on(&one, recipe),
+                recipe.keep_held_item,
+                recipe.kind == "create:sandpaper_polishing",
+            )
+        } else {
+            (Vec::new(), true, false)
+        };
+        let outputs: Vec<TransportedItemStack> = raw_outputs
+            .into_iter()
+            .map(|stack| {
+                let mut copy = item.similar(stack);
+                copy.locked = false;
+                copy
+            })
+            .collect();
+        item.clear_fan_processing();
+        let mut left = item.clone();
+        left.stack.decrement(1);
+        let result = if outputs.is_empty() {
+            if left.stack.is_empty() {
+                TransportedResult::Remove
+            } else {
+                TransportedResult::Convert {
+                    outputs: vec![left],
+                    held: None,
+                }
+            }
+        } else {
+            TransportedResult::Convert {
+                outputs,
+                held: (!left.stack.is_empty()).then_some(left),
+            }
+        };
+        consume_held(&mut next_held, keep_held);
+        let broke = next_held.is_empty();
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.held_item = next_held;
+        state.particle = Some(item.stack.clone());
+        drop(state);
+        let at = self.position.to_centered_f64();
+        if broke {
+            world.play_sound_fine(
+                Sound::EntityItemBreak,
+                SoundCategory::Blocks,
+                &at,
+                0.25,
+                1.0,
+            );
+        }
+        world.play_sound_fine(
+            Sound::EntityItemPickup,
+            SoundCategory::Blocks,
+            &at,
+            0.25,
+            0.75,
+        );
+        if is_sandpaper_recipe {
+            play_named_sound(
+                world,
+                SANDING_SHORT,
+                SoundCategory::Blocks,
+                &at,
+                0.35,
+                1.0,
+                None,
+            );
+        }
+        self.changed.store(true, Ordering::Relaxed);
+        result
     }
 }
 

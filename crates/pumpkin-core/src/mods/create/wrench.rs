@@ -29,10 +29,44 @@ use crate::world::loot::LootContextParameters;
 /// Create's wrench, as the clients name it.
 pub const WRENCH: &str = "create:wrench";
 
-/// Whether `stack` is the wrench.
+/// Whether `stack` is Create's wrench or tagged `#c:tools/wrench`.
 #[must_use]
 pub fn is_wrench(stack: &ItemStack) -> bool {
-    is_item(stack, WRENCH)
+    !stack.is_empty()
+        && (is_item(stack, WRENCH)
+            || pumpkin_data::mods::item_in_modded_tag(stack.item, "c:tools/wrench"))
+}
+
+/// `WrenchItem.wrenchInstaKillsMinecarts`: attacking any minecart with a
+/// wrench in survival deals 100 damage so it breaks in one hit.
+pub fn try_instakill_minecart(
+    player: &Player,
+    victim: &Arc<dyn crate::entity::EntityBase>,
+    held: &ItemStack,
+) -> bool {
+    if !is_wrench(held) || player.is_creative() {
+        return false;
+    }
+    let etype = victim.get_entity().entity_type;
+    let is_minecart = matches!(
+        etype.id,
+        id if id == pumpkin_data::entity::EntityType::MINECART.id
+            || id == pumpkin_data::entity::EntityType::CHEST_MINECART.id
+            || id == pumpkin_data::entity::EntityType::FURNACE_MINECART.id
+            || id == pumpkin_data::entity::EntityType::HOPPER_MINECART.id
+            || id == pumpkin_data::entity::EntityType::TNT_MINECART.id
+            || id == pumpkin_data::entity::EntityType::SPAWNER_MINECART.id
+            || id == pumpkin_data::entity::EntityType::COMMAND_BLOCK_MINECART.id
+    );
+    if !is_minecart {
+        return false;
+    }
+    victim.damage(
+        victim.as_ref(),
+        100.0,
+        pumpkin_data::damage::DamageType::PLAYER_ATTACK,
+    );
+    true
 }
 
 /// Create's `WrenchItem`.
@@ -72,16 +106,23 @@ impl ItemBehaviour for WrenchItem {
             face: &face,
             cursor_pos: &cursor_pos,
         };
-        world.block_registry.use_with_item(
-            block,
-            &player,
-            &location,
-            &hit,
-            item,
-            &EquipmentSlot::MAIN_HAND,
-            server,
-            &world,
-        )
+        let slot = if is_wrench(&player.inventory.held_item()) {
+            EquipmentSlot::MAIN_HAND
+        } else {
+            EquipmentSlot::OFF_HAND
+        };
+        let result = world
+            .block_registry
+            .use_with_item(block, &player, &location, &hit, item, &slot, server, &world);
+        if result.consumes_action() {
+            return result;
+        }
+        // `WrenchItem.useOn`: sneak-wrenching vanilla blocks tagged `#create:wrench_pickup`
+        // (rails, pistons, hoppers, redstone, bells, etc.) picks them up into inventory.
+        if player.may_build() && mods::block_has_tag(block, "create:wrench_pickup") {
+            return sneaked(&world, &player, block, &location, item);
+        }
+        result
     }
 
     fn as_any(&self) -> &dyn std::any::Any {
@@ -177,6 +218,11 @@ pub fn sneaked(
 ) -> BlockActionResult {
     let drops = if player.is_creative() {
         Vec::new()
+    } else if block.name == "create:gearbox"
+        && mods::state_prop(world.get_block_state_id(position), "axis") != Some("y")
+        && let Some(vg) = pumpkin_data::item::Item::from_registry_key("create:vertical_gearbox")
+    {
+        vec![ItemStack::new(1, vg)]
     } else {
         block_drops(
             world,
@@ -318,6 +364,7 @@ pub fn rotated(
             ),
         ],
     )
+    .or(Some(state))
 }
 
 /// `state` with its properties set as `changes` says, where it has them;

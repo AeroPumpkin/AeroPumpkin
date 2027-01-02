@@ -292,6 +292,7 @@ impl BasinBlockEntity {
             }
             // What the simulated pass already counted on, per slot.
             let mut taken = [0u8; SLOTS * 2];
+            let mut remainders: Vec<ItemStack> = Vec::new();
             for ingredient in recipe.ingredients() {
                 let mut found = false;
                 for (slot, taken_here) in taken.iter_mut().enumerate() {
@@ -303,6 +304,9 @@ impl BasinBlockEntity {
                     }
                     if !ingredient.takes(stack) {
                         continue;
+                    }
+                    if let Some(rem) = super::crafter::crafting_remaining_item(stack) {
+                        remainders.push(rem);
                     }
                     if !simulate {
                         stack.decrement(1);
@@ -343,7 +347,15 @@ impl BasinBlockEntity {
                     return false;
                 }
             }
-            if !accept_outputs(&mut state, self.position, facing, world, &outputs, simulate) {
+            let all_outputs: Vec<ItemStack> = outputs.iter().cloned().chain(remainders).collect();
+            if !accept_outputs(
+                &mut state,
+                self.position,
+                facing,
+                world,
+                &all_outputs,
+                simulate,
+            ) {
                 return false;
             }
             if !accept_fluid_outputs(&self.output_tanks, fluid_outputs, simulate) {
@@ -564,7 +576,10 @@ fn accept_outputs(
 ) -> bool {
     if facing != BlockDirection::Down {
         let target = position.down().offset(facing.to_offset());
-        if !outputs.is_empty() && inventory::handler_at(world, &target).is_none() {
+        if !outputs.is_empty()
+            && inventory::handler_at(world, &target).is_none()
+            && belt::direct_input_at(world, &target).is_none()
+        {
             return false;
         }
         if !simulate {
@@ -1041,6 +1056,11 @@ impl BlockEntity for BasinBlockEntity {
             world.drop_stack_at(at, Vector3::default(), stack);
         }
         self.filtering.destroy(world, position);
+        if let Some(operator) = self.operator(world)
+            && let Some(op) = operator.basin_operator()
+        {
+            op.basin_removed();
+        }
     }
 
     fn as_any(&self) -> &dyn Any {
@@ -1053,6 +1073,7 @@ impl BasinBlockEntity {
     fn flush(&self, world: &Arc<World>) {
         if self.changed.swap(false, Ordering::Relaxed) {
             self.sync(world);
+            world.update_neighbors(&self.position, None);
         }
     }
 }

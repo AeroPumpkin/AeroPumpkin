@@ -90,6 +90,10 @@ pub fn register_items(items: &mut ItemRegistry) {
         kinetics::belt::BELT_FIRST_SHAFT,
         pumpkin_protocol::codec::modded_component::ModdedComponentCodec::BlockPos,
     );
+    pumpkin_protocol::codec::modded_component::register_modded_component(
+        kinetics::processing::SEQUENCED_ASSEMBLY,
+        pumpkin_protocol::codec::modded_component::ModdedComponentCodec::SequencedAssembly,
+    );
     trains::register_items(items);
     logistics::filter::register_components();
     logistics::package::register_components();
@@ -120,6 +124,8 @@ pub fn register_items(items: &mut ItemRegistry) {
     items.register(contraption::cart::CartAssemblerBlockItem);
     items.register(potato_cannon::PotatoCannonItem);
     items.register(equipment::SandPaperItem);
+    items.register(equipment::ExperienceNuggetItem);
+    items.register(equipment::TreeFertilizerItem);
     items.register(symmetry::SymmetryWandItem);
     items.register(worldshaper::WorldshaperItem);
     decoration::register_items(items);

@@ -32,11 +32,20 @@ const MIXING_TICK: i32 = 20;
 /// `runningTicks` when the head is back up and the cycle ends.
 const CYCLE_END: i32 = 40;
 
-#[derive(Default)]
 struct Mixing {
     running: bool,
     running_ticks: i32,
     processing_ticks: i32,
+}
+
+impl Default for Mixing {
+    fn default() -> Self {
+        Self {
+            running: false,
+            running_ticks: 0,
+            processing_ticks: -1,
+        }
+    }
 }
 
 /// Create's `MechanicalMixerBlockEntity`.

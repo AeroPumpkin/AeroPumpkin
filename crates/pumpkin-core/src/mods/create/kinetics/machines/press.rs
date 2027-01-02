@@ -30,7 +30,9 @@ use crate::entity::EntityBase;
 use crate::entity::item::ItemEntity;
 use crate::mods::create::kinetics::belt::TransportedItemStack;
 use crate::mods::create::kinetics::blocks;
-use crate::mods::create::kinetics::processing::apply_recipe_on;
+use crate::mods::create::kinetics::processing::{
+    advance_sequenced_assembly, apply_recipe_on, sequenced_assembly_step,
+};
 use crate::mods::create::logistics::depot::depot_at;
 use crate::mods::create::wrench;
 use crate::mods::simulated::directional_axis::{direction_name, with};
@@ -466,7 +468,9 @@ impl BeltProcessor for PressBlockEntity {
         if pressing.running {
             return (Processing::Hold, TransportedResult::DoNothing);
         }
-        if Self::belt_recipe(&item.stack).is_none() {
+        if Self::belt_recipe(&item.stack).is_none()
+            && sequenced_assembly_step(&item.stack, "create:pressing", None, None).is_none()
+        {
             return (Processing::Pass, TransportedResult::DoNothing);
         }
         drop(pressing);
@@ -495,16 +499,30 @@ impl BeltProcessor for PressBlockEntity {
         if pressing.running_ticks != CYCLE / 2 {
             return (Processing::Hold, TransportedResult::DoNothing);
         }
-        let Some(recipe) = Self::belt_recipe(&item.stack) else {
-            return (Processing::Pass, TransportedResult::DoNothing);
+        let seq = sequenced_assembly_step(&item.stack, "create:pressing", None, None);
+        let recipe = if seq.is_none() {
+            Self::belt_recipe(&item.stack)
+        } else {
+            None
         };
-        let whole = BULK_PRESSING || item.stack.item_count == 1;
-        let pressed = if BULK_PRESSING {
+        if seq.is_none() && recipe.is_none() {
+            return (Processing::Pass, TransportedResult::DoNothing);
+        }
+        let whole = (BULK_PRESSING && seq.is_none()) || item.stack.item_count == 1;
+        let pressed = if whole {
             item.stack.clone()
         } else {
             item.stack.copy_with_count(1)
         };
-        let outputs: Vec<TransportedItemStack> = apply_recipe_on(&pressed, recipe)
+        let raw_outputs = if let Some((seq_recipe, _)) = seq {
+            let out = advance_sequenced_assembly(seq_recipe, &pressed);
+            if out.is_empty() { vec![] } else { vec![out] }
+        } else if let Some(recipe) = recipe {
+            apply_recipe_on(&pressed, recipe)
+        } else {
+            Vec::new()
+        };
+        let outputs: Vec<TransportedItemStack> = raw_outputs
             .into_iter()
             .map(|stack| item.similar(stack))
             .collect();
@@ -637,15 +655,18 @@ impl BlockMetadata for PressBlock {
 
 impl BlockBehaviour for PressBlock {
     /// `getStateForPlacement`: facing the horizontal shaft beside it, else
-    /// away from the player.
+    /// away from the player (reversed when sneaking).
     fn on_place(&self, args: OnPlaceArgs<'_>) -> pumpkin_data::BlockStateId {
+        let entity = args.player.get_entity();
         let facing_dir = blocks::preferred_horizontal_facing(args.world, args.position)
+            .filter(|_| !entity.is_sneaking())
             .unwrap_or_else(|| {
-                args.player
-                    .get_entity()
-                    .get_horizontal_facing()
-                    .to_block_direction()
-                    .opposite()
+                let dir = entity.get_horizontal_facing().to_block_direction();
+                if entity.is_sneaking() {
+                    dir
+                } else {
+                    dir.opposite()
+                }
             });
         with(
             args.block,

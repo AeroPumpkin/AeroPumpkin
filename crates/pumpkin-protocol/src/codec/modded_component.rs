@@ -118,6 +118,9 @@ pub enum ModdedComponentCodec {
     BlockStateId,
     /// `SandPaperItemComponent` (`create:sand_paper_polishing`): `ItemStack.OPTIONAL_STREAM_CODEC`.
     SandPaperItemComponent,
+    /// `SequencedAssemblyRecipe.SequencedAssembly` (`create:sequenced_assembly`):
+    /// `ResourceLocation` + `i32 BE` step + `f32 BE` progress.
+    SequencedAssembly,
     /// `Unit` (`create:sand_paper_jei`): empty on the wire.
     Unit,
     /// `PlacementPatterns` (`create:placement_pattern`): enum ordinal `VarInt` 0..6.
@@ -400,6 +403,16 @@ impl ModdedComponentCodec {
                     _ => "merged",
                 };
                 Ok(NbtTag::String(name.into()))
+            }
+            Self::SequencedAssembly => {
+                let id = from.get_str_bounded(MAX_STRING_LEN)?;
+                let step = from.get_i32_be()?;
+                let progress = from.get_f32_be()?;
+                let mut tag = NbtCompound::new();
+                tag.put_string("id", id.into_string());
+                tag.put_int("step", step);
+                tag.put_float("progress", progress);
+                Ok(NbtTag::Compound(tag))
             }
         }
     }
@@ -730,6 +743,16 @@ impl ModdedComponentCodec {
                     _ => ItemStack::EMPTY.clone(),
                 };
                 ItemStackSerializer(Cow::Borrowed(&stack)).write(to)
+            }
+            Self::SequencedAssembly => {
+                let NbtTag::Compound(tag) = value else {
+                    return Err(WritingError::Message(
+                        "SequencedAssembly component holds a compound".into(),
+                    ));
+                };
+                to.write_string(tag.get_string("id").unwrap_or("minecraft:empty"))?;
+                to.write_i32_be(tag.get_int("step").unwrap_or(0))?;
+                to.write_f32_be(tag.get_float("progress").unwrap_or(0.0))
             }
             Self::Unit => Ok(()),
             Self::PlacementPattern => {

@@ -327,6 +327,17 @@ pub fn handler_at(world: &Arc<World>, position: &BlockPos) -> Option<Handler> {
     {
         return Some(millstone);
     }
+    if let Some(breaking) = downcast_block_entity::<
+        crate::mods::create::kinetics::breaking::BreakingBlockEntity,
+    >(&entity)
+        && breaking.tool().is_some()
+        && breaking.can_process(world)
+    {
+        return Some(crate::mods::create::kinetics::saw::SawState::item_handler(
+            breaking,
+            Arc::clone(world),
+        ));
+    }
     if let Some(basin) = downcast_block_entity::<
         crate::mods::create::kinetics::machines::basin::BasinBlockEntity,
     >(&entity)
