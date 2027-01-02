@@ -761,7 +761,7 @@ pub fn shape_for_position(
     if Block::from_state_id(below_state).name != "create:belt" {
         return perpendicular;
     }
-    let Some(belt_facing) = mods::state_prop(below_state, "horizontal_facing")
+    let Some(belt_facing) = mods::state_prop(below_state, "facing")
         .and_then(crate::mods::create::contraption::direction)
     else {
         return perpendicular;

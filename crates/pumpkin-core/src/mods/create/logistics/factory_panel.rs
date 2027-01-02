@@ -52,8 +52,8 @@ use crate::block::entities::BlockEntity;
 use crate::block::registry::BlockActionResult;
 use crate::block::{
     BlockBehaviour, BlockMetadata, CanPlaceAtArgs, EmitsRedstonePowerArgs, GetRedstonePowerArgs,
-    OnNeighborUpdateArgs, OnPlaceArgs, OnShortInteractArgs, OnStateReplacedArgs, PlacedArgs,
-    PlayerPlacedArgs, SetValueSettingsArgs, UseWithItemArgs,
+    NormalUseArgs, OnNeighborUpdateArgs, OnPlaceArgs, OnShortInteractArgs, OnStateReplacedArgs,
+    PlacedArgs, PlayerPlacedArgs, SetValueSettingsArgs, UseWithItemArgs,
 };
 use crate::entity::EntityBase;
 use crate::entity::player::Player;
@@ -1477,6 +1477,7 @@ impl ScreenHandler for SetItemScreenHandler {
 
     /// `FactoryPanelSetItemMenu.saveData`: persist ghost slot filter on menu close.
     fn on_closed(&mut self, player: &dyn InventoryPlayer) {
+        self.default_on_closed(player);
         let (Some(panel), Some(world)) = (self.panel.upgrade(), self.world.upgrade()) else {
             return;
         };
@@ -2471,6 +2472,23 @@ impl BlockBehaviour for FactoryPanelBlock {
         }
     }
 
+    fn normal_use(&self, args: NormalUseArgs<'_>) -> BlockActionResult {
+        if args.player.get_entity().is_sneaking() {
+            return BlockActionResult::Pass;
+        }
+        let state = args.world.get_block_state_id(args.position);
+        let local_click = Vector3::new(
+            f64::from(args.hit.cursor_pos.x),
+            f64::from(args.hit.cursor_pos.y),
+            f64::from(args.hit.cursor_pos.z),
+        );
+        let slot = get_targeted_slot_local(state, local_click);
+        if panel_accepts_vanilla_short_interact(args.world, args.position, slot) {
+            return short_interact_slot(args.world, args.position, args.player, Hand::Right, slot);
+        }
+        BlockActionResult::Success
+    }
+
     fn use_with_item(&self, args: UseWithItemArgs<'_>) -> BlockActionResult {
         let state = args.world.get_block_state_id(args.position);
         let local_click = Vector3::new(
@@ -2483,6 +2501,15 @@ impl BlockBehaviour for FactoryPanelBlock {
                 return BlockActionResult::PassToDefaultBlockAction;
             }
             if !args.player.get_entity().is_sneaking() {
+                let slot = get_targeted_slot_local(state, local_click);
+                if panel_accepts_vanilla_short_interact(args.world, args.position, slot) {
+                    let hand = if matches!(args.equipment_slot, EquipmentSlot::OffHand(_)) {
+                        Hand::Left
+                    } else {
+                        Hand::Right
+                    };
+                    return short_interact_slot(args.world, args.position, args.player, hand, slot);
+                }
                 return BlockActionResult::Pass;
             }
             let Some(be) = panel_at(args.world, args.position) else {
@@ -2505,6 +2532,23 @@ impl BlockBehaviour for FactoryPanelBlock {
                 );
             }
             return BlockActionResult::SuccessServer;
+        }
+
+        // `ValueSettingsInputHandler.onBlockActivated`: when an active quadrant
+        // has no filter yet, `isCountVisible()` / `acceptsValueSettings()` is
+        // false on the client, so the click arrives as vanilla `SUseItemOn`
+        // instead of `create:value_settings`. Dispatch directly to short interact
+        // (sets the filter from the held item or opens `FactoryPanelSetItemMenu`).
+        if !args.player.get_entity().is_sneaking() {
+            let slot = get_targeted_slot_local(state, local_click);
+            if panel_accepts_vanilla_short_interact(args.world, args.position, slot) {
+                let hand = if matches!(args.equipment_slot, EquipmentSlot::OffHand(_)) {
+                    Hand::Left
+                } else {
+                    Hand::Right
+                };
+                return short_interact_slot(args.world, args.position, args.player, hand, slot);
+            }
         }
 
         if is_item(args.item_stack, FACTORY_GAUGE) {
@@ -2585,140 +2629,11 @@ impl BlockBehaviour for FactoryPanelBlock {
         }
     }
 
-    #[expect(clippy::too_many_lines)]
     fn on_short_interact(&self, args: OnShortInteractArgs<'_>) -> BlockActionResult {
-        let Some(be) = panel_at(args.world, args.position) else {
+        let Some(slot) = PanelSlot::from_ordinal(args.behaviour - 2) else {
             return BlockActionResult::Pass;
         };
-        let slot = PanelSlot::from_ordinal(args.behaviour - 2).unwrap_or(PanelSlot::TopLeft);
-        let (active, network, is_empty_filter, targeting, has_links) = {
-            let s = be
-                .state
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let p = &s.panels[slot.index()];
-            (
-                p.active,
-                p.network,
-                p.filter.is_empty(),
-                p.targeting.clone(),
-                !p.targeted_by_links.is_empty(),
-            )
-        };
-        if !active {
-            return BlockActionResult::Pass;
-        }
-        if !stock_link::may_interact(network, args.player) {
-            args.player.send_system_message_raw(
-                &TextComponent::translate("create.logistically_linked.protected", []),
-                true,
-            );
-            return BlockActionResult::Success;
-        }
-
-        let inv = args.player.inventory();
-        let mut held = inv.get_stack_in_hand(args.hand);
-
-        // Wrench on a connected gauge cycles outgoing arrow bend mode (0..=3).
-        if (!targeting.is_empty() || has_links) && wrench::is_wrench(&held) {
-            let self_pos = PanelPos {
-                pos: *args.position,
-                slot,
-            };
-            let mut shared_mode: Option<i32> = None;
-            for target in &targeting {
-                if let Some(tbe) = panel_at(args.world, &target.pos) {
-                    let mut ts = tbe
-                        .state
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    if let Some(conn) = ts.panels[target.slot.index()]
-                        .targeted_by
-                        .iter_mut()
-                        .find(|c| c.from == self_pos)
-                    {
-                        let mode = *shared_mode.get_or_insert((conn.arrow_bending + 1) % 4);
-                        conn.arrow_bending = mode;
-                        drop(ts);
-                        tbe.sync(args.world);
-                    }
-                }
-            }
-            if has_links {
-                let mut s = be
-                    .state
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                for conn in &mut s.panels[slot.index()].targeted_by_links {
-                    let mode = *shared_mode.get_or_insert((conn.arrow_bending + 1) % 4);
-                    conn.arrow_bending = mode;
-                }
-                drop(s);
-                be.sync(args.world);
-            }
-            if let Some(mode) = shared_mode {
-                let mut boxes = ['□'; 4];
-                if let Some(ch) = boxes.get_mut(mode as usize) {
-                    *ch = '■';
-                }
-                let indicator: String = boxes.iter().collect();
-                args.player.send_system_message_raw(
-                    &TextComponent::translate(
-                        "create.factory_panel.cycled_arrow_path",
-                        [TextComponent::text(indicator)],
-                    ),
-                    true,
-                );
-            }
-            return BlockActionResult::Success;
-        }
-
-        if is_empty_filter {
-            if held.is_empty() {
-                be.open_set_item_menu(args.player, slot);
-            } else if filter::is_filter_item(&held) {
-                play_deny_sound(args.world, args.position);
-                args.player.send_system_message_raw(
-                    &TextComponent::translate("create.logistics.filter.invalid_item", []),
-                    true,
-                );
-            } else {
-                be.configure_slot(
-                    args.world,
-                    slot,
-                    None,
-                    Some(held.copy_with_count(1)),
-                    None,
-                    None,
-                );
-                args.world.play_sound_fine(
-                    Sound::EntityItemFrameAddItem,
-                    SoundCategory::Blocks,
-                    &args.position.to_centered_f64(),
-                    0.25,
-                    0.1,
-                );
-            }
-            return BlockActionResult::Success;
-        }
-
-        // Right-clicking a configured gauge with any logistically-linked item tunes it.
-        if stock_link::is_logistically_linked_item(&held) {
-            stock_link::assign_frequency_for_item(&mut held, network);
-            let slot_idx = match args.hand {
-                Hand::Right => inv.get_selected_slot() as usize,
-                Hand::Left => PlayerInventory::OFF_HAND_SLOT,
-            };
-            args.player.sync_hand_slot(slot_idx, held.clone());
-            inv.set_stack_in_hand(args.hand, held);
-            args.player.send_system_message_raw(
-                &TextComponent::translate("create.logistically_linked.tuned", []),
-                true,
-            );
-            return BlockActionResult::Success;
-        }
-
-        BlockActionResult::Pass
+        short_interact_slot(args.world, args.position, args.player, args.hand, slot)
     }
 
     fn emits_redstone_power(&self, _args: EmitsRedstonePowerArgs<'_>) -> bool {
@@ -2742,6 +2657,160 @@ impl BlockBehaviour for FactoryPanelBlock {
             0
         }
     }
+}
+
+/// Whether `(position, slot)` is an active quadrant with an empty filter
+/// (`acceptsValueSettings() == false`), so clicks arrive via `SUseItemOn`.
+fn panel_accepts_vanilla_short_interact(
+    world: &World,
+    position: &BlockPos,
+    slot: PanelSlot,
+) -> bool {
+    let Some(be) = panel_at(world, position) else {
+        return false;
+    };
+    let s = be
+        .state
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let p = &s.panels[slot.index()];
+    p.active && p.filter.is_empty()
+}
+
+/// `FactoryPanelBehaviour.onShortInteract`, shared between `create:value_settings`
+/// (when the gauge has a filter) and `SUseItemOn` (when the gauge is empty).
+#[expect(clippy::too_many_lines)]
+fn short_interact_slot(
+    world: &Arc<World>,
+    position: &BlockPos,
+    player: &Arc<Player>,
+    hand: Hand,
+    slot: PanelSlot,
+) -> BlockActionResult {
+    let Some(be) = panel_at(world, position) else {
+        return BlockActionResult::Pass;
+    };
+    let (active, network, is_empty_filter, targeting, has_links) = {
+        let s = be
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let p = &s.panels[slot.index()];
+        (
+            p.active,
+            p.network,
+            p.filter.is_empty(),
+            p.targeting.clone(),
+            !p.targeted_by_links.is_empty(),
+        )
+    };
+    if !active {
+        return BlockActionResult::Pass;
+    }
+    if !stock_link::may_interact(network, player) {
+        player.send_system_message_raw(
+            &TextComponent::translate("create.logistically_linked.protected", []),
+            true,
+        );
+        return BlockActionResult::Success;
+    }
+
+    let inv = player.inventory();
+    let mut held = inv.get_stack_in_hand(hand);
+
+    // Wrench on a connected gauge cycles outgoing arrow bend mode (0..=3).
+    if (!targeting.is_empty() || has_links) && wrench::is_wrench(&held) {
+        let self_pos = PanelPos {
+            pos: *position,
+            slot,
+        };
+        let mut shared_mode: Option<i32> = None;
+        for target in &targeting {
+            if let Some(tbe) = panel_at(world, &target.pos) {
+                let mut ts = tbe
+                    .state
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if let Some(conn) = ts.panels[target.slot.index()]
+                    .targeted_by
+                    .iter_mut()
+                    .find(|c| c.from == self_pos)
+                {
+                    let mode = *shared_mode.get_or_insert((conn.arrow_bending + 1) % 4);
+                    conn.arrow_bending = mode;
+                    drop(ts);
+                    tbe.sync(world);
+                }
+            }
+        }
+        if has_links {
+            let mut s = be
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            for conn in &mut s.panels[slot.index()].targeted_by_links {
+                let mode = *shared_mode.get_or_insert((conn.arrow_bending + 1) % 4);
+                conn.arrow_bending = mode;
+            }
+            drop(s);
+            be.sync(world);
+        }
+        if let Some(mode) = shared_mode {
+            let mut boxes = ['□'; 4];
+            if let Some(ch) = boxes.get_mut(mode as usize) {
+                *ch = '■';
+            }
+            let indicator: String = boxes.iter().collect();
+            player.send_system_message_raw(
+                &TextComponent::translate(
+                    "create.factory_panel.cycled_arrow_path",
+                    [TextComponent::text(indicator)],
+                ),
+                true,
+            );
+        }
+        return BlockActionResult::Success;
+    }
+
+    if is_empty_filter {
+        if held.is_empty() {
+            be.open_set_item_menu(player, slot);
+        } else if filter::is_filter_item(&held) {
+            play_deny_sound(world, position);
+            player.send_system_message_raw(
+                &TextComponent::translate("create.logistics.filter.invalid_item", []),
+                true,
+            );
+        } else {
+            be.configure_slot(world, slot, None, Some(held.copy_with_count(1)), None, None);
+            world.play_sound_fine(
+                Sound::EntityItemFrameAddItem,
+                SoundCategory::Blocks,
+                &position.to_centered_f64(),
+                0.25,
+                0.1,
+            );
+        }
+        return BlockActionResult::Success;
+    }
+
+    // Right-clicking a configured gauge with any logistically-linked item tunes it.
+    if stock_link::is_logistically_linked_item(&held) {
+        stock_link::assign_frequency_for_item(&mut held, network);
+        let slot_idx = match hand {
+            Hand::Right => inv.get_selected_slot() as usize,
+            Hand::Left => PlayerInventory::OFF_HAND_SLOT,
+        };
+        player.sync_hand_slot(slot_idx, held.clone());
+        inv.set_stack_in_hand(hand, held);
+        player.send_system_message_raw(
+            &TextComponent::translate("create.logistically_linked.tuned", []),
+            true,
+        );
+        return BlockActionResult::Success;
+    }
+
+    BlockActionResult::Pass
 }
 
 #[cfg(test)]
