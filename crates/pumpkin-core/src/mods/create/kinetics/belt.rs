@@ -153,16 +153,10 @@ pub fn axis(state: BlockStateId) -> Axis {
     }
 }
 
-/// `ShaftBlock.isShaft`: the shafts a belt connector takes, between the
-/// plain one and its encased variants.
+/// `ShaftBlock.isShaft`: only bare `create:shaft` blocks connect belts
+/// (encased shafts are excluded).
 fn is_shaft(block: &Block) -> bool {
-    matches!(
-        block.name,
-        "create:shaft"
-            | "create:andesite_encased_shaft"
-            | "create:brass_encased_shaft"
-            | "create:metal_girder_encased_shaft"
-    )
+    block.name == "create:shaft"
 }
 
 fn axis_of(state: BlockStateId) -> Axis {
@@ -1084,11 +1078,7 @@ impl BeltBlockEntity {
             && ctrl != self.position
         {
             let cur_ver = world.chunk_block_version(ctrl.chunk_position());
-            if self
-                .controller_chunk_ver
-                .load(Ordering::Relaxed)
-                != cur_ver
-            {
+            if self.controller_chunk_ver.load(Ordering::Relaxed) != cur_ver {
                 if is_belt_block(world.get_block(&ctrl).name) {
                     self.controller_chunk_ver.store(cur_ver, Ordering::Relaxed);
                 } else {
@@ -1097,8 +1087,7 @@ impl BeltBlockEntity {
             }
         }
         if unlinked {
-            self.controller_chunk_ver
-                .store(u64::MAX, Ordering::Relaxed);
+            self.controller_chunk_ver.store(u64::MAX, Ordering::Relaxed);
             init_belt(world, &self.position);
         }
         let (attend, can_sleep) = {
@@ -3136,14 +3125,34 @@ impl BlockBehaviour for BeltBlock {
         let Some(belt) = as_belt(&entity) else {
             return BlockActionResult::PassToDefaultBlockAction;
         };
-        if args.player.get_entity().is_sneaking() || !args.player.may_build() {
+        if !args.player.may_build() {
             return BlockActionResult::PassToDefaultBlockAction;
         }
         let held = &*args.item_stack;
+        if wrench::is_wrench(held) {
+            if args.player.get_entity().is_sneaking() {
+                return wrench::sneaked(
+                    args.world,
+                    args.player,
+                    args.block,
+                    args.position,
+                    args.item_stack,
+                );
+            }
+            return wrench_on(args.world, belt, args.player, state);
+        }
+        if args.player.get_entity().is_sneaking() {
+            return BlockActionResult::PassToDefaultBlockAction;
+        }
         let dye = dye_colour(held);
-        let wrench = wrench::is_wrench(held);
         let empty = held.is_empty();
         let shaft = is_item(held, "create:shaft");
+        let is_water_wash = matches!(
+            held.item.id,
+            id if id == pumpkin_data::item::Item::WATER_BUCKET.id
+                || id == pumpkin_data::item::Item::WET_SPONGE.id
+                || id == pumpkin_data::item::Item::SPONGE.id
+        );
         let casing = if is_item(held, "create:brass_casing") {
             Some(Casing::Brass)
         } else if is_item(held, "create:andesite_casing") {
@@ -3151,15 +3160,22 @@ impl BlockBehaviour for BeltBlock {
         } else {
             None
         };
-        if let Some(dye) = dye {
-            return if belt.apply_color(args.world, Some(dye)) {
+        if is_water_wash {
+            return if belt.apply_color(args.world, None) {
                 BlockActionResult::Success
             } else {
                 BlockActionResult::PassToDefaultBlockAction
             };
         }
-        if wrench {
-            return wrench_on(args.world, belt, args.player, state);
+        if let Some(dye) = dye {
+            return if belt.apply_color(args.world, Some(dye)) {
+                if args.player.gamemode.load() != GameMode::Creative {
+                    args.item_stack.decrement(1);
+                }
+                BlockActionResult::Success
+            } else {
+                BlockActionResult::PassToDefaultBlockAction
+            };
         }
         if empty {
             return take_items(args.world, belt, args.player);
@@ -3537,7 +3553,7 @@ fn create_belts_of(world: &Arc<World>, start: BlockPos, end: BlockPos, belt_bloc
             } else {
                 Axis::X
             },
-            true,
+            axis_step(facing) > 0,
         );
     }
     let Some(belt) = Block::from_registry_key(belt_block_name) else {
@@ -3567,6 +3583,8 @@ fn create_belts_of(world: &Arc<World>, start: BlockPos, end: BlockPos, belt_bloc
         if pulley && axis_of(state.id) == Axis::Y {
             slope = Slope::Sideways;
         }
+        let waterlogged = state.id == Block::WATER.default_state.id
+            || mods::state_prop(state.id, "waterlogged") == Some("true");
         if !state.replaceable() {
             world.break_block(at, None, BlockFlags::NOTIFY_ALL | BlockFlags::SKIP_DROPS);
         }
@@ -3577,7 +3595,7 @@ fn create_belts_of(world: &Arc<World>, start: BlockPos, end: BlockPos, belt_bloc
                 ("part", part_name(part)),
                 ("facing", direction_name(facing)),
                 ("casing", "false"),
-                ("waterlogged", "false"),
+                ("waterlogged", if waterlogged { "true" } else { "false" }),
             ],
         ) {
             kinetics::switch_to_block_state(world, at, next.id);

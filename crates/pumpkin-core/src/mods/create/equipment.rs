@@ -1196,33 +1196,34 @@ pub fn extendo_grip_reach_bonus(player: &Player) -> f64 {
     }
 }
 
-/// `ExtendoGripItem.findAndDamageExtendoGrip`: consumes 1 backtank air if
-/// available, otherwise damages the held Extendo Grip by 1 and syncs its slot.
+/// `BacktankUtil.maxAirWithoutEnchants() / 200` (900 / 200 = 4 air per action).
+pub const TOOL_BACKTANK_AIR_COST: i32 = 4;
+
+/// `ExtendoGripItem.findAndDamageExtendoGrip`: consumes backtank air if
+/// available, otherwise damages the held Extendo Grip by 1 (respecting
+/// Unbreaking) and syncs its slot.
 pub fn consume_extendo_grip_durability(player: &Player) {
     if player.gamemode.load() == GameMode::Creative {
         return;
     }
     let main = player.inventory.held_item();
-    let (hand, mut stack) = if main.item.registry_key == EXTENDO_GRIP {
-        (Hand::Right, main)
+    let (slot_index, equip_slot) = if main.item.registry_key == EXTENDO_GRIP {
+        (
+            player.inventory.get_selected_slot() as usize,
+            EquipmentSlot::MAIN_HAND,
+        )
     } else {
         let off = player.inventory.off_hand_item();
         if off.item.registry_key == EXTENDO_GRIP {
-            (Hand::Left, off)
+            (PlayerInventory::OFF_HAND_SLOT, EquipmentSlot::OFF_HAND)
         } else {
             return;
         }
     };
-    if consume_backtank_air(player, 1) {
+    if consume_backtank_air(player, TOOL_BACKTANK_AIR_COST) {
         return;
     }
-    let _ = stack.damage_item(1);
-    let slot_index = match hand {
-        Hand::Right => player.inventory.get_selected_slot() as usize,
-        Hand::Left => PlayerInventory::OFF_HAND_SLOT,
-    };
-    player.inventory.set_stack_in_hand(hand, stack.clone());
-    player.sync_hand_slot(slot_index, stack);
+    player.damage_item_in_inventory_slot(slot_index, 1, &equip_slot);
 }
 
 /// C2S `create:extendo_interact` (`ExtendoGripInteractionPacket`):
@@ -1568,18 +1569,26 @@ impl ItemBehaviour for SandPaperItem {
             return true;
         };
         let output = sandpaper_polish_result(polishing.item).unwrap_or_else(|| polishing.clone());
+        let remainder =
+            crate::mods::create::kinetics::machines::crafter::crafting_remaining_item(&polishing);
         write_polishing_stack(&mut paper, None);
-        if player.gamemode.load() != GameMode::Creative {
-            let _ = paper.damage_item(1);
-        }
-        let slot = match hand {
-            Hand::Right => player.inventory.get_selected_slot() as usize,
-            Hand::Left => PlayerInventory::OFF_HAND_SLOT,
+        let (slot, equip_slot) = match hand {
+            Hand::Right => (
+                player.inventory.get_selected_slot() as usize,
+                EquipmentSlot::MAIN_HAND,
+            ),
+            Hand::Left => (PlayerInventory::OFF_HAND_SLOT, EquipmentSlot::OFF_HAND),
         };
         player.inventory.set_stack_in_hand(hand, paper.clone());
         player.sync_hand_slot(slot, paper);
+        if player.gamemode.load() != GameMode::Creative {
+            player.damage_item_in_inventory_slot(slot, 1, &equip_slot);
+        }
         if !output.is_empty() {
             offer_or_drop_stack(player, output);
+        }
+        if let Some(rem) = remainder {
+            offer_or_drop_stack(player, rem);
         }
         player.world().play_sound_fine(
             Sound::BlockGrindstoneUse,

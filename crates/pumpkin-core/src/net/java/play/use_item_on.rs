@@ -119,11 +119,21 @@ impl JavaClient {
         // Code based on the java class ServerPlayerInteractionManager.
         // `FunnelItem.funnelItemAlwaysPlacesWhenUsed`: a funnel in hand places
         // onto a container instead of opening it.
-        // `ItemHatchHandler.useOnItemHatchIgnoresSneak`: sneaking on a hatch
-        // still activates it to deposit the backpack.
-        let bypass_sneak = block.name == crate::mods::create::logistics::storage::ITEM_HATCH;
+        // `SuperGlueItem.glueItemAlwaysPlacesWhenUsed`: super glue suppresses
+        // block use except on glueable chassis blocks.
+        // `ItemHatchHandler.useOnItemHatchIgnoresSneak` & `ExtendoGripItem.doesSneakBypassUse`.
+        let bypass_sneak = block.name == crate::mods::create::logistics::storage::ITEM_HATCH
+            || crate::mods::is_item(&item, "create:extendo_grip");
+        let suppress_block_use = crate::mods::create::logistics::funnel::is_funnel_item(&item)
+            || (crate::mods::is_item(&item, "create:super_glue")
+                && !matches!(
+                    block.name,
+                    "create:linear_chassis"
+                        | "create:secondary_linear_chassis"
+                        | "create:radial_chassis"
+                ));
         if (!(sneaking && (!held_item_empty || !off_hand_item_empty)) || bypass_sneak)
-            && !crate::mods::create::logistics::funnel::is_funnel_item(&item)
+            && !suppress_block_use
         {
             let before_block_use = item.clone();
             let result = Self::call_use_item_on(
@@ -197,10 +207,9 @@ impl JavaClient {
             if before.is_damageable() {
                 player.increment_stat(StatisticCategory::Broken, before.item.id as i32, 1);
             }
-            player.world().send_entity_status(
-                player.get_entity(),
-                equipment_break_status(slot),
-            );
+            player
+                .world()
+                .send_entity_status(player.get_entity(), equipment_break_status(slot));
         }
 
         if !after.are_equal(&before) {

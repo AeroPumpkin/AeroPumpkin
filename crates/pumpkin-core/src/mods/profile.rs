@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use pumpkin_config::ModsConfig;
+use pumpkin_data::attributes::Attributes;
 use pumpkin_data::block_properties::{BLOCK_ENTITY_TYPES, COLLISION_SHAPES, NoteblockInstrument};
 use pumpkin_data::block_state::{
     BURNABLE, CAN_OCCLUDE, DOWN_CENTER_SOLID, DOWN_SIDE_SOLID, EAST_SIDE_SOLID,
@@ -17,9 +18,10 @@ use pumpkin_data::block_state::{
 };
 use pumpkin_data::data_component::DataComponent;
 use pumpkin_data::data_component_impl::{
-    ConsumableImpl, ConsumeAnimation, ConsumeEffect, DamageResistantImpl, DamageResistantType,
-    DataComponentImpl, FoodImpl, IdOr, MaxDamageImpl, MaxStackSizeImpl, StatusEffectInstance,
-    UseRemainderImpl,
+    AttributeModifiersImpl, ConsumableImpl, ConsumeAnimation, ConsumeEffect, CookingFuelImpl,
+    DamageResistantImpl, DamageResistantType, DataComponentImpl, EquipmentSlot, EquippableImpl,
+    FloatProvider, FoodImpl, IdOr, IntProvider, MaxDamageImpl, MaxStackSizeImpl, Modifier,
+    Operation, StatusEffectInstance, UseRemainderImpl,
 };
 use pumpkin_data::entity::{EntityType, MobCategory, SpawnLocation, SpawnRestriction};
 use pumpkin_data::item::Item;
@@ -29,7 +31,7 @@ use pumpkin_data::mods::{
     HeatCondition, Items, MechanicalCraftingRecipe, Modded, ProcessingRecipe,
 };
 use pumpkin_data::sound::Sound;
-use pumpkin_data::{Block, BlockId, BlockState, BlockStateId, Flammable};
+use pumpkin_data::{AttributeModifierSlot, Block, BlockId, BlockState, BlockStateId, Flammable};
 use pumpkin_nbt::compound::NbtCompound;
 use pumpkin_util::HeightMap;
 use pumpkin_util::loot_table::DynamicLootTable;
@@ -1906,11 +1908,18 @@ fn items(dump: &Dump) -> Result<Items, String> {
                     .collect();
                 Cow::Borrowed(Box::leak(built.into_boxed_slice()))
             };
+            // `BuildersTeaItem.getUseDuration` overrides to 42 ticks (2.1s) and
+            // returns `minecraft:glass_bottle` in `finishUsingItem`.
+            let consume_seconds = if name == "create:builders_tea" {
+                2.1
+            } else {
+                food.eat_seconds
+            };
             components.push((
                 DataComponent::Consumable,
                 Box::leak(
                     ConsumableImpl {
-                        consume_seconds: food.eat_seconds,
+                        consume_seconds,
                         animation,
                         sound_event,
                         consume_particles: !is_drink,
@@ -1921,6 +1930,8 @@ fn items(dump: &Dump) -> Result<Items, String> {
             ));
             if let Some(conv) = food.converts_to.as_deref() {
                 remainder = Some(conv);
+            } else if name == "create:builders_tea" {
+                remainder = Some("minecraft:glass_bottle");
             }
         }
         if let Some(rem) = remainder {
@@ -1934,6 +1945,7 @@ fn items(dump: &Dump) -> Result<Items, String> {
                 ),
             ));
         }
+        attach_create_item_defaults(name, &mut components);
         let item: &'static Item = &*Box::leak(Box::new(Item {
             id,
             registry_key: leaked(name),
@@ -1946,6 +1958,227 @@ fn items(dump: &Dump) -> Result<Items, String> {
         by_name.insert(item.registry_key, item);
     }
     Ok(Items { by_id, by_name })
+}
+
+struct CreateArmorSpec {
+    slot: &'static EquipmentSlot,
+    mod_slot: AttributeModifierSlot,
+    mod_id: &'static str,
+    equip_sound: Sound,
+    armor: f64,
+    toughness: f64,
+    kb_res: f64,
+    damage_on_hurt: bool,
+}
+
+const fn create_armor_spec(name: &str) -> Option<CreateArmorSpec> {
+    match name.as_bytes() {
+        b"create:copper_diving_helmet" => Some(CreateArmorSpec {
+            slot: &EquipmentSlot::HEAD,
+            mod_slot: AttributeModifierSlot::Head,
+            mod_id: "minecraft:armor.helmet",
+            equip_sound: Sound::ItemArmorEquipGeneric,
+            armor: 2.0,
+            toughness: 0.0,
+            kb_res: 0.0,
+            damage_on_hurt: true,
+        }),
+        b"create:copper_backtank" => Some(CreateArmorSpec {
+            slot: &EquipmentSlot::CHEST,
+            mod_slot: AttributeModifierSlot::Chest,
+            mod_id: "minecraft:armor.chestplate",
+            equip_sound: Sound::ItemArmorEquipGeneric,
+            armor: 4.0,
+            toughness: 0.0,
+            kb_res: 0.0,
+            damage_on_hurt: true,
+        }),
+        b"create:copper_diving_boots" => Some(CreateArmorSpec {
+            slot: &EquipmentSlot::FEET,
+            mod_slot: AttributeModifierSlot::Feet,
+            mod_id: "minecraft:armor.boots",
+            equip_sound: Sound::ItemArmorEquipGeneric,
+            armor: 1.0,
+            toughness: 0.0,
+            kb_res: 0.0,
+            damage_on_hurt: true,
+        }),
+        b"create:netherite_diving_helmet" => Some(CreateArmorSpec {
+            slot: &EquipmentSlot::HEAD,
+            mod_slot: AttributeModifierSlot::Head,
+            mod_id: "minecraft:armor.helmet",
+            equip_sound: Sound::ItemArmorEquipNetherite,
+            armor: 3.0,
+            toughness: 3.0,
+            kb_res: 0.1,
+            damage_on_hurt: true,
+        }),
+        b"create:netherite_backtank" => Some(CreateArmorSpec {
+            slot: &EquipmentSlot::CHEST,
+            mod_slot: AttributeModifierSlot::Chest,
+            mod_id: "minecraft:armor.chestplate",
+            equip_sound: Sound::ItemArmorEquipNetherite,
+            armor: 8.0,
+            toughness: 3.0,
+            kb_res: 0.1,
+            damage_on_hurt: true,
+        }),
+        b"create:netherite_diving_boots" => Some(CreateArmorSpec {
+            slot: &EquipmentSlot::FEET,
+            mod_slot: AttributeModifierSlot::Feet,
+            mod_id: "minecraft:armor.boots",
+            equip_sound: Sound::ItemArmorEquipNetherite,
+            armor: 3.0,
+            toughness: 3.0,
+            kb_res: 0.1,
+            damage_on_hurt: true,
+        }),
+        b"create:cardboard_helmet" => Some(CreateArmorSpec {
+            slot: &EquipmentSlot::HEAD,
+            mod_slot: AttributeModifierSlot::Head,
+            mod_id: "minecraft:armor.helmet",
+            equip_sound: Sound::ItemArmorEquipLeather,
+            armor: 1.0,
+            toughness: 0.0,
+            kb_res: 0.0,
+            damage_on_hurt: true,
+        }),
+        b"create:cardboard_chestplate" => Some(CreateArmorSpec {
+            slot: &EquipmentSlot::CHEST,
+            mod_slot: AttributeModifierSlot::Chest,
+            mod_id: "minecraft:armor.chestplate",
+            equip_sound: Sound::ItemArmorEquipLeather,
+            armor: 1.0,
+            toughness: 0.0,
+            kb_res: 0.0,
+            damage_on_hurt: true,
+        }),
+        b"create:cardboard_leggings" => Some(CreateArmorSpec {
+            slot: &EquipmentSlot::LEGS,
+            mod_slot: AttributeModifierSlot::Legs,
+            mod_id: "minecraft:armor.leggings",
+            equip_sound: Sound::ItemArmorEquipLeather,
+            armor: 1.0,
+            toughness: 0.0,
+            kb_res: 0.0,
+            damage_on_hurt: true,
+        }),
+        b"create:cardboard_boots" => Some(CreateArmorSpec {
+            slot: &EquipmentSlot::FEET,
+            mod_slot: AttributeModifierSlot::Feet,
+            mod_id: "minecraft:armor.boots",
+            equip_sound: Sound::ItemArmorEquipLeather,
+            armor: 1.0,
+            toughness: 0.0,
+            kb_res: 0.0,
+            damage_on_hurt: true,
+        }),
+        b"create:goggles" => Some(CreateArmorSpec {
+            slot: &EquipmentSlot::HEAD,
+            mod_slot: AttributeModifierSlot::Head,
+            mod_id: "create:goggles",
+            equip_sound: Sound::ItemArmorEquipGeneric,
+            armor: 0.0,
+            toughness: 0.0,
+            kb_res: 0.0,
+            damage_on_hurt: false,
+        }),
+        _ => None,
+    }
+}
+
+/// Attaches Create 6.0.10 armor `EquippableImpl`/`AttributeModifiersImpl` and
+/// furnace `CookingFuelImpl` components that the 1.21.1 registry dump does not
+/// serialize directly.
+fn attach_create_item_defaults(
+    name: &str,
+    components: &mut Vec<(DataComponent, &'static dyn DataComponentImpl)>,
+) {
+    if let Some(spec) = create_armor_spec(name) {
+        components.push((
+            DataComponent::Equippable,
+            Box::leak(
+                EquippableImpl {
+                    slot: spec.slot,
+                    equip_sound: IdOr::Id(spec.equip_sound),
+                    asset_id: None,
+                    camera_overlay: None,
+                    allowed_entities: None,
+                    dispensable: true,
+                    swappable: true,
+                    damage_on_hurt: spec.damage_on_hurt,
+                    equip_on_interact: false,
+                    can_be_sheared: false,
+                    shearing_sound: IdOr::Id(Sound::EntitySheepShear),
+                }
+                .to_dyn(),
+            ),
+        ));
+        let mut mods_vec = Vec::new();
+        if spec.armor > 0.0 {
+            mods_vec.push(Modifier {
+                r#type: &Attributes::GENERIC_ARMOR,
+                id: spec.mod_id,
+                amount: spec.armor,
+                operation: Operation::AddValue,
+                slot: spec.mod_slot.clone(),
+            });
+        }
+        if spec.toughness > 0.0 {
+            mods_vec.push(Modifier {
+                r#type: &Attributes::GENERIC_ARMOR_TOUGHNESS,
+                id: spec.mod_id,
+                amount: spec.toughness,
+                operation: Operation::AddValue,
+                slot: spec.mod_slot.clone(),
+            });
+        }
+        if spec.kb_res > 0.0 {
+            mods_vec.push(Modifier {
+                r#type: &Attributes::GENERIC_KNOCKBACK_RESISTANCE,
+                id: spec.mod_id,
+                amount: spec.kb_res,
+                operation: Operation::AddValue,
+                slot: spec.mod_slot,
+            });
+        }
+        if !mods_vec.is_empty() {
+            components.push((
+                DataComponent::AttributeModifiers,
+                Box::leak(
+                    AttributeModifiersImpl {
+                        attribute_modifiers: Cow::Borrowed(Box::leak(mods_vec.into_boxed_slice())),
+                    }
+                    .to_dyn(),
+                ),
+            ));
+        }
+    }
+
+    // Create 6.0.10 furnace burn times (`AllItems.java`).
+    let burn_ticks: Option<i32> = match name {
+        "create:blaze_cake" => Some(6400),
+        "create:creative_blaze_cake" => Some(i32::MAX),
+        "create:cardboard"
+        | "create:cardboard_sword"
+        | "create:cardboard_helmet"
+        | "create:cardboard_chestplate"
+        | "create:cardboard_leggings"
+        | "create:cardboard_boots" => Some(1000),
+        _ => None,
+    };
+    if let Some(ticks) = burn_ticks {
+        components.push((
+            DataComponent::CookingFuel,
+            Box::leak(
+                CookingFuelImpl {
+                    burn_time: IntProvider::Inline(ticks),
+                    speed_multiplier: FloatProvider::Inline(1.0),
+                }
+                .to_dyn(),
+            ),
+        ));
+    }
 }
 
 /// The dump's processing recipes, their items and fluids resolved against

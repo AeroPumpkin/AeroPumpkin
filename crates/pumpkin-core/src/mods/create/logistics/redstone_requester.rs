@@ -25,6 +25,7 @@ use pumpkin_nbt::compound::NbtCompound;
 use pumpkin_nbt::tag::NbtTag;
 use pumpkin_protocol::codec::var_int::VarInt;
 use pumpkin_protocol::java::client::play::CCustomPayload;
+use pumpkin_protocol::java::server::play::SlotActionType;
 use pumpkin_protocol::ser::NetworkWriteExt;
 use pumpkin_util::math::position::BlockPos;
 use pumpkin_util::text::TextComponent;
@@ -279,6 +280,7 @@ impl RedstoneRequesterBlockEntity {
         }
         let factory = RequesterScreenFactory {
             requester: Arc::downgrade(self),
+            world: Arc::downgrade(&player.world()),
             ghost,
         };
         let extra = self.position.as_long().to_be_bytes();
@@ -354,7 +356,13 @@ impl BlockEntity for RedstoneRequesterBlockEntity {
     }
 }
 
-/// Ghost slot inside `RedstoneRequesterMenu` / `FactoryPanelSetItemMenu`.
+/// Ghost slot inside Create ghost-item menus (`RedstoneRequesterMenu`,
+/// `FactoryPanelSetItemMenu`, `LinkedControllerMenu`, filter menus).
+///
+/// Denies direct inventory insertion/extraction so standard slot click paths
+/// (`PickupAll`, `QuickCraft`, `insert_item`) can never duplicate fabricated
+/// ghost stacks or consume real player items; clicks are handled exclusively
+/// by [`handle_ghost_slot_click`].
 pub(in crate::mods) struct GhostSlot {
     inventory: Arc<dyn Inventory>,
     index: usize,
@@ -385,14 +393,141 @@ impl Slot for GhostSlot {
     }
 
     fn can_insert(&self, _stack: &ItemStack) -> bool {
-        true
+        false
+    }
+
+    fn can_take_items(&self, _player: &dyn InventoryPlayer) -> bool {
+        false
     }
 
     fn mark_dirty(&self) {}
 }
 
+/// Locked player hotbar slot inside `HeldItemGhostItemMenu` (e.g. Linked
+/// Controller / Filter menus) so the edited item cannot be moved or dropped
+/// while its screen is open.
+pub(in crate::mods) struct LockedSlot {
+    inventory: Arc<dyn Inventory>,
+    index: usize,
+    id: AtomicU8,
+}
+
+impl LockedSlot {
+    pub(in crate::mods) const fn new(inventory: Arc<dyn Inventory>, index: usize) -> Self {
+        Self {
+            inventory,
+            index,
+            id: AtomicU8::new(0),
+        }
+    }
+}
+
+impl Slot for LockedSlot {
+    fn get_inventory(&self) -> Arc<dyn Inventory> {
+        Arc::clone(&self.inventory)
+    }
+
+    fn get_index(&self) -> usize {
+        self.index
+    }
+
+    fn set_id(&self, id: usize) {
+        self.id.store(id as u8, Ordering::Relaxed);
+    }
+
+    fn can_insert(&self, _stack: &ItemStack) -> bool {
+        false
+    }
+
+    fn can_take_items(&self, _player: &dyn InventoryPlayer) -> bool {
+        false
+    }
+
+    fn mark_dirty(&self) {}
+}
+
+/// Shared `GhostItemMenu.clicked` handler for Create's ghost-slot menus.
+///
+/// Copies 1 item from the cursor into the clicked ghost slot without consuming
+/// the cursor, clears on empty cursor, and blocks swaps/transfers involving
+/// ghost slots or `locked_hotbar_slot`. Returns `true` if a ghost slot changed.
+#[expect(clippy::too_many_arguments)]
+pub(in crate::mods) fn handle_ghost_slot_click<H: ScreenHandler>(
+    handler: &mut H,
+    ghost_buffer: &SlotBuffer,
+    ghost_start: usize,
+    ghost_count: usize,
+    locked_hotbar_slot: Option<usize>,
+    slot_index: i32,
+    button: i32,
+    action_type: SlotActionType,
+    player: &dyn InventoryPlayer,
+    accept_item: impl Fn(&ItemStack) -> bool,
+) -> bool {
+    if let Some(locked) = locked_hotbar_slot {
+        let locked_menu_slot = (27 + locked) as i32;
+        if slot_index == locked_menu_slot {
+            handler.sync_state();
+            return false;
+        }
+        if action_type == SlotActionType::Swap && button == locked as i32 {
+            handler.sync_state();
+            return false;
+        }
+    }
+
+    let is_ghost = slot_index >= ghost_start as i32
+        && (slot_index as usize) < ghost_start.saturating_add(ghost_count);
+    if is_ghost {
+        let ghost_idx = slot_index as usize - ghost_start;
+        let mut changed = false;
+        if matches!(
+            action_type,
+            SlotActionType::Pickup | SlotActionType::QuickMove | SlotActionType::Clone
+        ) {
+            let cursor = handler
+                .get_behaviour()
+                .cursor_stack
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone();
+            if cursor.is_empty() || action_type == SlotActionType::QuickMove {
+                ghost_buffer.set_stack(ghost_idx, ItemStack::EMPTY.clone());
+                changed = true;
+            } else if accept_item(&cursor) {
+                ghost_buffer.set_stack(ghost_idx, cursor.copy_with_count(1));
+                changed = true;
+            }
+        }
+        handler.sync_state();
+        return changed;
+    }
+
+    if action_type == SlotActionType::QuickMove {
+        // Shift-click from player inventory copies into the first empty ghost slot.
+        if slot_index >= 0 && (slot_index as usize) < ghost_start {
+            let source = handler.get_behaviour().slots[slot_index as usize].get_cloned_stack();
+            if !source.is_empty() && accept_item(&source) {
+                for idx in 0..ghost_count {
+                    if ghost_buffer.get_stack(idx).is_empty() {
+                        ghost_buffer.set_stack(idx, source.copy_with_count(1));
+                        handler.sync_state();
+                        return true;
+                    }
+                }
+            }
+        }
+        handler.sync_state();
+        return false;
+    }
+
+    handler.internal_on_slot_click(slot_index, button, action_type, player);
+    false
+}
+
 struct RequesterScreenHandler {
     requester: Weak<RedstoneRequesterBlockEntity>,
+    world: Weak<World>,
     ghost: Arc<SlotBuffer>,
     behaviour: ScreenHandlerBehaviour,
 }
@@ -418,11 +553,43 @@ impl ScreenHandler for RequesterScreenHandler {
         ItemStack::EMPTY.clone()
     }
 
-    fn on_closed(&mut self, _player: &dyn InventoryPlayer) {}
+    fn on_slot_click(
+        &mut self,
+        slot_index: i32,
+        button: i32,
+        action_type: SlotActionType,
+        player: &dyn InventoryPlayer,
+    ) {
+        let ghost = Arc::clone(&self.ghost);
+        let changed = handle_ghost_slot_click(
+            self,
+            &ghost,
+            36,
+            GHOST_SLOTS,
+            None,
+            slot_index,
+            button,
+            action_type,
+            player,
+            |_| true,
+        );
+        if changed
+            && let (Some(requester), Some(world)) = (self.requester.upgrade(), self.world.upgrade())
+        {
+            requester.save_ghost_slots(&world, &ghost);
+        }
+    }
+
+    fn on_closed(&mut self, _player: &dyn InventoryPlayer) {
+        if let (Some(requester), Some(world)) = (self.requester.upgrade(), self.world.upgrade()) {
+            requester.save_ghost_slots(&world, &self.ghost);
+        }
+    }
 }
 
 struct RequesterScreenFactory {
     requester: Weak<RedstoneRequesterBlockEntity>,
+    world: Weak<World>,
     ghost: Arc<SlotBuffer>,
 }
 
@@ -435,6 +602,7 @@ impl ScreenHandlerFactory for RequesterScreenFactory {
     ) -> Option<SharedScreenHandler> {
         let mut handler = RequesterScreenHandler {
             requester: self.requester.clone(),
+            world: self.world.clone(),
             ghost: Arc::clone(&self.ghost),
             behaviour: ScreenHandlerBehaviour::new(sync_id, None),
         };

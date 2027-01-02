@@ -1361,10 +1361,19 @@ impl LinkedControllerScreenHandler {
             }
         }
         for col in 0..9 {
-            handler.add_slot(Arc::new(NormalSlot::new(
-                Arc::clone(player_inventory) as Arc<dyn Inventory>,
-                col,
-            )));
+            if col == hotbar_slot {
+                handler.add_slot(Arc::new(
+                    crate::mods::create::logistics::redstone_requester::LockedSlot::new(
+                        Arc::clone(player_inventory) as Arc<dyn Inventory>,
+                        col,
+                    ),
+                ));
+            } else {
+                handler.add_slot(Arc::new(NormalSlot::new(
+                    Arc::clone(player_inventory) as Arc<dyn Inventory>,
+                    col,
+                )));
+            }
         }
         // 36..47 ghost slots (0..11).
         for slot in 0..CONTROLLER_SLOTS {
@@ -1440,6 +1449,28 @@ impl ScreenHandler for LinkedControllerScreenHandler {
     fn quick_move(&mut self, _player: &dyn InventoryPlayer, _slot_index: i32) -> ItemStack {
         ItemStack::EMPTY.clone()
     }
+
+    fn on_slot_click(
+        &mut self,
+        slot_index: i32,
+        button: i32,
+        action_type: pumpkin_protocol::java::server::play::SlotActionType,
+        player: &dyn InventoryPlayer,
+    ) {
+        let ghosts = Arc::clone(&self.ghosts);
+        let _ = crate::mods::create::logistics::redstone_requester::handle_ghost_slot_click(
+            self,
+            &ghosts,
+            36,
+            CONTROLLER_SLOTS,
+            Some(self.hotbar_slot),
+            slot_index,
+            button,
+            action_type,
+            player,
+            |_| true,
+        );
+    }
 }
 
 /// Handles `create:submit_ghost_item` if player currently has `LinkedControllerMenu` open.
@@ -1512,7 +1543,7 @@ impl ItemMetadata for LinkedControllerItem {
 
 impl ItemBehaviour for LinkedControllerItem {
     fn normal_use(&self, _item: &Item, player: &Player) {
-        if !player.get_entity().is_sneaking() {
+        if !player.may_build() || !player.get_entity().is_sneaking() {
             return;
         }
         let Some(menu_id) = mods::menu_type_id(LINKED_CONTROLLER_MENU) else {
@@ -1548,7 +1579,8 @@ impl ItemBehaviour for LinkedControllerItem {
         block: &Block,
         _server: &crate::server::Server,
     ) -> BlockActionResult {
-        if block.id != Block::LECTERN.id {
+        if !player.may_build() || player.get_entity().is_sneaking() || block.id != Block::LECTERN.id
+        {
             return BlockActionResult::Pass;
         }
         let world = player.world();
@@ -1677,7 +1709,7 @@ pub fn handle_linked_controller_input(player: &Player, mut data: &[u8]) {
 
 /// C2S `create:linked_controller_bind` (`LinkedControllerBindPacket`).
 pub fn handle_linked_controller_bind(player: &Player, mut data: &[u8]) {
-    if player.gamemode.load() == pumpkin_util::GameMode::Spectator {
+    if !player.may_build() || player.gamemode.load() == pumpkin_util::GameMode::Spectator {
         return;
     }
     let Ok(button) = data.get_var_int().map(|v| v.0) else {
@@ -1690,21 +1722,43 @@ pub fn handle_linked_controller_bind(player: &Player, mut data: &[u8]) {
         return;
     }
     let world = player.world();
+    if !world.level.is_chunk_loaded(&link_pos.chunk_position())
+        || !world.block_within_reach(player, &link_pos, 16.0)
+    {
+        return;
+    }
     let Some(link) = link_at(&world, &link_pos) else {
         return;
     };
     let (first, last) = link.frequency_stacks();
-    let slot = player.inventory.get_selected_slot() as usize;
-    let held = player.inventory.held_item();
-    if !is_item(&held, LINKED_CONTROLLER) {
-        return;
-    }
+    let (slot, hand, held) = {
+        let main = player.inventory.held_item();
+        if is_item(&main, LINKED_CONTROLLER) {
+            (
+                player.inventory.get_selected_slot() as usize,
+                pumpkin_util::Hand::Right,
+                main,
+            )
+        } else {
+            let off = player.inventory.off_hand_item();
+            if is_item(&off, LINKED_CONTROLLER) {
+                (
+                    PlayerInventory::OFF_HAND_SLOT,
+                    pumpkin_util::Hand::Left,
+                    off,
+                )
+            } else {
+                return;
+            }
+        }
+    };
     let mut updated = held;
     let mut items = read_controller_items_from_stack(&updated);
     items[(button as usize) * 2] = first;
     items[(button as usize) * 2 + 1] = last;
     write_controller_items_to_stack(&mut updated, &items);
-    player.inventory.set_stack(slot, updated);
+    player.inventory.set_stack_in_hand(hand, updated.clone());
+    player.sync_hand_slot(slot, updated);
 }
 
 /// C2S `create:linked_controller_use_lectern` (`LinkedControllerStopLecternPacket`).

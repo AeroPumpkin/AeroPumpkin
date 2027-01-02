@@ -1102,7 +1102,7 @@ impl PotatoCannonItem {
             return false;
         };
 
-        let mut cannon = player.inventory.get_stack_in_hand(hand);
+        let cannon = player.inventory.get_stack_in_hand(hand);
         if let Some(enchants) = cannon.get_data_component::<EnchantmentsImpl>() {
             for (enchant, level) in enchants.enchantment.iter() {
                 if **enchant == Enchantment::POWER {
@@ -1114,17 +1114,21 @@ impl PotatoCannonItem {
         }
 
         if !creative
-            && !equipment::consume_backtank_air(player, 1)
+            && !equipment::consume_backtank_air(player, equipment::TOOL_BACKTANK_AIR_COST)
             && !cannon.is_empty()
             && cannon.item.registry_key == POTATO_CANNON
         {
-            let _ = cannon.damage_item(1);
-            let slot_index = match hand {
-                Hand::Right => player.inventory.get_selected_slot() as usize,
-                Hand::Left => PlayerInventory::OFF_HAND_SLOT,
+            let (slot_index, equip_slot) = match hand {
+                Hand::Right => (
+                    player.inventory.get_selected_slot() as usize,
+                    pumpkin_data::data_component_impl::EquipmentSlot::MAIN_HAND,
+                ),
+                Hand::Left => (
+                    PlayerInventory::OFF_HAND_SLOT,
+                    pumpkin_data::data_component_impl::EquipmentSlot::OFF_HAND,
+                ),
             };
-            player.inventory.set_stack_in_hand(hand, cannon.clone());
-            player.sync_hand_slot(slot_index, cannon);
+            player.damage_item_in_inventory_slot(slot_index, 1, &equip_slot);
         }
 
         let main_hand = matches!(hand, Hand::Right);

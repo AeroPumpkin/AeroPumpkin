@@ -331,20 +331,30 @@ impl Slot for ArmorSlot {
 
     /// Restricts inserts to appropriate armor types.
     fn can_insert(&self, stack: &ItemStack) -> bool {
+        let equippable_slot = stack
+            .get_data_component::<pumpkin_data::data_component_impl::EquippableImpl>()
+            .map(|eq| eq.slot);
         match self.equipment_slot {
             EquipmentSlot::Head(_) => {
-                (stack.is_helmet() || stack.is_skull() || stack.item == &Item::CARVED_PUMPKIN)
+                (stack.is_helmet()
+                    || stack.is_skull()
+                    || stack.item == &Item::CARVED_PUMPKIN
+                    || matches!(equippable_slot, Some(EquipmentSlot::Head(_))))
                     && self.inventory.is_valid_slot_for(self.index, stack)
             }
             EquipmentSlot::Chest(_) => {
-                (stack.is_chestplate() || stack.item == &Item::ELYTRA)
+                (stack.is_chestplate()
+                    || stack.item == &Item::ELYTRA
+                    || matches!(equippable_slot, Some(EquipmentSlot::Chest(_))))
                     && self.inventory.is_valid_slot_for(self.index, stack)
             }
             EquipmentSlot::Legs(_) => {
-                stack.is_leggings() && self.inventory.is_valid_slot_for(self.index, stack)
+                (stack.is_leggings() || matches!(equippable_slot, Some(EquipmentSlot::Legs(_))))
+                    && self.inventory.is_valid_slot_for(self.index, stack)
             }
             EquipmentSlot::Feet(_) => {
-                stack.is_boots() && self.inventory.is_valid_slot_for(self.index, stack)
+                (stack.is_boots() || matches!(equippable_slot, Some(EquipmentSlot::Feet(_))))
+                    && self.inventory.is_valid_slot_for(self.index, stack)
             }
             EquipmentSlot::Saddle(_) => {
                 stack

@@ -163,10 +163,23 @@ fn is_valid_face(
         || (movement_necessary(block, state) && !not_supportive(block, state, side))
 }
 
-/// `C:SuperGlueEntity.isSideSticky` for the blocks Pumpkin runs: slime and
-/// honey hold whatever is glued against them.
+/// `C:SuperGlueEntity.isSideSticky` for the blocks Pumpkin runs.
 fn is_sticky(block: &pumpkin_data::Block) -> bool {
-    *block == pumpkin_data::Block::SLIME_BLOCK || *block == pumpkin_data::Block::HONEY_BLOCK
+    *block == pumpkin_data::Block::SLIME_BLOCK
+        || *block == pumpkin_data::Block::HONEY_BLOCK
+        || *block == pumpkin_data::Block::STICKY_PISTON
+        || matches!(
+            block.name,
+            "create:sticker"
+                | "create:cart_assembler"
+                | "create:gantry_carriage"
+                | "create:mechanical_bearing"
+                | "create:windmill_bearing"
+                | "create:clockwork_bearing"
+                | "create:linear_chassis"
+                | "create:secondary_linear_chassis"
+                | "create:radial_chassis"
+        )
 }
 
 /// `C:SuperGlueSelectionHelper.collectGlueFromInventory`: takes `required`
@@ -181,11 +194,16 @@ fn take_glue(player: &Player, mut required: i32) -> bool {
         return false;
     };
     let inventory = player.inventory();
+    let selected = usize::from(inventory.get_selected_slot());
     let mut slots: Vec<usize> = Vec::with_capacity(37);
-    slots.push(usize::from(inventory.get_selected_slot()));
-    slots.extend(0..36);
+    slots.push(selected);
+    for slot in 0..36 {
+        if slot != selected {
+            slots.push(slot);
+        }
+    }
     for slot in slots {
-        let stack = inventory.get_slot(slot);
+        let mut stack = inventory.get_slot(slot);
         if stack.is_empty() || stack.item != glue {
             continue;
         }
@@ -195,8 +213,18 @@ fn take_glue(player: &Player, mut required: i32) -> bool {
         if charges <= 0 {
             continue;
         }
-        player.damage_item_in_inventory_slot(slot, charges, &EquipmentSlot::MAIN_HAND);
-        required -= charges;
+        let consume = charges.min(required);
+        if slot == selected {
+            player.damage_item_in_inventory_slot(slot, consume, &EquipmentSlot::MAIN_HAND);
+        } else {
+            let result = player.damage_item_stack(&mut stack, consume);
+            if result != pumpkin_data::item_stack::DamageResult::Untouched {
+                inventory.set_slot(slot, stack.clone());
+                player.try_send_slot_set_packet(slot, &stack);
+                player.sync_inventory_to_client();
+            }
+        }
+        required -= consume;
         if required <= 0 {
             return true;
         }

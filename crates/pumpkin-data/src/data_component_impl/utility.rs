@@ -140,7 +140,7 @@ impl CookingFuelImpl {
         };
 
         let factor = if is_fast_cooking { 2 } else { 1 };
-        (base_ticks / factor) as u16
+        (base_ticks / factor).min(u32::from(u16::MAX)) as u16
     }
 
     #[must_use]

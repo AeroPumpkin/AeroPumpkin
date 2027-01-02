@@ -1,0 +1,108 @@
+# Create 6.0.10 Non-Block Items Parity Audit (AeroPumpkin vs Create 6.0.10 Java)
+
+Full line-by-line comparison of every non-block Create 6.0.10 item (`com.simibubi.create.AllItems` + `AllFluids` buckets) in AeroPumpkin (`crates/pumpkin-core/src/`, `crates/pumpkin-inventory/src/`, `crates/pumpkin-data/src/`, `tools/pumpkin-registry-dump/`) against Create 6.0.10 Java sources for Minecraft 1.21.1.
+
+*(Purely static crafting ingredients such as ingots, nuggets, sheets, crushed ores, flour, dough, rose quartz, etc. are omitted unless they have fuel/food/special item behavior.)*
+
+Legend:
+- **MISSING**: Item exists in the registry profile but has no server-side behavior / registration at all.
+- **BROKEN**: Core functionality fails, corrupts the world/items, or exposes an item-duplication/security exploit.
+- **MAJOR GAP**: Primary behavior partially works, but key vanilla Create features or interactions are missing/wrong.
+- **MINOR GAP**: Functional parity mostly holds; sounds, durability/enchant details, or edge cases differ.
+- **OK**: Verified against Create 6.0.10 Java.
+
+---
+
+## Cross-Cutting Systemic Item Bugs
+
+1. **Systemic I1 — No modded armor or wearables can be equipped in Survival (and all give 0 armor/toughness/knockback resistance)**
+   - `tools/pumpkin-registry-dump/mod/src/main/java/dev/pumpkinmc/registrydump/PumpkinRegistryDump.java:323-417` and `crates/pumpkin-core/src/mods/profile.rs:1821-1960` never extract or attach `EquippableImpl` or `AttributeModifiersImpl` for modded items.
+   - Right-click equip in air (`use_item.rs:116-143`), shift-click equip (`player_screen_handler.rs:158-190`), and dispenser equip (`dispenser.rs:1152-1165`) all fail without `EquippableImpl`.
+   - Manual drag into `ArmorSlot` (`crates/pumpkin-inventory/src/slot.rs:333-348`) **also fails** because `is_helmet()`/`is_chestplate()`/`is_leggings()`/`is_boots()` call `Taggable::has_tag`, which only checks static vanilla tags and ignores `mods::item_tags`.
+   - Affects: `copper_backtank`, `netherite_backtank`, `copper_diving_helmet`, `netherite_diving_helmet`, `copper_diving_boots`, `netherite_diving_boots`, `goggles`, `cardboard_helmet`, `cardboard_chestplate`, `cardboard_leggings`, `cardboard_boots`.
+2. **Systemic I2 — No modded furnace fuels work anywhere**
+   - `PumpkinRegistryDump.java:323-417` and `profile.rs:1821-1960` never extract NeoForge burn times / `furnace_fuels` datamap into `CookingFuelImpl`.
+   - Both vanilla Furnaces/Smokers/Blast Furnaces (`furnace_like_block_entity.rs:394-396`, `furnace_like_slot.rs:78`) and Create's Blaze Burner normal-fuel check (`burner.rs:321-329`) rely on `CookingFuelImpl`.
+   - Affects: `blaze_cake` (6400t), `creative_blaze_cake` (`i32::MAX`), `cardboard` (1000t), `cardboard_sword` (1000t), and all 4 `cardboard_*` armor pieces (1000t).
+3. **Systemic I3 — `GhostSlot` item duplication & item deletion exploit**
+   - `GhostSlot` (`logistics/redstone_requester.rs:358-392`) returns `can_insert = true` and inherits `can_take_items = true`, and `ScreenHandler`s using it (`LinkedControllerScreenHandler`, `RequesterScreenHandler`, `SetItemScreenHandler`) do not override `on_slot_click` with Create's non-consuming `GhostItemMenu` semantics.
+   - Sending `create:submit_ghost_item` with any fabricated stack and then clicking the ghost slot extracts a **real** copy of that item; normal players clicking real items into ghost slots lose them on menu close.
+4. **Systemic I4 — Wrong Backtank air cost (`1` instead of `4`) & bypassed Unbreaking**
+   - `equipment.rs:1216` (Extendo Grip) and `potato_cannon.rs:1078` (Potato Cannon) call `consume_backtank_air(player, 1)` instead of `max(900 / 200, 1) = 4` (`BacktankUtil.java:124`).
+   - `SandPaperItem`, `PotatoCannonItem`, and `ExtendoGripItem` call `stack.damage_item(1)` directly instead of `player.damage_item_stack`, bypassing Unbreaking and item-break status/sound.
+
+---
+
+## 1. Tools, Gadgets & World-Editing Items
+
+| Item(s) | Rust File(s) | Verdict | Key Findings |
+|---|---|---|---|
+| **`create:super_glue`** | `mods/create/super_glue.rs`, `mods/glue.rs` | **BROKEN** | **CRITICAL:** `take_glue` (`super_glue.rs:193-199`) damages by full remaining durability (`charges = max - damage`) instead of `charges.min(required)`, destroying the entire glue tube on first use! Also spoofs `MAIN_HAND` equipment broadcast for inventory slots, missing offhand auto-glue (`SuperGlueHandler`), missing right-click block-use suppression (`SuperGlueItem.java:27-38`), and incomplete `is_sticky` (only slime/honey). |
+| **`create:wrench`** | `mods/create/wrench.rs` | **MAJOR GAP** | Missing instant-kill on minecarts (`WrenchItem.java:74-86`); missing `#create:wrench_pickup` for vanilla rails/pistons/hoppers/redstone/bells (`WrenchItem.java:43-69`); offhand sneak-wrench hardcodes `MAIN_HAND` (`wrench.rs:78`); horizontal-facing side-wrench fails instead of keeping original state (`wrench.rs:286`); `is_wrench` only matches `"create:wrench"` instead of `#c:tools/wrench`; sneak-break omits BE loot context & XP drops. |
+| **`create:potato_cannon`** | `mods/create/potato_cannon.rs` | **MAJOR GAP** | Inflicts `DamageType::THROWN` instead of registered `create:potato_cannon` (`potato_cannon.rs:808`); server ammo table disagrees with Create 6.0.10 & synced registry on 11+ foods (knockback/damage/reload/effects; adds nonexistent `sweet_roll`); missing block-hit actions (planting potatoes/carrots, placing melons/pumpkins); missing `create:potato_recovery`, `Flame`, `Looting`, Unbreaking; wrong Backtank air cost (`1` vs `4`); missing sticky-entity attachment, rapid-fire i-frame override, Enderman/Wither immunity, projectile-vs-projectile hits, safe `ChorusTeleport` (radius 8 vs 20), and `create:potato_hit` sound. |
+| **`create:wand_of_symmetry`** | `mods/create/symmetry.rs` | **MAJOR GAP** | Mirrored survival breaks consume 0 tool durability (`symmetry.rs:441-485`) and drop loot at remote `mpos` instead of player's `pos`; `on_block_placed` (`symmetry.rs:390`) skips `may_build()`, `isUnobstructed`, `update_from_neighbor_shapes`, and block-place events; only applies first enabled wand in hotbar; allows offhand mirror placement (Java: `MAIN_HAND` only); configure packet lacks world-bounds checks on coords; missing Cart Assembler rail+block dual-consumption. |
+| **`create:handheld_worldshaper`** | `mods/create/worldshaper.rs` | **MAJOR GAP** | No `may_build()` / gamemode / unbreakable-block (`hardness < 0`) guard (`worldshaper.rs:444,924`); `Surface` brush expands in 3D instead of 2D plane perpendicular to `targetFace` (`worldshaper.rs:416`); `try_select` (`worldshaper.rs:804`) doesn't filter double-blocks/beds/attached/unsafe BEs, doesn't normalize stairs/waterlogged/age/leaves, and strips safe BE NBT instead of preserving it; wrong sounds (`EntityExperienceOrbPickup` instead of `create:confirm` / `create:deny`). |
+| **`create:extendo_grip`** | `mods/create/equipment.rs:1176-1311`, `entity/player.rs` | **MAJOR GAP** | Wrong Backtank air cost (`1` vs `4`) & Unbreaking bypassed; attack knockback halved (`+1.0` vs `+2.0F` in `player.rs:1114`); `handle_extendo_interact` (`equipment.rs:1293`) discards specific hit `point` for non-logistics entities (breaks long-range armor stands/etc.) and skips line-of-sight `-3.0` reach penalty; no `ItemBehaviour` / `doesSneakBypassUse`; relies on client-side reach attribute modifier. |
+| **`create:schematic`, `create:schematic_and_quill`, `create:empty_schematic`** | `mods/create/schematics.rs` | **MAJOR GAP** | **CRITICAL:** `handle_place_schematic` (`schematics.rs:583`) places unrotated/unmirrored blockstates, and `transform_pos` (`schematics.rs:235`) mismatches `StructureTemplate.transform`; `handle_instant_schematic`/`handle_sync_schematic` (`479,535`) never sync hotbar slot to client; no `ItemBehaviour` registered; no BE NBT or entity/`SuperGlueEntity` capture/placement; `handle_instant_schematic` lacks distance validation (can read arbitrary world coords); `ACTIVE_UPLOADS` has no idle timeout/disconnect cleanup. |
+| **`create:sand_paper`, `create:red_sand_paper`** | `mods/create/equipment.rs:1395-1629` | **MINOR GAP** | Bypasses Unbreaking & break status/sound (`equipment.rs:1573,1621`); plays `BlockGrindstoneUse`/axe sounds instead of `create:sanding_short`/`create:sanding_long`; ignores recipe output chance, multi-output, and crafting remainder; hardcodes 4.5-block raycast instead of `block_interaction_range()`. Core offhand/ground polishing & copper scraping work. |
+| **`create:cardboard_sword`** | `mods/create/equipment.rs:1314-1391`, `entity/player.rs:952` | **MINOR GAP** | Plays vanilla knockback sound instead of `create:cardboard_sword` (`equipment.rs:1383`); missing left-click-block bonk sound; applies Slowness X to ALL mobs instead of passive/misc only (`equipment.rs:1371`); missing `stopRiding()` dismount, `ATTACK_KNOCKBACK` attribute, attack-strength sprint check, attacker `0.6x` damping, Knockback-only enchant restriction, and 1000t burn time (I2). Core 0-damage/arthropod damage & `KnockbackPacket` work. |
+| **`create:tree_fertilizer`** | *(none)* | **MISSING** | Completely unimplemented (`TreeFertilizerItem.java`: instant 1x1 & 2x2 sapling growth on any block via `TreesDreamWorld`). |
+| **`create:crafting_blueprint`** | *(none)* | **MISSING** | Completely unimplemented (`BlueprintItem`, `BlueprintEntity`, `BlueprintMenu`, `BlueprintAssignCompleteRecipePacket`). |
+
+---
+
+## 2. Armor, Wearables, Consumables, Fuels, Buckets & Special Materials
+
+| Item(s) | Rust File(s) | Verdict | Key Findings |
+|---|---|---|---|
+| **`create:copper_backtank`, `create:netherite_backtank` (+ `*_placeable`)** | `mods/create/equipment.rs:945-1173,1636-1779` | **BROKEN** *(equip)* / **MAJOR GAP** | Cannot be equipped in Survival via inventory/right-click/dispenser and provides 0 defense (I1; only block quick-equip works); placing/breaking/quick-equipping wipes ALL enchantments (including `create:capacity` -> stays capped at 900 air), custom names, and trims (`equipment.rs:1091-1099`); no client sync when charging finishes; wrong tool air cost (`1` vs `4`); missing 10%/empty air warnings & sounds; `read_air` doesn't clamp to `maxAir`; `consume_backtank_air` ignores `#create:pressurized_air_sources` tag & other slots; doesn't block Mending/Unbreaking. |
+| **`create:copper_diving_helmet`, `create:netherite_diving_helmet`** | `mods/create/equipment.rs:1107-1173` | **BROKEN** *(equip)* / **MAJOR GAP** | Cannot be equipped in Survival & 0 defense (I1); Netherite lava diving grants `FIRE_RESISTANCE` with only helmet+backtank instead of requiring full 4-piece fire-resistant armor + `CreateFireImmune` (`NetheriteDivingHandler.java:21-87`); drains air while surfacing (`current_air < 300`) and in Creative lava; refilling `air_supply` never calls `send_air_supply`; missing inherent Aqua Affinity I; takes fire/lava durability damage (`living.rs:2856` TODO). |
+| **`create:goggles`** | `kinetics/machines/burner.rs`, `kinetics/arm.rs`, `logistics/frogport.rs` | **BROKEN** *(equip)* / **MAJOR GAP** | Dressing Blaze Burners, Mechanical Arms, and Frogports works. **Cannot be worn in Head slot at all** (not registered, not in `#minecraft:head_armor`, no `EquippableImpl` -> drag, shift-click, right-click, and dispenser equip all fail). |
+| **`create:copper_diving_boots`, `create:netherite_diving_boots`** | *(none)* | **MISSING** | Cannot be equipped in Survival & 0 defense (I1); missing underwater sinking/seafloor walk/jump/lava physics (`DivingBootsItem.java`), missing belt transport immunity (`belt.rs:2472`), missing full-set Netherite lava diving check. |
+| **`create:cardboard_helmet`, `cardboard_chestplate`, `cardboard_leggings`, `cardboard_boots`** | *(none)* | **MISSING** | Cannot be equipped in Survival & 0 defense (I1); entire `CardboardArmorHandler.java` missing (full-set crouch box stealth hitbox, `0.0` mob visibility, periodic mob target/anger clearing); missing 1000t burn time (I2). |
+| **`create:builders_tea`** | `mods/profile.rs:1861-1938`, `entity/living.rs:4068-4149` | **MAJOR GAP** | Nutrition, Haste I (3 min), stack size 16, Spout filling, and Crafter remainder work. **Does NOT return `minecraft:glass_bottle` on drink** (`living.rs:4068-4140` never calls `apply_use_remainder` and dump has no `convertsTo`); drink duration is `32` ticks instead of `42` ticks (`BuildersTeaItem.java:30`), desyncing client drink animation. |
+| **`create:honey_bucket`, `create:chocolate_bucket`** | `mods/create/fluids/processing.rs:899-957`, `item/items/bucket.rs`, `fluids/tank.rs` | **MAJOR GAP** | Placing fluid, Basin/Drain/Spout/Tank interaction, and crafting remainder (`minecraft:bucket`) work. **Empty bucket cannot scoop honey/chocolate source blocks from the world** (`bucket.rs:205-242` vanilla-only); no `normal_use` raycast or `PlayerBucketEmptyEvent`; Dispensers cannot dispense or scoop them (`dispenser.rs:352`); `tank.rs:1354,1367` overwrites full bucket stacks instead of decrementing 1. |
+| **`create:blaze_cake`, `create:creative_blaze_cake`, `create:cardboard`** (fuels) | `kinetics/machines/burner.rs:321-352`, `furnace_like_block_entity.rs:394` | **MAJOR GAP** | Blaze Burner superheating (`blaze_cake` 3200t, `creative_blaze_cake` creative toggle) works. **All vanilla furnaces reject all Create fuels**, and Blaze Burner rejects `create:cardboard` & cardboard gear (I2); `furnace_like_block_entity.rs:410` also narrows burn ticks to `u16` (truncates `creative_blaze_cake`'s `i32::MAX`). |
+| **`create:experience_nugget`** | *(none)* | **MISSING** | Completely unimplemented (`ExperienceNuggetItem.java`: right-click consumes stack or 1 if sneaking, spawns 3 XP/item in up to 5 orbs with velocity + amethyst break sound). |
+| **`create:chromatic_compound`, `create:shadow_steel`, `create:refined_radiance`** | *(none)* | **MISSING** | Completely unimplemented (`NoGravMagicalDohickyItem`/`ChromaticCompoundItem`: zero-gravity float, void -> Shadow Steel, beacon/light absorption -> Refined Radiance, `create:chromatic_compound_collecting_light` component). |
+| **`create:incomplete_precision_mechanism`, `create:unprocessed_obsidian_sheet`, `create:incomplete_track`** | *(none)* | **MISSING** | `create:sequenced_assembly` component codec not registered; `SequencedAssemblyRecipe` progression unimplemented. |
+| **`create:bar_of_chocolate`, `create:sweet_roll`, `create:chocolate_glazed_berries`, `create:honeyed_apple`** | `mods/profile.rs:1862-1927`, `entity/living.rs:4035-4149` | **OK** | Food nutrition, saturation, eat duration, sounds, and consumption work via profile dump. *(Tiny note: `living.rs:4076` double-prefixes modded advancement item IDs as `"minecraft:create:..."`.)* |
+| **`create:crafter_slot_cover`** | `kinetics/machines/crafter.rs:46,2014-2069` | **OK** | Apply, empty-hand remove, survival consume/return, and break drop match Create 6.0.10. |
+
+---
+
+## 3. Logistics, Contraption, Kinetic & Train Items
+
+| Item(s) | Rust File(s) | Verdict | Key Findings |
+|---|---|---|---|
+| **`create:linked_controller`** | `mods/create/redstone_link.rs:1330-1725` | **BROKEN** | **CRITICAL EXPLOIT (I3):** `LinkedControllerScreenHandler` (`redstone_link.rs:1376-1383`) uses clickable `GhostSlot`s — clients can send `submit_ghost_item` with any fabricated stack and click it out as a real item, while normal players lose real items placed into slots! Also: edited hotbar slot isn't locked (moving it drops changes on close); `handle_linked_controller_bind` (`1679-1708`) has no reach check, no offhand support, and doesn't call `sync_hand_slot`; sneak-clicking an empty Lectern mounts instead of opening menu (`1544`); missing `may_build()` checks & 2-tick cooldown. |
+| **`create:belt_connector`** | `mods/create/kinetics/belt.rs:3348-3625` | **BROKEN** | **CRITICAL WORLD-CORRUPTION BUG:** `belt.rs:3542-3550` hardcodes positive direction when `diff.x == diff.z` (all vertical belts), so connecting top shaft -> bottom shaft flips facing upward and destroys/places **1001 belt blocks straight into the sky**! Also `is_shaft` (`belt.rs:158-165`) matches encased shafts (and girder-encased shafts misread axis); omits `WOOL_PLACE` sound, waterlogging on placement (`belt.rs:3582`), and `isLoaded` checks. |
+| **`create:schedule`** | `mods/create/trains/train.rs:2488-2503`, `trains/mod.rs:48-51` | **BROKEN** | Not registered in `ItemRegistry` (right-click in hand does nothing); no `ScheduleMenu`; `handle_configure_schedule` (`train.rs:2488`) discards the entire payload and writes `{ Cyclic: true }`; no `handScheduleTo` conductor interaction, station `_drop_schedule`, or `ScheduleRuntime`. |
+| **`create:filter`, `create:attribute_filter`, `create:package_filter`** | `mods/create/logistics/filter.rs` | **MAJOR GAP** *(attribute & package: **MISSING**)* | None of the 3 items has an `ItemBehaviour` (cannot open filter GUI from hand); missing `FilterMenu`/`AttributeFilterMenu`/`PackageFilterMenu` and `FilterScreenPacket` (`create:configure_filter`); `create:attribute_filter` components & all 28 `AllItemAttributeTypes` missing; `create:package_filter` address matching missing in `test_filter_stack` (`filter.rs:439`); `create:filter` `test_direct` (`467`) lacks package style/order-data special-casing and fluid filtering. |
+| **`create:cardboard_package_*` & `create:rare_*_package`** (14 styles) | `mods/create/logistics/package.rs`, `package_entity.rs` | **MAJOR GAP** | All 14 styles, 4 components, glob matching, opening in hand, dropping to `PackageEntity`, water-dissolve, and frogport/packager handling work. **World `PackageEntity` is ignored by Chutes, Depots, Funnels, Belts, and Weighted Ejectors** (`chute.rs:832`, `depot.rs:711`, `funnel.rs:1154`, `ejector.rs:994`, `belt.rs:1488`); dead `insertion_delay` / missing `centerPackage`; offhand open/place/throw hardcodes `Hand::Right`; missing Spawn Egg entity spawning on unpack/break; fire instant-pops instead of 5 HP burn & ignores `FIRE_RESISTANT`; void damage drops loot; missing `may_build()` hurt check; `package::containing` doesn't merge identical stacks. |
+| **`create:empty_blaze_burner`** | `kinetics/machines/burner.rs:741-821` | **MINOR GAP** | Placing empty burner, entity capture, and spawner capture work. Plays `EntityGenericEat` instead of `BLAZE_HURT` + `FIRE_EXTINGUISH` (`burner.rs:796`); spawner capture only checks single `entity_type` instead of iterating `spawnPotentials` (`766`); missing `is_removed()` double-capture guard in `use_on_entity` (`781`). |
+| **`create:vertical_gearbox`** | *(none)* | **MISSING** | Not in `OTHER_NAME_BLOCK_ITEMS` or `ItemRegistry`; cannot be placed; `GearboxBlock` always places `axis=y` and never drops `create:vertical_gearbox` when broken vertically. |
+| **`create:shopping_list`** | *(none)* | **MISSING** | No `ItemBehaviour`, no `create:shopping_list`/`create:shopping_list_address` components, no discard/shop-click/Stock Keeper checkout. |
+| **`create:minecart_coupling`** | *(none)* | **MISSING** | Completely unimplemented (`MinecartCouplingItem`, `CouplingCreationPacket`, `CouplingHandler`, `CouplingPhysics`, wrench decouple). |
+| **`create:minecart_contraption`, `create:furnace_minecart_contraption`, `create:chest_minecart_contraption`** | *(none)* | **MISSING** | Completely unimplemented (`MinecartContraptionItem`, `create:minecart_contraption_data` codec, rail/dispenser placement, wrench pickup of assembled minecart contraptions). |
+
+---
+
+## Recommended Priority Fix Order (Items)
+
+1. **P0 — Security, World-Corruption & Instant-Break Fixes:**
+   - Fix `GhostSlot` / `GhostItemMenu` click handling (`redstone_requester.rs`, `redstone_link.rs`, `factory_panel.rs`) to close the arbitrary item duplication & item loss exploit (I3), plus add reach check & hotbar slot locking to `LinkedController`.
+   - Fix `BeltConnectorItem` downward vertical belt direction bug (`belt.rs:3542-3550`) that builds 1001 belts into the sky, and restrict `is_shaft` to bare `create:shaft`.
+   - Fix `SuperGlueItem::take_glue` (`super_glue.rs:193-199`) using `charges.min(required)` so glue stops breaking in 1 use.
+2. **P0 — Systemic Survival Equipping & Fuels (I1 + I2):**
+   - Make `ArmorSlot::can_insert` check `is_tagged_with` (including modded tags) and attach `EquippableImpl` + `AttributeModifiersImpl` + `CookingFuelImpl` for modded armor, goggles, and fuels in `profile.rs` / `PumpkinRegistryDump`.
+3. **P1 — Core Everyday Create Items:**
+   - Implement `FilterItem` / `AttributeFilterItem` / `PackageFilterItem` `ItemBehaviour`, filter menus, `FilterScreenPacket`, and `PackageFilter` matching.
+   - Add `PackageEntity` intake (`centerPackage`) to Chute, Depot, Funnel, Belt, and Weighted Ejector + fix offhand & fire/hurt handling.
+   - Register `create:vertical_gearbox`, `create:experience_nugget`, and `create:tree_fertilizer`.
+   - Fix `Backtank` NBT/enchant preservation + `4` air tool cost + `DivingHelmet` bubble sync & full-set Netherite check + `BuildersTea` glass bottle return & 42-tick duration + empty-bucket scooping of honey/chocolate.
+   - Fix `WrenchItem` minecart instant-kill & `#create:wrench_pickup`; fix `Schematic` rotation/mirror & client slot sync.
+4. **P2 — Advanced / Feature Items:**
+   - `PotatoCannon` ammo table parity, `create:potato_cannon` damage type, block-hit planting, `potato_recovery`, Flame/Looting.
+   - `SymmetryWand` durability/drops/validation & `Worldshaper` 2D surface brush + selection safety/NBT.
+   - `MinecartContraptionItem`, `MinecartCouplingItem`, `BlueprintItem`, `CardboardArmorHandler`, `DivingBootsItem`, `ScheduleItem` + `ScheduleMenu`, `ShoppingListItem`, `SequencedAssemblyItem`, and `ChromaticCompound`/`ShadowSteel`/`RefinedRadiance`.

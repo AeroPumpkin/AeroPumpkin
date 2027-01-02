@@ -710,7 +710,12 @@ impl LivingEntity {
         }
     }
 
-    pub(crate) fn on_item_pickup(&self, _item: &crate::entity::item::ItemEntity, _stack: &ItemStack) {}
+    pub(crate) fn on_item_pickup(
+        &self,
+        _item: &crate::entity::item::ItemEntity,
+        _stack: &ItemStack,
+    ) {
+    }
 
     /// Picks up from an `ItemEntity` via `take`, firing `EntityPickupItemEvent` and removing
     /// the entity if emptied.
@@ -1884,13 +1889,9 @@ impl LivingEntity {
         if !self.discard_friction.load(Relaxed) {
             velo.x *= friction;
             velo.z *= friction;
-            velo.y *= caller.get_y_velocity_drag().unwrap_or_else(|| {
-                if caller.is_flutterer() {
-                    0.91
-                } else {
-                    0.98
-                }
-            });
+            velo.y *= caller
+                .get_y_velocity_drag()
+                .unwrap_or_else(|| if caller.is_flutterer() { 0.91 } else { 0.98 });
         }
 
         self.entity.velocity.store(velo);
@@ -2895,10 +2896,8 @@ impl LivingEntity {
                             );
                         }
                         let world = self.entity.world.load();
-                        world.send_entity_status(
-                            &self.entity,
-                            super::equipment_break_status(&slot),
-                        );
+                        world
+                            .send_entity_status(&self.entity, super::equipment_break_status(&slot));
                     }
                     equipment_updates.push((slot.clone(), stack.clone()));
                 }
@@ -3000,12 +2999,9 @@ impl LivingEntity {
                 let next_air = if let Some(mob) = caller.get_mob() {
                     mob.mob_decrease_air_supply(current)
                 } else {
-                    let oxygen_bonus =
-                        self.get_attribute_value(&Attributes::GENERIC_OXYGEN_BONUS);
+                    let oxygen_bonus = self.get_attribute_value(&Attributes::GENERIC_OXYGEN_BONUS);
                     let mut random = caller.get_random();
-                    if oxygen_bonus <= 0.0
-                        || random.random::<f64>() < 1.0 / (oxygen_bonus + 1.0)
-                    {
+                    if oxygen_bonus <= 0.0 || random.random::<f64>() < 1.0 / (oxygen_bonus + 1.0) {
                         current.wrapping_sub(1)
                     } else {
                         current
@@ -3729,9 +3725,7 @@ impl LivingEntity {
         damage_type: &DamageType,
         position: Option<Vector3<f64>>,
     ) -> bool {
-        if !self.is_blocking()
-            || damage_type.has_tag(&tag::DamageType::MINECRAFT_BYPASSES_SHIELD)
-        {
+        if !self.is_blocking() || damage_type.has_tag(&tag::DamageType::MINECRAFT_BYPASSES_SHIELD) {
             return false;
         }
         let Some(pos) = position else {
@@ -4071,11 +4065,36 @@ impl EntityBase for LivingEntity {
                             .is_some();
                         self.consume_food_and_effects(caller, item);
 
+                        let adv_item_id = if item.item.registry_key.contains(':') {
+                            item.item.registry_key.to_string()
+                        } else {
+                            format!("minecraft:{}", item.item.registry_key)
+                        };
                         player.trigger_advancement(
                             crate::entity::player::advancement::trigger::AdvancementTrigger::ConsumeItem {
-                                item_id: format!("minecraft:{}", item.item.registry_key),
+                                item_id: adv_item_id,
                             },
                         );
+
+                        let is_creative = player.gamemode.load() == GameMode::Creative;
+                        let consume_stack = |stack: ItemStack| -> ItemStack {
+                            if is_potion {
+                                let mut s = stack;
+                                if !is_creative {
+                                    s.decrement(1);
+                                    if s.is_empty() {
+                                        s = ItemStack::new(1, &Item::GLASS_BOTTLE);
+                                    }
+                                }
+                                s
+                            } else {
+                                Self::apply_use_remainder(item, stack, is_creative, |extra| {
+                                    pumpkin_inventory::screen_handler::offer_or_drop_stack(
+                                        player, extra,
+                                    );
+                                })
+                            }
+                        };
 
                         // Prefer modifying the exact stack that matches the consumed item:
                         // 1) selected hotbar (held_item)
@@ -4084,58 +4103,29 @@ impl EntityBase for LivingEntity {
                         let mut handled = false;
 
                         // Check main hand (hotbar selected)
-                        let mut held = player.inventory.held_item();
+                        let held = player.inventory.held_item();
                         if held.are_items_and_components_equal(item) {
-                            if is_potion {
-                                if player.gamemode.load() != GameMode::Creative {
-                                    held.decrement(1);
-                                    if held.is_empty() {
-                                        held = ItemStack::new(1, &Item::GLASS_BOTTLE);
-                                    }
-                                }
-                            } else {
-                                held.decrement_unless_creative(player.gamemode.load(), 1);
-                            }
-                            player.inventory.set_held_item(held);
+                            player.inventory.set_held_item(consume_stack(held));
                             handled = true;
                         }
 
                         if !handled {
                             // Check off-hand
-                            let mut off_hand = player.inventory.off_hand_item();
+                            let off_hand = player.inventory.off_hand_item();
                             if off_hand.are_items_and_components_equal(item) {
-                                if is_potion {
-                                    if player.gamemode.load() != GameMode::Creative {
-                                        off_hand.decrement(1);
-                                        if off_hand.is_empty() {
-                                            off_hand = ItemStack::new(1, &Item::GLASS_BOTTLE);
-                                        }
-                                    }
-                                } else {
-                                    off_hand.decrement_unless_creative(player.gamemode.load(), 1);
-                                }
-                                player.inventory.set_stack_in_hand(Hand::Left, off_hand);
+                                player
+                                    .inventory
+                                    .set_stack_in_hand(Hand::Left, consume_stack(off_hand));
                                 handled = true;
                             }
                         }
 
                         if !handled {
                             // Use stored active_hand (as a fallback)
-                            let mut item_stack = self.get_stack_in_hand(caller, active_hand);
-
-                            if is_potion {
-                                if player.gamemode.load() != GameMode::Creative {
-                                    item_stack.decrement(1);
-                                    if item_stack.is_empty() {
-                                        item_stack = ItemStack::new(1, &Item::GLASS_BOTTLE);
-                                    }
-                                }
-                            } else {
-                                item_stack.decrement_unless_creative(player.gamemode.load(), 1);
-                            }
+                            let item_stack = self.get_stack_in_hand(caller, active_hand);
                             player
                                 .inventory
-                                .set_stack_in_hand(active_hand, item_stack);
+                                .set_stack_in_hand(active_hand, consume_stack(item_stack));
                         }
 
                         if let Some(cooldown) = item.get_use_cooldown() {

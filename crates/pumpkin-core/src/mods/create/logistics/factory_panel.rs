@@ -33,6 +33,7 @@ use pumpkin_nbt::tag::NbtTag;
 use pumpkin_protocol::codec::item_stack_seralizer::ItemStackSerializer;
 use pumpkin_protocol::codec::var_int::VarInt;
 use pumpkin_protocol::java::client::play::{CBlockUpdate, CCustomPayload};
+use pumpkin_protocol::java::server::play::SlotActionType;
 use pumpkin_protocol::ser::NetworkWriteExt;
 use pumpkin_util::math::position::BlockPos;
 use pumpkin_util::math::vector3::Vector3;
@@ -45,7 +46,7 @@ use super::filter;
 use super::inventory::{self, ItemHandler, SlotBuffer};
 use super::package::{self, BigItemStack};
 use super::packager::{self, PackagerBlockEntity};
-use super::redstone_requester::GhostSlot;
+use super::redstone_requester::{GhostSlot, handle_ghost_slot_click};
 use super::stock_link::{self, RequestPromiseQueue, RequestType};
 use crate::block::entities::BlockEntity;
 use crate::block::registry::BlockActionResult;
@@ -1210,6 +1211,28 @@ impl ScreenHandler for SetItemScreenHandler {
 
     fn quick_move(&mut self, _player: &dyn InventoryPlayer, _slot_index: i32) -> ItemStack {
         ItemStack::EMPTY.clone()
+    }
+
+    fn on_slot_click(
+        &mut self,
+        slot_index: i32,
+        button: i32,
+        action_type: SlotActionType,
+        player: &dyn InventoryPlayer,
+    ) {
+        let ghost = Arc::clone(&self.ghost);
+        let _ = handle_ghost_slot_click(
+            self,
+            &ghost,
+            36,
+            1,
+            None,
+            slot_index,
+            button,
+            action_type,
+            player,
+            |stack| !filter::is_filter_item(stack),
+        );
     }
 
     /// `FactoryPanelSetItemMenu.saveData`: persist ghost slot filter on menu close.
