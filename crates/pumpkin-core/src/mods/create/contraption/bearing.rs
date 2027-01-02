@@ -383,6 +383,9 @@ impl MechanicalBearingBlockEntity {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = -1.0;
         if let Some(entity) = contraption {
+            if self.windmill {
+                entity.set_angle(0.0);
+            }
             entity.disassemble(world);
             play_named_sound(
                 world,

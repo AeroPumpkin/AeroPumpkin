@@ -389,6 +389,15 @@ impl StationBlockEntity {
     }
 
     #[must_use]
+    pub fn target_direction(&self) -> bool {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .targeting
+            .target_direction
+    }
+
+    #[must_use]
     pub fn is_train_present(&self) -> bool {
         self.state
             .lock()
@@ -661,12 +670,16 @@ impl BlockEntity for StationBlockEntity {
                 s.imminent_train = present;
                 s.train_present = now_present;
                 s.train_can_disassemble = now_present;
+                s.train_has_schedule = present.is_some_and(train::train_has_schedule);
                 true
             } else {
                 false
             }
         };
         if changed {
+            if present.is_some() {
+                self.run_mail_transfer(world);
+            }
             world.update_neighbors(&self.position, None);
             self.sync(world);
         }
@@ -747,6 +760,31 @@ pub fn try_track_assembly_click(
     if !is_item(held, "create:railway_casing") {
         return false;
     }
+    // `StationBlock.trackClicked`: only place/cycle bogeys while an assembling
+    // station exists within range on the track network.
+    let has_assembling_station = {
+        let mgr = graph::railways()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        mgr.graphs.values().any(|g| {
+            g.points.values().any(|pt| match &pt.data {
+                EdgePointData::Station {
+                    assembling: true,
+                    be_pos,
+                    ..
+                } => {
+                    be_pos
+                        .to_centered_f64()
+                        .squared_distance_to_vec(&track_pos.to_centered_f64())
+                        <= 128.0 * 128.0
+                }
+                _ => false,
+            })
+        })
+    };
+    if !has_assembling_station {
+        return false;
+    }
     let state = world.get_block_state_id(&track_pos);
     let shape = mods::state_prop(state, "shape").unwrap_or("none");
     let axis = match shape {
@@ -802,7 +840,7 @@ pub fn handle_configure_station(player: &Player, mut data: &[u8]) {
     let Ok(pos) = data.get_i64_be().map(BlockPos::from_i64) else {
         return;
     };
-    let Ok(_drop_schedule) = data.get_bool() else {
+    let Ok(drop_schedule) = data.get_bool() else {
         return;
     };
     let Ok(assembly_mode) = data.get_bool() else {
@@ -834,6 +872,16 @@ pub fn handle_configure_station(player: &Player, mut data: &[u8]) {
     }
     let world = player.world();
     if let Some(be) = station_at(&world, &pos) {
+        if drop_schedule {
+            let tid = be
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .imminent_train;
+            if let Some(tid) = tid {
+                train::drop_train_schedule(&world, tid, pos);
+            }
+        }
         be.apply_edit(
             &world,
             player,
@@ -1130,17 +1178,25 @@ impl BlockEntity for SignalBlockEntity {
 
     fn tick(&self, world: &Arc<World>) {
         self.ensure_registered(world);
+        let (target_track, pid) = {
+            let s = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            (s.targeting.world_track_pos(self.position), s.targeting.id)
+        };
         let powered = flag(world.get_block_state_id(&self.position), "powered");
+        let occupied = train::any_train_within_radius(world, target_track, 16.0);
+        let next_state = if powered || occupied {
+            SignalState::Red
+        } else {
+            SignalState::Green
+        };
         let changed = {
             let mut s = self
                 .state
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let next_state = if powered {
-                SignalState::Red
-            } else {
-                SignalState::Green
-            };
             if s.power != powered || s.signal_state != next_state {
                 s.power = powered;
                 s.signal_state = next_state;
@@ -1150,6 +1206,21 @@ impl BlockEntity for SignalBlockEntity {
             }
         };
         if changed {
+            let mut mgr = graph::railways()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            for g in mgr.graphs.values_mut() {
+                if let Some(pt) = g.points.get_mut(&pid)
+                    && let EdgePointData::Signal {
+                        states, forced_red, ..
+                    } = &mut pt.data
+                {
+                    *states = [next_state, next_state];
+                    *forced_red = [powered, powered];
+                    break;
+                }
+            }
+            drop(mgr);
             world.update_neighbors(&self.position, None);
             self.sync(world);
         }
@@ -1383,7 +1454,7 @@ impl BlockEntity for TrackObserverBlockEntity {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .world_track_pos(self.position);
-        let active = train::any_train_near(world, target_track);
+        let active = train::any_train_near_filtered(world, target_track, &self.filtering);
         let (block, state) = world.get_block_and_state(&self.position);
         if block.name == TRACK_OBSERVER && flag(state.id, "powered") != active {
             let next = set_props(block, state.id, &[("powered", bool_str(active))]);

@@ -28,8 +28,8 @@ use crate::block::blocks::redstone::block_receives_redstone_power;
 use crate::block::entities::BlockEntity;
 use crate::block::registry::BlockActionResult;
 use crate::block::{
-    BlockBehaviour, BlockMetadata, GetEntityCollisionShapeArgs, OnNeighborUpdateArgs, PlacedArgs,
-    SetValueSettingsArgs, UseWithItemArgs,
+    BlockBehaviour, BlockMetadata, BrokenArgs, GetEntityCollisionShapeArgs, OnNeighborUpdateArgs,
+    PlacedArgs, SetValueSettingsArgs, UseWithItemArgs,
 };
 use crate::entity::EntityBase;
 use crate::entity::player::Player;
@@ -369,15 +369,15 @@ const fn direction_yaw(dir: BlockDirection) -> f32 {
     }
 }
 
-/// `CartAssemblerBlock.getHorizontalDirection`: facing along the rail axis
-/// (flipped when `backwards == true`).
+/// `CartAssemblerBlock.getHorizontalDirection`: `WEST` on `east_west` and
+/// `NORTH` on `north_south`, flipped when `backwards == true`.
 fn horizontal_direction(state: BlockStateId) -> BlockDirection {
     let backwards = flag(state, "backwards");
     match (mods::state_prop(state, "shape"), backwards) {
-        (Some("east_west"), false) => BlockDirection::East,
-        (Some("east_west"), true) => BlockDirection::West,
-        (_, false) => BlockDirection::South,
-        (_, true) => BlockDirection::North,
+        (Some("east_west"), false) => BlockDirection::West,
+        (Some("east_west"), true) => BlockDirection::East,
+        (_, false) => BlockDirection::North,
+        (_, true) => BlockDirection::South,
     }
 }
 
@@ -595,6 +595,20 @@ impl BlockBehaviour for CartAssemblerBlock {
         }
     }
 
+    fn broken(&self, args: BrokenArgs<'_>) {
+        if args.player.gamemode.load() == GameMode::Creative {
+            return;
+        }
+        let rail_type = mods::state_prop(args.state.id, "rail_type").unwrap_or("regular");
+        if let Some(rail_item) = item_for_rail_type(rail_type) {
+            args.world.drop_stack_at(
+                args.position.to_centered_f64(),
+                Vector3::default(),
+                ItemStack::new(1, rail_item),
+            );
+        }
+    }
+
     fn use_with_item(&self, args: UseWithItemArgs<'_>) -> BlockActionResult {
         let state = args.world.get_block_state_id(args.position);
         if wrench::is_wrench(args.item_stack) {
@@ -623,13 +637,24 @@ impl BlockBehaviour for CartAssemblerBlock {
                 }
                 return BlockActionResult::Success;
             }
-            // Non-sneak wrench toggles `backwards` or rotates `shape`.
-            let next_shape = if mods::state_prop(state, "shape") == Some("east_west") {
-                "north_south"
-            } else {
-                "east_west"
+            // Non-sneak wrench cycles clockwise through all 4 orientations (shape + backwards).
+            let shape = mods::state_prop(state, "shape").unwrap_or("north_south");
+            let backwards = flag(state, "backwards");
+            let next = match (shape, backwards) {
+                ("north_south" | "east_west", false) => {
+                    set_props(args.block, state, &[("backwards", "true")])
+                }
+                ("north_south", true) => set_props(
+                    args.block,
+                    state,
+                    &[("shape", "east_west"), ("backwards", "false")],
+                ),
+                _ => set_props(
+                    args.block,
+                    state,
+                    &[("shape", "north_south"), ("backwards", "false")],
+                ),
             };
-            let next = set_props(args.block, state, &[("shape", next_shape)]);
             args.world
                 .set_block_state(args.position, next, BlockFlags::NOTIFY_ALL);
             return BlockActionResult::Success;

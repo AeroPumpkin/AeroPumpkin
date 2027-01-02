@@ -14,8 +14,11 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 
+use pumpkin_data::block_rotation::Rotation;
 use pumpkin_data::damage::DamageType;
 use pumpkin_data::entity::EntityType;
+use pumpkin_data::item::Item;
+use pumpkin_data::item_stack::ItemStack;
 use pumpkin_data::{Block, BlockDirection, BlockId, BlockStateId, mods};
 use pumpkin_inventory::Inventory;
 use pumpkin_nbt::compound::NbtCompound;
@@ -29,6 +32,7 @@ use pumpkin_util::math::position::BlockPos;
 use pumpkin_util::math::vector3::Vector3;
 use pumpkin_util::text::TextComponent;
 use pumpkin_util::text::color::RGBColor;
+use pumpkin_util::version::JavaMinecraftVersion;
 use pumpkin_world::world::BlockFlags;
 use uuid::Uuid;
 
@@ -40,11 +44,13 @@ use super::station::{self, StationBlockEntity};
 use super::track;
 use crate::entity::player::Player;
 use crate::entity::{Entity, EntityBase};
+use crate::item::{ItemBehaviour, ItemMetadata};
 use crate::mods::create::contraption::entity::{
     block_state_to_nbt, default_actor_nbt, has_client_interaction_behaviour,
     has_client_movement_behaviour, nbt_to_block_state,
 };
 use crate::mods::create::contraption::gather;
+use crate::mods::create::logistics::filter::FilteringBehaviour;
 use crate::mods::create::logistics::inventory;
 use crate::net::ClientPlatform;
 use crate::server::Server;
@@ -988,7 +994,8 @@ fn build_carriage_spawn_nbt(
 // Train Assembly, Disassembly, Queries & Ticking
 // ---------------------------------------------------------------------------
 
-/// Assembles a train from the bogeys standing on the track line ahead of `station`.
+/// Assembles a train (1..N carriages, 1 or 2 bogeys each) from the bogeys
+/// standing along the track line in either direction from `station`.
 #[expect(clippy::too_many_lines)]
 pub fn assemble_from_station(
     world: &Arc<World>,
@@ -1000,31 +1007,46 @@ pub fn assemble_from_station(
     if !track::is_orthogonal_shape(track_state) {
         return Err("Station track must be straight".to_owned());
     }
-    let dir = match mods::state_prop(track_state, "shape") {
+    let pos_dir = match mods::state_prop(track_state, "shape") {
         Some("xo") => BlockDirection::East,
         _ => BlockDirection::South,
     };
+    let preferred = if station.target_direction() {
+        pos_dir
+    } else {
+        pos_dir.opposite()
+    };
 
-    // Scan up to 128 blocks ahead along the track for bogeys standing 1 block above the rails.
+    // Scan up to 128 blocks in preferred direction first, falling back to opposite.
+    let mut scan_dir = preferred;
     let mut bogey_positions: Vec<BlockPos> = Vec::new();
-    for step in 0..128 {
-        let p = BlockPos::new(
-            track_pos.0.x + dir.to_offset().x * step,
-            track_pos.0.y,
-            track_pos.0.z + dir.to_offset().z * step,
-        );
-        if world.get_block(&p).name != track::TRACK {
-            break;
+    for candidate in [preferred, preferred.opposite()] {
+        let mut found = Vec::new();
+        for step in 0..128 {
+            let p = BlockPos::new(
+                track_pos.0.x + candidate.to_offset().x * step,
+                track_pos.0.y,
+                track_pos.0.z + candidate.to_offset().z * step,
+            );
+            if world.get_block(&p).name != track::TRACK {
+                break;
+            }
+            let above = p.up();
+            let b = world.get_block(&above);
+            if matches!(b.name, station::SMALL_BOGEY | station::LARGE_BOGEY) {
+                found.push(above);
+            }
         }
-        let above = p.up();
-        let b = world.get_block(&above);
-        if matches!(b.name, station::SMALL_BOGEY | station::LARGE_BOGEY) {
-            bogey_positions.push(above);
+        if !found.is_empty() {
+            scan_dir = candidate;
+            bogey_positions = found;
+            break;
         }
     }
     if bogey_positions.is_empty() {
         return Err("No bogeys found on station track".to_owned());
     }
+    let dir = scan_dir;
 
     graph::propagate_rail_added(world, track_pos);
     let (graph_id, node1, node2) = {
@@ -1040,109 +1062,147 @@ pub fn assemble_from_station(
         (gid, n1, n2)
     };
 
-    let anchor = bogey_positions[0];
-    let gathered = gather::search(world, anchor.0, track_pos.0)
-        .map_err(|e| format!("Could not gather train blocks: {e}"))?
-        .ok_or_else(|| "No train blocks found on bogey".to_owned())?;
-
-    let mut blocks = Vec::new();
-    let mut controls_locals = Vec::new();
-    let mut seats = Vec::new();
-    let mut to_clear = Vec::new();
-    for &world_vec in &gathered.blocks {
-        let world_pos = BlockPos(world_vec);
-        let state = world.get_block_state_id(&world_pos);
-        let block = Block::from_state_id(state);
-        if block.name == track::TRACK {
-            continue;
-        }
-        let local = BlockPos(world_pos.0 - anchor.0);
-        if block.name == station::CONTROLS {
-            controls_locals.push(local);
-        } else if block.name.ends_with("_seat") {
-            seats.push(local);
-        }
-        let be_nbt = world.get_block_entity(&world_pos).map(|be| {
-            let mut n = NbtCompound::new();
-            be.write_nbt(&mut n);
-            n
-        });
-        blocks.push((local, state, be_nbt));
-        to_clear.push(world_pos);
-    }
-
-    if controls_locals.is_empty() {
-        return Err("Train needs at least one Train Controls block".to_owned());
-    }
-
-    let first_block = world.get_block(&anchor);
-    let bogey_data = world
-        .get_block_entity(&anchor)
-        .and_then(|be| {
-            be.as_any()
-                .downcast_ref::<station::StandardBogeyBlockEntity>()
-                .map(station::StandardBogeyBlockEntity::bogey_data)
-        })
-        .unwrap_or_default();
-
-    let world_anchor = anchor.to_centered_f64();
-    let (leading, trailing) = {
-        let mut lead = TravellingPoint::new(node1, node2, 0.5, world_anchor);
-        let mut trail = TravellingPoint::new(node1, node2, 0.5, world_anchor);
+    let make_bogey = |bogey_pos: BlockPos| -> CarriageBogey {
+        let b_block = world.get_block(&bogey_pos);
+        let bogey_data = world
+            .get_block_entity(&bogey_pos)
+            .and_then(|be| {
+                be.as_any()
+                    .downcast_ref::<station::StandardBogeyBlockEntity>()
+                    .map(station::StandardBogeyBlockEntity::bogey_data)
+            })
+            .unwrap_or_default();
+        let wp = bogey_pos.to_centered_f64();
+        let mut lead = TravellingPoint::new(node1, node2, 0.5, wp);
+        let mut trail = TravellingPoint::new(node1, node2, 0.5, wp);
         let mgr = graph::railways()
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some(g) = mgr.graphs.get(&graph_id) {
+            let step_dist = f64::from(
+                (bogey_pos.0.x - track_pos.0.x).abs() + (bogey_pos.0.z - track_pos.0.z).abs(),
+            );
+            let sign = if dir == pos_dir { 1.0 } else { -1.0 };
             let half = WHEEL_POINT_SPACING * 0.5;
+            if step_dist > 0.0 {
+                lead.travel(g, step_dist * sign);
+                trail.travel(g, step_dist * sign);
+            }
             lead.travel(g, half);
             trail.travel(g, -half);
         }
-        (lead, trail)
-    };
-    let bogey = CarriageBogey {
-        block_id: first_block.id.as_u16(),
-        upside_down: false,
-        bogey_data,
-        leading,
-        trailing,
+        CarriageBogey {
+            block_id: b_block.id.as_u16(),
+            upside_down: false,
+            bogey_data,
+            leading: lead,
+            trailing: trail,
+        }
     };
 
+    let orientation = dir.rotate_clockwise();
+    let mut visited_bogeys: HashSet<BlockPos> = HashSet::new();
+    let mut carriages: Vec<Carriage> = Vec::new();
+    let mut carriage_spacing: Vec<i32> = Vec::new();
+    let mut prev_trailing_bogey: Option<BlockPos> = None;
+    let mut all_to_clear: Vec<BlockPos> = Vec::new();
+    let mut total_controls = 0usize;
+
+    for &anchor in &bogey_positions {
+        if visited_bogeys.contains(&anchor) {
+            continue;
+        }
+        let gathered = gather::search(world, anchor.0, track_pos.0)
+            .map_err(|e| format!("Could not gather train blocks: {e}"))?
+            .ok_or_else(|| "No train blocks found on bogey".to_owned())?;
+
+        let gathered_set: HashSet<BlockPos> =
+            gathered.blocks.iter().map(|&v| BlockPos(v)).collect();
+        // Check if this carriage spans a second bogey along the track.
+        let second_bogey = bogey_positions.iter().copied().find(|&bp| {
+            bp != anchor && !visited_bogeys.contains(&bp) && gathered_set.contains(&bp)
+        });
+
+        visited_bogeys.insert(anchor);
+        if let Some(sb) = second_bogey {
+            visited_bogeys.insert(sb);
+        }
+
+        let mut blocks = Vec::new();
+        let mut controls_locals = Vec::new();
+        let mut seats = Vec::new();
+        for &world_vec in &gathered.blocks {
+            let world_pos = BlockPos(world_vec);
+            let state = world.get_block_state_id(&world_pos);
+            let block = Block::from_state_id(state);
+            if block.name == track::TRACK {
+                continue;
+            }
+            let local = BlockPos(world_pos.0 - anchor.0);
+            if block.name == station::CONTROLS {
+                controls_locals.push(local);
+                total_controls += 1;
+            } else if block.name.ends_with("_seat") {
+                seats.push(local);
+            }
+            let be_nbt = world.get_block_entity(&world_pos).map(|be| {
+                let mut n = NbtCompound::new();
+                n.put_string("id", be.resource_location().to_owned());
+                be.write_nbt(&mut n);
+                n
+            });
+            blocks.push((local, state, be_nbt));
+            all_to_clear.push(world_pos);
+        }
+
+        let bogey1 = make_bogey(anchor);
+        let (bogey2, bogey_spacing, trailing_pos) = second_bogey.map_or((None, 0, anchor), |sb| {
+            let spacing = (sb.0.x - anchor.0.x).abs() + (sb.0.z - anchor.0.z).abs();
+            (Some(make_bogey(sb)), spacing, sb)
+        });
+
+        if let Some(prev_end) = prev_trailing_bogey {
+            let gap = (anchor.0.x - prev_end.0.x).abs() + (anchor.0.z - prev_end.0.z).abs();
+            carriage_spacing.push(gap.max(1));
+        }
+        prev_trailing_bogey = Some(trailing_pos);
+
+        carriages.push(Carriage {
+            bogeys: [Some(bogey1), bogey2],
+            bogey_spacing,
+            blocks,
+            controls_locals,
+            seats,
+            assembly_direction: dir,
+            orientation,
+            anchor,
+            entity_id: None,
+            front_conductor: false,
+            back_conductor: false,
+            stalled: false,
+            passengers_nbt: None,
+            entity_positioning_nbt: None,
+        });
+    }
+
+    if total_controls == 0 {
+        return Err("Train needs at least one Train Controls block".to_owned());
+    }
+
     // Clear gathered blocks from the world (leaves tracks intact).
-    for p in &to_clear {
+    for p in &all_to_clear {
         world.remove_block_entity(p);
         world.set_block_state(p, Block::AIR.default_state.id, BlockFlags::NOTIFY_ALL);
     }
 
     let train_id = Uuid::new_v4();
-    let orientation = dir.rotate_clockwise();
-    let mut carriage = Carriage {
-        bogeys: [Some(bogey), None],
-        bogey_spacing: 0,
-        blocks,
-        controls_locals: controls_locals.clone(),
-        seats,
-        assembly_direction: dir,
-        orientation,
-        anchor,
-        entity_id: None,
-        front_conductor: false,
-        back_conductor: false,
-        stalled: false,
-        passengers_nbt: None,
-        entity_positioning_nbt: None,
-    };
-
-    let spawn_nbt = build_carriage_spawn_nbt(train_id, 0, &carriage);
-    let sync_bytes = carriage.encode_sync_data(true, 0.0);
-
-    // Build & register Train, broadcast AddTrainPacket BEFORE spawning CarriageContraptionEntity!
     let mut train = Train {
         id: train_id,
         owner: Some(owner),
         graph_id,
-        carriages: vec![carriage.clone()],
-        carriage_spacing: Vec::new(),
-        double_ended: controls_locals.len() >= 2,
+        carriages,
+        carriage_spacing,
+        double_ended: total_controls >= 2,
         speed: 0.0,
         target_speed: 0.0,
         throttle: 1.0,
@@ -1171,41 +1231,42 @@ pub fn assemble_from_station(
     let add_payload = train.encode_add_packet();
     broadcast_custom(world, ADD_TRAIN, &add_payload);
 
+    let mut spawned = Vec::new();
     if let Some(etype) = EntityType::from_name(CARRIAGE_CONTRAPTION_ENTITY) {
-        let base_entity = Entity::new(world.clone(), world_anchor, etype);
-        let eid = base_entity.entity_id;
-        let controls_facings = extract_controls_facings(&carriage.blocks);
-        let cce = Arc::new(CarriageContraptionEntity {
-            entity: base_entity,
-            train_id,
-            carriage_index: 0,
-            graph_id,
-            orientation,
-            controls_locals,
-            controls_facings,
-            spawn_nbt,
-            controlled_by: Mutex::new(None),
-            stalled: AtomicBool::new(false),
-            sync_data: Mutex::new(sync_bytes),
-        });
-        carriage.entity_id = Some(eid);
-        train.carriages[0].entity_id = Some(eid);
-
-        world.spawn_entity(Arc::clone(&cce) as Arc<dyn EntityBase>);
-        cce.broadcast_metadata(world);
-
-        let mut st = store()
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        st.entities.insert(eid, Arc::downgrade(&cce));
-        st.trains.insert(train_id, train);
-    } else {
-        store()
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .trains
-            .insert(train_id, train);
+        for (idx, carriage) in train.carriages.iter_mut().enumerate() {
+            let spawn_nbt = build_carriage_spawn_nbt(train_id, idx as i32, carriage);
+            let sync_bytes = carriage.encode_sync_data(idx == 0, 0.0);
+            let base_entity = Entity::new(world.clone(), carriage.world_pos(), etype);
+            let eid = base_entity.entity_id;
+            let controls_facings = extract_controls_facings(&carriage.blocks);
+            let cce = Arc::new(CarriageContraptionEntity {
+                entity: base_entity,
+                train_id,
+                carriage_index: idx as i32,
+                graph_id,
+                orientation,
+                controls_locals: carriage.controls_locals.clone(),
+                controls_facings,
+                spawn_nbt,
+                controlled_by: Mutex::new(None),
+                stalled: AtomicBool::new(false),
+                sync_data: Mutex::new(sync_bytes),
+            });
+            carriage.entity_id = Some(eid);
+            world.spawn_entity(Arc::clone(&cce) as Arc<dyn EntityBase>);
+            cce.broadcast_metadata(world);
+            spawned.push((eid, Arc::downgrade(&cce)));
+        }
     }
+
+    let mut st = store()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    for (eid, weak) in spawned {
+        st.entities.insert(eid, weak);
+    }
+    st.trains.insert(train_id, train);
+    drop(st);
 
     graph::railways()
         .lock()
@@ -1214,7 +1275,52 @@ pub fn assemble_from_station(
     Ok(train_id)
 }
 
-/// Disassembles `train_id`, placing its carriage blocks back into the world and removing the train.
+const fn rotate_local_offset(local: BlockPos, rot: Rotation) -> BlockPos {
+    match rot {
+        Rotation::None => local,
+        Rotation::Clockwise90 => BlockPos::new(-local.0.z, local.0.y, local.0.x),
+        Rotation::Rotate180 => BlockPos::new(-local.0.x, local.0.y, -local.0.z),
+        Rotation::CounterClockwise90 => BlockPos::new(local.0.z, local.0.y, -local.0.x),
+    }
+}
+
+fn carriage_disassembly_rotation(carriage: &Carriage) -> Rotation {
+    let Some(ref b1) = carriage.bogeys[0] else {
+        return Rotation::None;
+    };
+    let delta = b1.leading.world_pos - b1.trailing.world_pos;
+    if delta.x.abs() < 1e-4 && delta.z.abs() < 1e-4 {
+        return Rotation::None;
+    }
+    let cur_dir = if delta.x.abs() >= delta.z.abs() {
+        if delta.x >= 0.0 {
+            BlockDirection::East
+        } else {
+            BlockDirection::West
+        }
+    } else if delta.z >= 0.0 {
+        BlockDirection::South
+    } else {
+        BlockDirection::North
+    };
+    let to_steps = |d: BlockDirection| -> i32 {
+        match d {
+            BlockDirection::East => 1,
+            BlockDirection::South => 2,
+            BlockDirection::West => 3,
+            _ => 0,
+        }
+    };
+    match (to_steps(cur_dir) - to_steps(carriage.assembly_direction)).rem_euclid(4) {
+        1 => Rotation::Clockwise90,
+        2 => Rotation::Rotate180,
+        3 => Rotation::CounterClockwise90,
+        _ => Rotation::None,
+    }
+}
+
+/// Disassembles `train_id`, placing its carriage blocks back into the world
+/// (with snapped 90-degree rotation and restored block entity NBT) and removing the train.
 pub fn disassemble_train(world: &Arc<World>, train_id: Uuid) {
     let removed = {
         let mut st = store()
@@ -1245,10 +1351,23 @@ pub fn disassemble_train(world: &Arc<World>, train_id: Uuid) {
             origin_f.y.floor() as i32,
             origin_f.z.floor() as i32,
         );
-        for (local, state, _be_nbt) in &carriage.blocks {
-            let target = BlockPos(origin.0 + local.0);
-            if world.is_in_build_limit(target) {
-                world.set_block_state(&target, *state, BlockFlags::NOTIFY_ALL);
+        let rot = carriage_disassembly_rotation(carriage);
+        for (local, state, be_nbt) in &carriage.blocks {
+            let rotated_local = rotate_local_offset(*local, rot);
+            let target = BlockPos(origin.0 + rotated_local.0);
+            if !world.is_in_build_limit(target) {
+                continue;
+            }
+            let rotated_state = state.rotate(rot).id;
+            world.set_block_state(&target, rotated_state, BlockFlags::NOTIFY_ALL);
+            if let Some(raw) = be_nbt {
+                let mut positioned = raw.clone();
+                positioned.put_int("x", target.0.x);
+                positioned.put_int("y", target.0.y);
+                positioned.put_int("z", target.0.z);
+                if let Some(be) = crate::block::entities::block_entity_from_nbt(&positioned) {
+                    world.add_block_entity(be);
+                }
             }
         }
     }
@@ -1258,6 +1377,37 @@ pub fn disassemble_train(world: &Arc<World>, train_id: Uuid) {
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .dirty = true;
+}
+
+/// Returns whether `train_id` currently carries a schedule.
+#[must_use]
+pub fn train_has_schedule(train_id: Uuid) -> bool {
+    store()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .trains
+        .get(&train_id)
+        .is_some_and(|t| t.schedule.is_some())
+}
+
+/// Pops `train_id`'s schedule (if any) and drops a `create:schedule` item at `drop_pos`.
+pub fn drop_train_schedule(world: &Arc<World>, train_id: Uuid, drop_pos: BlockPos) {
+    let sched = {
+        let mut st = store()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        st.trains.get_mut(&train_id).and_then(|t| t.schedule.take())
+    };
+    let Some(sched) = sched else {
+        return;
+    };
+    if let Some(item) = Item::from_registry_key("create:schedule") {
+        let mut stack = ItemStack::new(1, item);
+        if let Some(comp_id) = mods::data_component_type_id(super::TRAIN_SCHEDULE) {
+            stack.set_modded_component(comp_id, NbtTag::Compound(sched));
+        }
+        world.drop_stack_at(drop_pos.to_centered_f64(), Vector3::default(), stack);
+    }
 }
 
 /// Returns the train currently stopped at `station_id`, if any.
@@ -1272,17 +1422,62 @@ pub fn train_at_station(station_id: Uuid) -> Option<Uuid> {
         .map(|t| t.id)
 }
 
-/// Returns whether any live train carriage is within 2 blocks of `track_pos` (for `TrackObserver`).
+/// Returns whether any live train carriage is within `radius` blocks of `track_pos`.
 #[must_use]
-pub fn any_train_near(_world: &World, track_pos: BlockPos) -> bool {
+pub fn any_train_within_radius(_world: &World, track_pos: BlockPos, radius: f64) -> bool {
     let target = track_pos.to_centered_f64();
+    let r_sq = radius * radius;
     let st = store()
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     st.trains.values().any(|t| {
         t.carriages
             .iter()
-            .any(|c| c.world_pos().squared_distance_to_vec(&target) <= 4.0)
+            .any(|c| c.world_pos().squared_distance_to_vec(&target) <= r_sq)
+    })
+}
+
+/// Returns whether any live train carriage is within 2 blocks of `track_pos` (for `TrackObserver`).
+#[must_use]
+pub fn any_train_near(world: &World, track_pos: BlockPos) -> bool {
+    any_train_within_radius(world, track_pos, 2.0)
+}
+
+/// Filtered version of `any_train_near`: when `filter` is set, only matches
+/// trains carrying a matching item in one of their carriages' stored containers.
+#[must_use]
+pub fn any_train_near_filtered(
+    _world: &World,
+    track_pos: BlockPos,
+    filter: &FilteringBehaviour,
+) -> bool {
+    let target = track_pos.to_centered_f64();
+    let has_filter = !filter.filter().is_empty();
+    let st = store()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    st.trains.values().any(|t| {
+        let near = t
+            .carriages
+            .iter()
+            .any(|c| c.world_pos().squared_distance_to_vec(&target) <= 4.0);
+        if !near {
+            return false;
+        }
+        if !has_filter {
+            return true;
+        }
+        t.carriages.iter().any(|c| {
+            c.blocks.iter().any(|(_, _, be_nbt)| {
+                let Some(nbt) = be_nbt else {
+                    return false;
+                };
+                inventory::read_stacks(nbt)
+                    .into_iter()
+                    .flatten()
+                    .any(|s| !s.is_empty() && filter.test(&s))
+            })
+        })
     })
 }
 
@@ -1345,10 +1540,51 @@ pub fn try_handle_carriage_interact(player: &Player, entity_id: i32, local_pos: 
     let Some(cce) = entity else {
         return false;
     };
-    if !cce.controls_locals.contains(&local_pos) || player.gamemode.load() == GameMode::Spectator {
+    if player.gamemode.load() == GameMode::Spectator {
         return true;
     }
     let world = player.world();
+    // Non-controls interactions on a carriage: seats and doors.
+    if !cce.controls_locals.contains(&local_pos) {
+        let is_seat = {
+            let st = store()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            st.trains
+                .get(&cce.train_id)
+                .and_then(|t| t.carriages.get(cce.carriage_index as usize))
+                .is_some_and(|c| c.seats.contains(&local_pos))
+        };
+        if is_seat && let Some(player_arc) = world.get_player_by_uuid(player.gameprofile.id) {
+            cce.entity.add_passenger(
+                Arc::clone(&cce) as Arc<dyn EntityBase>,
+                player_arc as Arc<dyn EntityBase>,
+            );
+        }
+        return true;
+    }
+    // Applying a held `create:schedule` to train controls attaches it to the train.
+    let held = player.inventory.held_item();
+    if held.item.registry_key == "create:schedule"
+        && let Some(comp_id) = mods::data_component_type_id(super::TRAIN_SCHEDULE)
+        && let Some(NbtTag::Compound(sched)) = held.get_modded_component(comp_id).cloned()
+    {
+        let mut st = store()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(train) = st.trains.get_mut(&cce.train_id) {
+            train.schedule = Some(sched);
+        }
+        drop(st);
+        if player.gamemode.load() != GameMode::Creative {
+            let slot = player.inventory.get_selected_slot() as usize;
+            let mut next = held;
+            next.decrement(1);
+            player.inventory.set_stack(slot, next.clone());
+            player.sync_hand_slot(slot, next);
+        }
+        return true;
+    }
     let mut st = store()
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -2164,6 +2400,29 @@ pub fn tick_all(server: &Server) {
             approach_target_speed(train, 1.0);
         }
 
+        // Stop at a red signal directly ahead on the leading edge during navigation.
+        if train.navigation.is_active()
+            && train.speed.abs() > 1e-5
+            && let Some(g) = graph_opt
+            && let Some(lead) = leading_point(train)
+            && let Some(edge) = g.edges.get(&(lead.node1, lead.node2))
+        {
+            let red_ahead = edge.edge_points.iter().any(|pid| {
+                g.points.get(pid).is_some_and(|pt| {
+                    pt.position > lead.position
+                        && matches!(
+                            pt.data,
+                            graph::EdgePointData::Signal { states, .. }
+                                if states[0] == graph::SignalState::Red
+                        )
+                })
+            });
+            if red_ahead {
+                train.target_speed = 0.0;
+                approach_target_speed(train, 2.0);
+            }
+        }
+
         // Advance along the track graph.
         if train.speed.abs() > 1e-5
             && let Some(g) = graph_opt
@@ -2485,8 +2744,7 @@ pub fn handle_relocate_train(player: &Player, mut data: &[u8]) {
 }
 
 /// C2S `create:configure_schedule` (`ScheduleEditPacket`).
-pub fn handle_configure_schedule(player: &Player, data: &[u8]) {
-    // Stores the raw schedule NBT onto the held `create:schedule` item.
+pub fn handle_configure_schedule(player: &Player, mut data: &[u8]) {
     let slot = player.inventory.get_selected_slot() as usize;
     let held = player.inventory.get_stack(slot);
     if held.item.registry_key != "create:schedule" {
@@ -2495,11 +2753,34 @@ pub fn handle_configure_schedule(player: &Player, data: &[u8]) {
     let Some(comp_id) = mods::data_component_type_id(super::TRAIN_SCHEDULE) else {
         return;
     };
-    let mut sched = NbtCompound::new();
-    sched.put_bool("Cyclic", !data.is_empty());
+    let sched = match data.get_nbt_with_version(&JavaMinecraftVersion::V_1_21) {
+        Ok(Some(NbtTag::Compound(c))) => c,
+        _ => {
+            let mut fallback = NbtCompound::new();
+            fallback.put_bool("Cyclic", !data.is_empty());
+            fallback
+        }
+    };
     let mut updated = held;
     updated.set_modded_component(comp_id, NbtTag::Compound(sched));
-    player.inventory.set_stack(slot, updated);
+    player.inventory.set_stack(slot, updated.clone());
+    player.sync_hand_slot(slot, updated);
+}
+
+/// Create's `ScheduleItem` (`create:schedule`): configures train schedules and
+/// assigns them to trains.
+pub struct ScheduleItem;
+
+impl ItemMetadata for ScheduleItem {
+    fn ids() -> Box<[u16]> {
+        crate::mods::ported_items("create", &["create:schedule"])
+    }
+}
+
+impl ItemBehaviour for ScheduleItem {
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
 }
 
 // ---------------------------------------------------------------------------

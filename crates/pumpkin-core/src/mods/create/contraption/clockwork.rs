@@ -474,6 +474,11 @@ impl ClockworkBearingBlockEntity {
         self.tell(world);
     }
 
+    /// `onStall`: tells clients immediately when an actor stalls a clockwork hand.
+    pub(super) fn on_stall(&self, world: &Arc<World>) {
+        self.tell(world);
+    }
+
     /// `sendData`: the clients hear the bearing's state.
     fn tell(&self, world: &Arc<World>) {
         if let Some(entity) = world.get_block_entity(&self.position) {

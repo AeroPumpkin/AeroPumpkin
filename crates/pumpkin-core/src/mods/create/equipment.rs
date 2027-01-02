@@ -2369,11 +2369,22 @@ impl Clearable for CannonInventory {
     }
 }
 
+struct CannonPrintState {
+    key: (String, String),
+    anchor: BlockPos,
+    mirror: String,
+    rotation: String,
+    blocks: Vec<super::schematics::TemplateBlock>,
+    index: usize,
+    cooldown: i32,
+}
+
 /// Create's `SchematicannonBlockEntity` (`create:schematicannon`).
 pub struct SchematicannonBlockEntity {
     position: BlockPos,
     inventory: Arc<CannonInventory>,
     data: Mutex<CannonData>,
+    printer: Mutex<Option<CannonPrintState>>,
 }
 
 impl SchematicannonBlockEntity {
@@ -2387,6 +2398,7 @@ impl SchematicannonBlockEntity {
                 status: "idle".to_owned(),
                 ..CannonData::new()
             }),
+            printer: Mutex::new(None),
         }
     }
 
@@ -2451,6 +2463,13 @@ impl SchematicannonBlockEntity {
                 OPTION_STOP => {
                     "STOPPED".clone_into(&mut d.state);
                     "stopped".clone_into(&mut d.status);
+                    d.progress = 0.0;
+                    d.placed = 0;
+                    d.to_place = 0;
+                    *self
+                        .printer
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
                 }
                 _ => {}
             }
@@ -2476,9 +2495,10 @@ impl BlockEntity for SchematicannonBlockEntity {
         self.position
     }
 
-    /// `refillFuelIfPossible`: a running cannon out of shots burns a gunpowder.
+    /// Refills gunpowder fuel and prints the loaded schematic block-by-block.
+    #[expect(clippy::too_many_lines)]
     fn tick(&self, world: &Arc<World>) {
-        let (running, fuel, gunpowder) = {
+        let (running, mut fuel, replace_mode, skip_missing, replace_bes) = {
             let d = self
                 .data
                 .lock()
@@ -2486,17 +2506,232 @@ impl BlockEntity for SchematicannonBlockEntity {
             (
                 d.state == "RUNNING",
                 d.fuel,
-                !self.inventory.get_stack(CANNON_FUEL).is_empty(),
+                d.replace_mode,
+                d.skip_missing,
+                d.replace_block_entities,
             )
         };
-        if !running || fuel > 0 || !gunpowder {
+        if !running {
             return;
         }
-        self.inventory.remove_stack_specific(CANNON_FUEL, 1);
-        self.data
+        if fuel <= 0 {
+            if self.inventory.get_stack(CANNON_FUEL).is_empty() {
+                let mut d = self
+                    .data
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if d.status != "noGunpowder" {
+                    "noGunpowder".clone_into(&mut d.status);
+                    drop(d);
+                    self.sync(world);
+                }
+                return;
+            }
+            self.inventory.remove_stack_specific(CANNON_FUEL, 1);
+            fuel = SHOTS_PER_GUNPOWDER;
+            self.data
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .fuel = fuel;
+            self.sync(world);
+        }
+
+        let blueprint = self.inventory.get_stack(CANNON_SCHEMATIC_INPUT);
+        let deployed = mods::data_component_type_id(super::schematics::SCHEMATIC_DEPLOYED)
+            .and_then(|id| blueprint.get_modded_component(id))
+            .is_some_and(|t| matches!(t, NbtTag::Byte(b) if *b != 0));
+        if blueprint.is_empty() || !deployed {
+            let mut d = self
+                .data
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            "STOPPED".clone_into(&mut d.state);
+            "missingBlueprint".clone_into(&mut d.status);
+            drop(d);
+            *self
+                .printer
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+            self.sync(world);
+            return;
+        }
+
+        let mut printer_guard = self
+            .printer
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .fuel = SHOTS_PER_GUNPOWDER;
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if printer_guard.is_none() {
+            let Some(loaded) = super::schematics::load_schematic_from_item(&blueprint, None) else {
+                drop(printer_guard);
+                let mut d = self
+                    .data
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                "STOPPED".clone_into(&mut d.state);
+                "missingBlueprint".clone_into(&mut d.status);
+                drop(d);
+                self.sync(world);
+                return;
+            };
+            let non_air: Vec<_> = loaded
+                .blocks
+                .into_iter()
+                .filter(|b| !Block::from_state_id(b.state).is_air())
+                .collect();
+            let total = non_air.len() as i32;
+            {
+                let mut d = self
+                    .data
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                d.to_place = total;
+                d.placed = 0;
+                d.progress = 0.0;
+                "running".clone_into(&mut d.status);
+            };
+            *printer_guard = Some(CannonPrintState {
+                key: loaded.key,
+                anchor: loaded.anchor,
+                mirror: loaded.mirror,
+                rotation: loaded.rotation,
+                blocks: non_air,
+                index: 0,
+                cooldown: 0,
+            });
+            drop(printer_guard);
+            self.sync(world);
+            return;
+        }
+
+        let Some(p) = printer_guard.as_mut() else {
+            return;
+        };
+        if p.cooldown > 0 {
+            p.cooldown -= 1;
+            return;
+        }
+        p.cooldown = 10;
+
+        while p.index < p.blocks.len() {
+            let tb = &p.blocks[p.index];
+            let rel = super::schematics::transform_pos(tb.pos, &p.mirror, &p.rotation);
+            let target = BlockPos(p.anchor.0 + rel.0);
+            let state = super::schematics::transform_block_state(tb.state, &p.mirror, &p.rotation);
+            let target_block = Block::from_state_id(state);
+            if !world.is_in_build_limit(target) || world.get_block_state_id(&target) == state {
+                p.index += 1;
+                continue;
+            }
+            let (existing_block, existing_state) = world.get_block_and_state(&target);
+            if existing_block.hardness < 0.0 {
+                p.index += 1;
+                continue;
+            }
+            let can_replace = match replace_mode {
+                0 => existing_state.replaceable(),
+                3 => !existing_state.is_air(),
+                _ => true,
+            };
+            if !can_replace {
+                p.index += 1;
+                continue;
+            }
+            // Extract required block item from any adjacent inventory.
+            let needed_item = Item::from_id(target_block.item_id);
+            let extracted = needed_item.is_none_or(|item| {
+                BlockDirection::all().into_iter().any(|dir| {
+                    let adj = self.position.offset(dir.to_offset());
+                    inventory::handler_at(world, &adj).is_some_and(|h| {
+                        !inventory::extract(
+                            h.as_ref(),
+                            |s| s.item.id == item.id,
+                            inventory::ExtractionCountMode::UpTo,
+                            1,
+                            false,
+                        )
+                        .is_empty()
+                    })
+                })
+            });
+            if !extracted {
+                if skip_missing {
+                    p.index += 1;
+                    continue;
+                }
+                drop(printer_guard);
+                let mut d = self
+                    .data
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if d.status != "missingBlock" {
+                    "missingBlock".clone_into(&mut d.status);
+                    drop(d);
+                    self.sync(world);
+                }
+                return;
+            }
+
+            let be_nbt = (!replace_bes).then_some(tb.nbt.as_ref()).flatten();
+            super::schematics::place_template_block(world, target, state, be_nbt);
+            p.index += 1;
+            let done_idx = p.index;
+            let total_blocks = p.blocks.len().max(1);
+            let finished = done_idx >= p.blocks.len();
+            let _ = &p.key;
+            drop(printer_guard);
+
+            {
+                let mut d = self
+                    .data
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                d.fuel = (d.fuel - 1).max(0);
+                d.placed += 1;
+                d.progress = (done_idx as f32 / total_blocks as f32).clamp(0.0, 1.0);
+                "running".clone_into(&mut d.status);
+                if finished {
+                    "STOPPED".clone_into(&mut d.state);
+                    "idle".clone_into(&mut d.status);
+                    d.progress = 1.0;
+                }
+            }
+            if finished {
+                *self
+                    .printer
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+                if self.inventory.get_stack(1).is_empty() {
+                    let moved = self.inventory.remove_stack(CANNON_SCHEMATIC_INPUT);
+                    self.inventory.set_stack(1, moved);
+                }
+            }
+            world.play_sound_fine(
+                Sound::EntityGenericExplode,
+                SoundCategory::Blocks,
+                &self.position.to_centered_f64(),
+                0.15,
+                1.4,
+            );
+            self.sync(world);
+            return;
+        }
+
+        // All remaining blocks were already placed or skipped -> finish.
+        *printer_guard = None;
+        drop(printer_guard);
+        {
+            let mut d = self
+                .data
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            "STOPPED".clone_into(&mut d.state);
+            "idle".clone_into(&mut d.status);
+            d.progress = 1.0;
+        };
+        if self.inventory.get_stack(1).is_empty() {
+            let moved = self.inventory.remove_stack(CANNON_SCHEMATIC_INPUT);
+            self.inventory.set_stack(1, moved);
+        }
         self.sync(world);
     }
 
@@ -2534,6 +2769,16 @@ impl BlockEntity for SchematicannonBlockEntity {
         let mut nbt = NbtCompound::new();
         self.write_nbt(&mut nbt);
         Some(nbt)
+    }
+
+    fn on_block_replaced(self: Arc<Self>, world: &Arc<World>, position: &BlockPos) {
+        let at = position.to_centered_f64();
+        for slot in 0..CANNON_SLOTS {
+            let stack = self.inventory.remove_stack(slot);
+            if !stack.is_empty() {
+                world.drop_stack_at(at, Vector3::default(), stack);
+            }
+        }
     }
 
     fn as_any(&self) -> &dyn Any {
@@ -2815,6 +3060,16 @@ impl BlockEntity for SchematicTableBlockEntity {
             );
         }
         Some(nbt)
+    }
+
+    fn on_block_replaced(self: Arc<Self>, world: &Arc<World>, position: &BlockPos) {
+        let at = position.to_centered_f64();
+        for slot in 0..2 {
+            let stack = self.inventory.remove_stack(slot);
+            if !stack.is_empty() {
+                world.drop_stack_at(at, Vector3::default(), stack);
+            }
+        }
     }
 
     fn as_any(&self) -> &dyn Any {

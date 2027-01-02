@@ -48,6 +48,7 @@ pub fn register_components() {
 pub fn register_items(items: &mut ItemRegistry) {
     items.register(track::TrackBlockItem);
     items.register(station::TrackTargetingItem);
+    items.register(train::ScheduleItem);
 }
 
 /// Registers all 8 train/track block behaviours.

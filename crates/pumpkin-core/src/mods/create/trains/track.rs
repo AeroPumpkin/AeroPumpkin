@@ -599,13 +599,93 @@ impl ItemBehaviour for TrackBlockItem {
                 f64::from(pos2.0.z - pos1.0.z),
             );
             let dist = (delta.x * delta.x + delta.y * delta.y + delta.z * delta.z).sqrt();
-            if !(1.5..=34.0).contains(&dist) {
+            if !(1.0..=34.0).contains(&dist) {
                 item.remove_modded_component(comp_id);
                 return BlockActionResult::Consume;
             }
             let Some(track_block) = Block::from_registry_key(TRACK) else {
                 return BlockActionResult::Pass;
             };
+            // Try straight, 45-degree diagonal, or 45-degree slope runs before falling
+            // back to a Bezier curve (`TrackPlacement.tryConnect`).
+            let dx = pos2.0.x - pos1.0.x;
+            let dy = pos2.0.y - pos1.0.y;
+            let dz = pos2.0.z - pos1.0.z;
+            let linear_run: Option<(&'static str, Vector3<i32>, i32)> =
+                if dy == 0 && dz == 0 && dx != 0 {
+                    Some(("xo", Vector3::new(dx.signum(), 0, 0), dx.abs()))
+                } else if dy == 0 && dx == 0 && dz != 0 {
+                    Some(("zo", Vector3::new(0, 0, dz.signum()), dz.abs()))
+                } else if dy == 0 && dx.abs() == dz.abs() && dx != 0 {
+                    let shape = if dx.signum() == dz.signum() {
+                        "pd"
+                    } else {
+                        "nd"
+                    };
+                    Some((shape, Vector3::new(dx.signum(), 0, dz.signum()), dx.abs()))
+                } else if dx == 0 && dy.abs() == dz.abs() && dy != 0 {
+                    let shape = if (dy > 0) == (dz > 0) { "as" } else { "an" };
+                    Some((shape, Vector3::new(0, dy.signum(), dz.signum()), dy.abs()))
+                } else if dz == 0 && dy.abs() == dx.abs() && dy != 0 {
+                    let shape = if (dy > 0) == (dx > 0) { "ae" } else { "aw" };
+                    Some((shape, Vector3::new(dx.signum(), dy.signum(), 0), dy.abs()))
+                } else {
+                    None
+                };
+            if let Some((run_shape, step, count)) = linear_run {
+                let mut to_place = Vec::new();
+                let mut blocked = false;
+                for i in 1..=count {
+                    let p = BlockPos::new(
+                        pos1.0.x + step.x * i,
+                        pos1.0.y + step.y * i,
+                        pos1.0.z + step.z * i,
+                    );
+                    let (b, st) = world.get_block_and_state(&p);
+                    if b.name == TRACK {
+                        continue;
+                    }
+                    if !st.replaceable() {
+                        blocked = true;
+                        break;
+                    }
+                    to_place.push(p);
+                }
+                if !blocked {
+                    let needed = to_place.len().min(64) as u8;
+                    if player.gamemode.load() != GameMode::Creative && item.item_count < needed {
+                        return BlockActionResult::Consume;
+                    }
+                    let placed_state = set_props(
+                        track_block,
+                        track_block.default_state.id,
+                        &[
+                            ("shape", run_shape),
+                            ("turn", "false"),
+                            ("waterlogged", "false"),
+                        ],
+                    );
+                    for p in &to_place {
+                        world.set_block_state(p, placed_state, BlockFlags::NOTIFY_ALL);
+                        graph::propagate_rail_added(&world, *p);
+                    }
+                    graph::propagate_rail_added(&world, pos1);
+                    item.remove_modded_component(comp_id);
+                    if player.gamemode.load() != GameMode::Creative && needed > 0 {
+                        item.decrement(needed);
+                    }
+                    return BlockActionResult::Success;
+                }
+            }
+
+            if dist < 1.5 {
+                item.remove_modded_component(comp_id);
+                return BlockActionResult::Consume;
+            }
+            let cost = (dist.ceil() as u8).clamp(1, 64);
+            if player.gamemode.load() != GameMode::Creative && item.item_count < cost {
+                return BlockActionResult::Consume;
+            }
             let facing2 = player
                 .get_entity()
                 .get_horizontal_facing()
@@ -667,6 +747,7 @@ impl ItemBehaviour for TrackBlockItem {
             let sec = conn.secondary();
             if let Some(be1) = track_be_at(&world, &pos1) {
                 be1.add_connection(&world, conn);
+                be1.refresh_fake_tracks(&world);
             }
             if let Some(be2) = track_be_at(&world, &pos2) {
                 be2.add_connection(&world, sec);
@@ -675,8 +756,7 @@ impl ItemBehaviour for TrackBlockItem {
             graph::propagate_rail_added(&world, pos2);
             item.remove_modded_component(comp_id);
             if player.gamemode.load() != GameMode::Creative {
-                let cost = (dist.ceil() as u8).clamp(1, item.item_count);
-                item.decrement(cost);
+                item.decrement(cost.min(item.item_count));
             }
             return BlockActionResult::Success;
         }
@@ -750,10 +830,19 @@ pub fn handle_destroy_curved_track(player: &Player, mut data: &[u8]) {
     let Ok(sound_source) = data.get_i64_be().map(BlockPos::from_i64) else {
         return;
     };
-    let Ok(_wrench) = data.get_bool() else {
+    let Ok(wrench) = data.get_bool() else {
         return;
     };
-    if player.gamemode.load() == GameMode::Spectator {
+    if !player.may_build() {
+        return;
+    }
+    if player
+        .get_entity()
+        .pos
+        .load()
+        .squared_distance_to_vec(&sound_source.to_centered_f64())
+        > 400.0
+    {
         return;
     }
     let world = player.world();
@@ -761,7 +850,18 @@ pub fn handle_destroy_curved_track(player: &Player, mut data: &[u8]) {
     if let Some(target_be) = track_be_at(&world, &target_pos) {
         target_be.remove_connection(&world, pos);
     }
-    if removed.is_some() {
+    if let Some(bez) = removed {
+        if player.gamemode.load() != GameMode::Creative
+            && let Some(track_item) = pumpkin_data::item::Item::from_registry_key(TRACK)
+        {
+            let refund = (bez.length().ceil() as u8).clamp(1, 64);
+            let stack = ItemStack::new(refund, track_item);
+            if wrench {
+                pumpkin_inventory::screen_handler::offer_or_drop_stack(player, stack);
+            } else {
+                world.drop_stack_at(sound_source.to_centered_f64(), Vector3::default(), stack);
+            }
+        }
         let st = world.get_block_state_id(&pos);
         graph::propagate_rail_removed(&world, pos, st);
         graph::propagate_rail_added(&world, pos);

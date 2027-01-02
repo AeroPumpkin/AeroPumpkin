@@ -180,6 +180,9 @@ fn chassis_group(world: &Arc<World>, position: &BlockPos) -> Vec<BlockPos> {
             continue;
         };
         for side in BlockDirection::all() {
+            if is_radial(block) && side.to_axis() != axis {
+                continue;
+            }
             let next = at.offset(side.to_offset());
             if seen.contains(&next) {
                 continue;

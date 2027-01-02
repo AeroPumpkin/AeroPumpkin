@@ -11,10 +11,12 @@ use std::collections::HashMap;
 use std::io::{Cursor, Read as _, Write as _};
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use flate2::Compression;
 use flate2::read::GzDecoder;
 use flate2::write::GzEncoder;
+use pumpkin_data::block_rotation::{Mirror, Rotation};
 use pumpkin_data::item::Item;
 use pumpkin_data::item_stack::ItemStack;
 use pumpkin_data::{Block, BlockStateId, mods};
@@ -33,6 +35,7 @@ use uuid::Uuid;
 use super::contraption::entity::{block_state_to_nbt, nbt_to_block_state};
 use super::equipment;
 use super::logistics::inventory;
+use crate::entity::EntityBase;
 use crate::entity::player::Player;
 use crate::mods::is_item;
 use crate::world::World;
@@ -78,12 +81,20 @@ struct ActiveUpload {
     table_pos: BlockPos,
     expected_size: usize,
     buffer: Vec<u8>,
+    last_activity: Instant,
 }
+
+const UPLOAD_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 
 static ACTIVE_UPLOADS: OnceLock<Mutex<HashMap<Uuid, ActiveUpload>>> = OnceLock::new();
 
 fn uploads() -> &'static Mutex<HashMap<Uuid, ActiveUpload>> {
     ACTIVE_UPLOADS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn prune_stale_uploads(map: &mut HashMap<Uuid, ActiveUpload>) {
+    let now = Instant::now();
+    map.retain(|_, u| now.duration_since(u.last_activity) < UPLOAD_IDLE_TIMEOUT);
 }
 
 /// Validates a player-supplied schematic filename (must end with `.nbt`, no path traversal).
@@ -176,8 +187,26 @@ pub fn make_schematic_item(owner: &str, file: &str, bounds: [i32; 3]) -> ItemSta
     stack
 }
 
-/// Decoded structure template dimensions and non-empty block placements.
-pub type StructureBlocks = ([i32; 3], Vec<(BlockPos, BlockStateId)>);
+/// A single decoded block entry inside a vanilla `StructureTemplate`.
+#[derive(Clone)]
+pub struct TemplateBlock {
+    pub pos: BlockPos,
+    pub state: BlockStateId,
+    pub nbt: Option<NbtCompound>,
+}
+
+/// Decoded structure template dimensions and block placements.
+pub type StructureBlocks = ([i32; 3], Vec<TemplateBlock>);
+
+/// Fully loaded schematic blueprint ready for instant build or Schematicannon printing.
+pub struct LoadedSchematic {
+    pub key: (String, String),
+    pub anchor: BlockPos,
+    pub rotation: String,
+    pub mirror: String,
+    pub size: [i32; 3],
+    pub blocks: Vec<TemplateBlock>,
+}
 
 /// Reads a GZIP-compressed vanilla `StructureTemplate` `.nbt` file into `(size, blocks)`.
 #[must_use]
@@ -231,18 +260,25 @@ pub fn read_structure_template(path: &Path) -> Option<StructureBlocks> {
             .get(state_idx)
             .copied()
             .unwrap_or(Block::AIR.default_state.id);
-        blocks.push((BlockPos::new(x, y, z), state));
+        let nbt = c.get_compound("nbt").cloned();
+        blocks.push(TemplateBlock {
+            pos: BlockPos::new(x, y, z),
+            state,
+            nbt,
+        });
     }
     Some(([sx, sy, sz], blocks))
 }
 
-fn transform_pos(local: BlockPos, size: [i32; 3], mirror: &str, rotation: &str) -> BlockPos {
+/// Vanilla `StructureTemplate.transform(pos, mirror, rotation, BlockPos.ZERO)`.
+#[must_use]
+pub fn transform_pos(local: BlockPos, mirror: &str, rotation: &str) -> BlockPos {
     let mut x = local.0.x;
     let y = local.0.y;
     let mut z = local.0.z;
     match mirror {
-        "left_right" => z = (size[2] - 1) - z,
-        "front_back" => x = (size[0] - 1) - x,
+        "left_right" => z = -z,
+        "front_back" => x = -x,
         _ => {}
     }
     let (rx, rz) = match rotation {
@@ -252,6 +288,102 @@ fn transform_pos(local: BlockPos, size: [i32; 3], mirror: &str, rotation: &str) 
         _ => (x, z),
     };
     BlockPos::new(rx, y, rz)
+}
+
+/// Applies vanilla mirror and rotation to a block state.
+#[must_use]
+pub fn transform_block_state(state: BlockStateId, mirror: &str, rotation: &str) -> BlockStateId {
+    let mirrored = match mirror {
+        "left_right" => state.mirror(Mirror::LeftRight).id,
+        "front_back" => state.mirror(Mirror::FrontBack).id,
+        _ => state,
+    };
+    match rotation {
+        "clockwise_90" => mirrored.rotate(Rotation::Clockwise90).id,
+        "180" | "clockwise_180" => mirrored.rotate(Rotation::Rotate180).id,
+        "counterclockwise_90" => mirrored.rotate(Rotation::CounterClockwise90).id,
+        _ => mirrored,
+    }
+}
+
+/// Places a single transformed template block (and its optional block entity NBT).
+pub fn place_template_block(
+    world: &Arc<World>,
+    target: BlockPos,
+    state: BlockStateId,
+    be_nbt: Option<&NbtCompound>,
+) {
+    if !world.is_in_build_limit(target) {
+        return;
+    }
+    world.set_block_state(&target, state, BlockFlags::NOTIFY_ALL);
+    if let Some(raw_nbt) = be_nbt {
+        let mut positioned = raw_nbt.clone();
+        positioned.put_int("x", target.0.x);
+        positioned.put_int("y", target.0.y);
+        positioned.put_int("z", target.0.z);
+        if let Some(be) = crate::block::entities::block_entity_from_nbt(&positioned) {
+            world.add_block_entity(be);
+        }
+    }
+}
+
+/// Loads a schematic's template and placement settings from a `create:schematic` item.
+#[must_use]
+pub fn load_schematic_from_item(
+    stack: &ItemStack,
+    fallback_owner: Option<&str>,
+) -> Option<LoadedSchematic> {
+    if !is_item(stack, "create:schematic") {
+        return None;
+    }
+    let owner = mods::data_component_type_id(SCHEMATIC_OWNER)
+        .and_then(|id| stack.get_modded_component(id))
+        .and_then(|t| match t {
+            NbtTag::String(s) => Some(s.as_ref()),
+            _ => None,
+        })
+        .or(fallback_owner)?;
+    let file = mods::data_component_type_id(SCHEMATIC_FILE)
+        .and_then(|id| stack.get_modded_component(id))
+        .and_then(|t| match t {
+            NbtTag::String(s) => Some(s.as_ref()),
+            _ => None,
+        })?;
+    let anchor = mods::data_component_type_id(SCHEMATIC_ANCHOR)
+        .and_then(|id| stack.get_modded_component(id))
+        .and_then(|t| {
+            let mut c = NbtCompound::new();
+            c.put("a", t.clone());
+            inventory::read_block_pos(&c, "a")
+        })
+        .unwrap_or_else(|| BlockPos::new(0, 0, 0));
+    let rotation = mods::data_component_type_id(SCHEMATIC_ROTATION)
+        .and_then(|id| stack.get_modded_component(id))
+        .and_then(|t| match t {
+            NbtTag::String(s) => Some(s.as_ref()),
+            _ => None,
+        })
+        .unwrap_or("none")
+        .to_owned();
+    let mirror = mods::data_component_type_id(SCHEMATIC_MIRROR)
+        .and_then(|id| stack.get_modded_component(id))
+        .and_then(|t| match t {
+            NbtTag::String(s) => Some(s.as_ref()),
+            _ => None,
+        })
+        .unwrap_or("none")
+        .to_owned();
+    let path = safe_schematic_path(owner, file)?;
+    let (size, blocks) = read_structure_template(&path)?;
+    Some(LoadedSchematic {
+        key: (owner.to_owned(), file.to_owned()),
+        anchor,
+        rotation,
+        mirror,
+        size,
+        blocks,
+    })
 }
 
 /// C2S `create:upload_schematic` (`SchematicUploadPacket`).
@@ -312,19 +444,21 @@ pub fn handle_upload_schematic(player: &Player, mut data: &[u8]) {
             if let Some(table) = equipment::table_at(&world, &table_pos) {
                 table.start_upload(&world, &file_name);
             }
-            uploads()
+            let mut map = uploads()
                 .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .insert(
-                    uid,
-                    ActiveUpload {
-                        file_name,
-                        target_path,
-                        table_pos,
-                        expected_size: expected,
-                        buffer: Vec::with_capacity(expected.min(MAX_SCHEMATIC_BYTES)),
-                    },
-                );
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            prune_stale_uploads(&mut map);
+            map.insert(
+                uid,
+                ActiveUpload {
+                    file_name,
+                    target_path,
+                    table_pos,
+                    expected_size: expected,
+                    buffer: Vec::with_capacity(expected.min(MAX_SCHEMATIC_BYTES)),
+                    last_activity: Instant::now(),
+                },
+            );
         }
         // WRITE
         1 => {
@@ -334,9 +468,11 @@ pub fn handle_upload_schematic(player: &Player, mut data: &[u8]) {
             let mut map = uploads()
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
+            prune_stale_uploads(&mut map);
             let Some(active) = map.get_mut(&uid) else {
                 return;
             };
+            active.last_activity = Instant::now();
             if active.buffer.len() + bytes.len() > active.expected_size {
                 let table_pos = active.table_pos;
                 map.remove(&uid);
@@ -399,6 +535,10 @@ pub fn handle_instant_schematic(player: &Player, mut data: &[u8]) {
     if i64::from(sx) * i64::from(sy) * i64::from(sz) > MAX_INSTANT_VOLUME {
         return;
     }
+    let player_pos = player.get_entity().pos.load();
+    if player_pos.squared_distance_to_vec(&origin.to_centered_f64()) > 256.0 * 256.0 {
+        return;
+    }
     let file_name = if Path::new(&name)
         .extension()
         .is_some_and(|ext| ext.eq_ignore_ascii_case("nbt"))
@@ -438,6 +578,12 @@ pub fn handle_instant_schematic(player: &Player, mut data: &[u8]) {
                     NbtTag::List(vec![NbtTag::Int(dx), NbtTag::Int(dy), NbtTag::Int(dz)]),
                 );
                 b.put_int("state", idx);
+                if let Some(be) = world.get_block_entity(&p) {
+                    let mut be_nbt = NbtCompound::new();
+                    be_nbt.put_string("id", be.resource_location().to_owned());
+                    be.write_nbt(&mut be_nbt);
+                    b.put_compound("nbt", be_nbt);
+                }
                 block_tags.push(NbtTag::Compound(b));
             }
         }
@@ -460,7 +606,8 @@ pub fn handle_instant_schematic(player: &Player, mut data: &[u8]) {
         let _ = std::fs::write(&target_path, &gz_buf);
         let schematic_stack =
             make_schematic_item(&player.gameprofile.name, &file_name, [sx, sy, sz]);
-        player.inventory.set_stack(slot, schematic_stack);
+        player.inventory.set_stack(slot, schematic_stack.clone());
+        player.sync_hand_slot(slot, schematic_stack);
     }
 }
 
@@ -522,7 +669,8 @@ pub fn handle_sync_schematic(player: &Player, mut data: &[u8]) {
     if let Some(id) = mods::data_component_type_id(SCHEMATIC_HASH) {
         updated.remove_modded_component(id);
     }
-    player.inventory.set_stack(slot, updated);
+    player.inventory.set_stack(slot, updated.clone());
+    player.sync_hand_slot(slot, updated);
 }
 
 /// C2S `create:place_schematic` (`SchematicPlacePacket`, creative-only instant build).
@@ -534,64 +682,18 @@ pub fn handle_place_schematic(player: &Player, mut data: &[u8]) {
         return;
     };
     let stack = ser.to_stack();
-    if !is_item(&stack, "create:schematic") {
-        return;
-    }
-    let owner = mods::data_component_type_id(SCHEMATIC_OWNER)
-        .and_then(|id| stack.get_modded_component(id))
-        .and_then(|t| match t {
-            NbtTag::String(s) => Some(s.as_ref()),
-            _ => None,
-        })
-        .unwrap_or(&player.gameprofile.name);
-    let Some(file) = mods::data_component_type_id(SCHEMATIC_FILE)
-        .and_then(|id| stack.get_modded_component(id))
-        .and_then(|t| match t {
-            NbtTag::String(s) => Some(s.as_ref()),
-            _ => None,
-        })
-    else {
-        return;
-    };
-    let anchor = mods::data_component_type_id(SCHEMATIC_ANCHOR)
-        .and_then(|id| stack.get_modded_component(id))
-        .and_then(|t| {
-            let mut c = NbtCompound::new();
-            c.put("a", t.clone());
-            inventory::read_block_pos(&c, "a")
-        })
-        .unwrap_or_else(|| BlockPos::new(0, 0, 0));
-    let rotation = mods::data_component_type_id(SCHEMATIC_ROTATION)
-        .and_then(|id| stack.get_modded_component(id))
-        .and_then(|t| match t {
-            NbtTag::String(s) => Some(s.as_ref()),
-            _ => None,
-        })
-        .unwrap_or("none");
-    let mirror = mods::data_component_type_id(SCHEMATIC_MIRROR)
-        .and_then(|id| stack.get_modded_component(id))
-        .and_then(|t| match t {
-            NbtTag::String(s) => Some(s.as_ref()),
-            _ => None,
-        })
-        .unwrap_or("none");
-
-    let Some(path) = safe_schematic_path(owner, file) else {
-        return;
-    };
-    let Some((size, blocks)) = read_structure_template(&path) else {
+    let Some(loaded) = load_schematic_from_item(&stack, Some(&player.gameprofile.name)) else {
         return;
     };
     let world: Arc<World> = player.world();
-    for (local, state) in blocks {
-        if Block::from_state_id(state).is_air() {
+    for tb in loaded.blocks {
+        if Block::from_state_id(tb.state).is_air() {
             continue;
         }
-        let rel = transform_pos(local, size, mirror, rotation);
-        let target = BlockPos(anchor.0 + rel.0);
-        if world.is_in_build_limit(target) {
-            world.set_block_state(&target, state, BlockFlags::NOTIFY_ALL);
-        }
+        let rel = transform_pos(tb.pos, &loaded.mirror, &loaded.rotation);
+        let target = BlockPos(loaded.anchor.0 + rel.0);
+        let state = transform_block_state(tb.state, &loaded.mirror, &loaded.rotation);
+        place_template_block(&world, target, state, tb.nbt.as_ref());
     }
 }
 

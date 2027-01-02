@@ -193,6 +193,8 @@ pub(super) fn on_stall(world: &Arc<World>, entity: &dyn BlockEntity) {
         p.on_stall(world);
     } else if let Some(p) = any.downcast_ref::<pulley::PulleyBlockEntity>() {
         p.on_stall(world);
+    } else if let Some(c) = any.downcast_ref::<clockwork::ClockworkBearingBlockEntity>() {
+        c.on_stall(world);
     }
 }
 

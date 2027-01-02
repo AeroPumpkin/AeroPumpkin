@@ -237,6 +237,13 @@ impl BlockBehaviour for ContraptionControlsBlock {
             if disabled { 0.8 } else { 1.5 },
             None,
         );
+        let key = if disabled {
+            "create.contraption.controls.actor_toggle.off"
+        } else {
+            "create.contraption.controls.actor_toggle.on"
+        };
+        args.player
+            .send_system_message_raw(&pumpkin_util::text::TextComponent::translate(key, []), true);
         BlockActionResult::Success
     }
 

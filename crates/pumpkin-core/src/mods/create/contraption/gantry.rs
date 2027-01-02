@@ -412,6 +412,7 @@ impl BlockBehaviour for GantryShaftBlock {
                         let updated = set_props(nb, ns.id, &[("part", new_part)]);
                         args.world
                             .set_block_state(&next, updated, BlockFlags::NOTIFY_ALL);
+                        sync_shaft_chain_power(args.world, next, facing);
                     }
                 }
             }

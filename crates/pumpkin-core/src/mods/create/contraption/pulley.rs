@@ -281,6 +281,7 @@ impl PulleyBlockEntity {
     }
 
     pub(super) fn on_stall(&self, world: &Arc<World>) {
+        self.force_move.store(true, Ordering::Relaxed);
         self.tell(world);
     }
 
@@ -327,13 +328,11 @@ impl PulleyBlockEntity {
         if let Some(magnet_block) = Block::from_registry_key(PULLEY_MAGNET) {
             let bottom = self.position.down_height(count);
             let (_, state) = world.get_block_and_state(&bottom);
-            if state.hardness != -1.0 {
+            let solid = !state.replaceable() && state.get_block_collision_shapes().next().is_some();
+            if state.hardness != -1.0 && !solid {
                 let waterlogged = state.id == Block::WATER.default_state.id;
                 if !state.is_air() && !waterlogged {
-                    let drop = state.get_block_collision_shapes().next().is_none();
-                    if drop {
-                        world.break_block(&bottom, None, BlockFlags::NOTIFY_ALL);
-                    }
+                    world.break_block(&bottom, None, BlockFlags::NOTIFY_ALL);
                 }
                 let magnet = set_props(
                     magnet_block,
@@ -344,24 +343,27 @@ impl PulleyBlockEntity {
             }
         }
         if let Some(rope_block) = Block::from_registry_key(ROPE) {
-            let mut water = Vec::with_capacity((count - 1).max(0) as usize);
+            let mut entries = Vec::with_capacity((count - 1).max(0) as usize);
             for i in 1..count {
                 let pos = self.position.down_height(i);
                 let (_, state) = world.get_block_and_state(&pos);
-                let waterlogged = state.id == Block::WATER.default_state.id;
-                water.push(waterlogged);
-                if state.hardness != -1.0 && !state.is_air() && !waterlogged {
-                    let drop = state.get_block_collision_shapes().next().is_none();
-                    if drop {
-                        world.break_block(&pos, None, BlockFlags::NOTIFY_ALL);
-                    }
-                }
-            }
-            for (idx, waterlogged) in water.into_iter().enumerate() {
-                let pos = self.position.down_height((idx + 1) as i32);
-                if world.get_block_state(&pos).hardness == -1.0 {
+                let solid =
+                    !state.replaceable() && state.get_block_collision_shapes().next().is_some();
+                if state.hardness == -1.0 || solid {
+                    entries.push(None);
                     continue;
                 }
+                let waterlogged = state.id == Block::WATER.default_state.id;
+                entries.push(Some(waterlogged));
+                if !state.is_air() && !waterlogged {
+                    world.break_block(&pos, None, BlockFlags::NOTIFY_ALL);
+                }
+            }
+            for (idx, waterlogged) in entries.into_iter().enumerate() {
+                let Some(waterlogged) = waterlogged else {
+                    continue;
+                };
+                let pos = self.position.down_height((idx + 1) as i32);
                 let rope = set_props(
                     rope_block,
                     rope_block.default_state.id,
@@ -530,6 +532,7 @@ impl PulleyBlockEntity {
         }
         self.running.store(false, Ordering::Relaxed);
         self.needs_contraption.store(false, Ordering::Relaxed);
+        self.initial_offset.store(0, Ordering::Relaxed);
         let children = std::mem::take(
             &mut *self
                 .mirror_children
@@ -681,7 +684,7 @@ impl PulleyBlockEntity {
             && self.move_and_collide(world, c)
         {
             c.set_contraption_motion(Vector3::new(0.0, 0.0, 0.0));
-            let snapped = self.grid_offset(world, self.offset()) as f32;
+            let snapped = self.grid_offset(world, self.offset() - movement_speed) as f32;
             self.set_offset(snapped);
             self.reset_contraption_to_offset();
             self.try_disassemble(world, false);
@@ -856,15 +859,24 @@ fn with_pulley<R>(
 /// Clears a chain of rope/magnet blocks and resets the pulley above them.
 fn clear_rope_column(world: &Arc<World>, start: BlockPos) {
     let flags = BlockFlags::NOTIFY_ALL | BlockFlags::SKIP_DROPS;
+    let clear_one = |pos: &BlockPos, state_id: BlockStateId| {
+        let replacement = if pumpkin_data::mods::state_prop(state_id, "waterlogged") == Some("true")
+        {
+            Block::WATER.default_state.id
+        } else {
+            Block::AIR.default_state.id
+        };
+        world.set_block_state(pos, replacement, flags);
+    };
     let mut up = start.up();
     for _ in 0..=MAX_ROPE_LENGTH {
-        let name = world.get_block(&up).name;
-        if name == ROPE_PULLEY {
+        let (block, state) = world.get_block_and_state(&up);
+        if block.name == ROPE_PULLEY {
             with_pulley(world, &up, |pulley| pulley.on_rope_broken(world));
             break;
         }
-        if matches!(name, ROPE | PULLEY_MAGNET) {
-            world.set_block_state(&up, Block::AIR.default_state.id, flags);
+        if matches!(block.name, ROPE | PULLEY_MAGNET) {
+            clear_one(&up, state.id);
             up = up.up();
         } else {
             break;
@@ -872,9 +884,9 @@ fn clear_rope_column(world: &Arc<World>, start: BlockPos) {
     }
     let mut down = start.down();
     for _ in 0..=MAX_ROPE_LENGTH {
-        let name = world.get_block(&down).name;
-        if matches!(name, ROPE | PULLEY_MAGNET) {
-            world.set_block_state(&down, Block::AIR.default_state.id, flags);
+        let (block, state) = world.get_block_and_state(&down);
+        if matches!(block.name, ROPE | PULLEY_MAGNET) {
+            clear_one(&down, state.id);
             down = down.down();
         } else {
             break;

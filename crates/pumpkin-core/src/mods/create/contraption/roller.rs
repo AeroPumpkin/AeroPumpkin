@@ -136,6 +136,7 @@ impl RollerBlockEntity {
                     .unwrap_or_else(std::sync::PoisonError::into_inner) = mode;
                 self.filtering.set_filter(filter);
                 self.sync(world);
+                self.share_values_laterally(world);
                 return;
             }
         }
@@ -344,10 +345,8 @@ pub(super) fn trigger_paver(
         return false;
     };
     let pave_block = Block::from_state_id(pave_state);
-    let is_falling = matches!(
-        pave_block.name,
-        "sand" | "red_sand" | "gravel" | "soul_sand"
-    ) || pave_block.name.ends_with("_concrete_powder");
+    let is_falling = matches!(pave_block.name, "sand" | "red_sand" | "gravel")
+        || pave_block.name.ends_with("_concrete_powder");
     let max_depth = match mode {
         RollingMode::TunnelPave => 1,
         RollingMode::StraightFill | RollingMode::WideFill => ROLLER_FILL_DEPTH,
@@ -389,7 +388,10 @@ fn try_fill(
     }
     let (existing_block, existing_state) = world.get_block_and_state(&pos);
     let pave_block = Block::from_state_id(pave_state);
-    if existing_block.id == pave_block.id {
+    if existing_block.id == pave_block.id
+        || existing_block.name.contains("track")
+        || existing_block.hardness < 0.0
+    {
         return false;
     }
     if !existing_state.replaceable() && existing_state.get_block_collision_shapes().next().is_some()
@@ -398,6 +400,9 @@ fn try_fill(
     }
     if !super::entity::extract_one_matching(storages, filter) {
         return false;
+    }
+    if !existing_state.is_air() && !existing_state.replaceable() {
+        world.break_block(&pos, None, pumpkin_world::world::BlockFlags::NOTIFY_ALL);
     }
     world.set_block_state(
         &pos,

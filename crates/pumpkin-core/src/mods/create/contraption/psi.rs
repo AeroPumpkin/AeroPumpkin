@@ -717,6 +717,14 @@ impl PortableFluidInterfaceBlockEntity {
             .powered
     }
 
+    #[must_use]
+    pub(super) fn connected_entity_id(&self) -> Option<i32> {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .connected_entity_id
+    }
+
     pub(super) fn start_transferring_to(
         &self,
         world: &Arc<World>,
@@ -1123,7 +1131,13 @@ pub(super) fn tick_fluid_actor(
             *stall = true;
         }
     }
-    let _ = (entity_id, tanks);
+    if pfi.connected_entity_id() != Some(entity_id) {
+        let center = target_pos.to_centered_f64();
+        let diff = center - actor_pos;
+        let axis_vec = facing.to_offset().to_f64();
+        let proj = (diff.x * axis_vec.x + diff.y * axis_vec.y + diff.z * axis_vec.z).abs();
+        pfi.start_transferring_to(world, entity_id, tanks.to_vec(), (proj + 0.85) as f32);
+    }
     pfi.keep_alive();
     if pfi.transfer_timer() <= ANIMATION {
         *stall = false;

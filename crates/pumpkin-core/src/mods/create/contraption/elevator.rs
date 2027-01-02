@@ -1156,6 +1156,13 @@ impl BlockBehaviour for ElevatorPulleyBlock {
         kinetics::reset(args.world, args.position);
     }
 
+    fn use_with_item(&self, args: UseWithItemArgs<'_>) -> BlockActionResult {
+        if wrench::is_wrench(args.item_stack) {
+            return wrench::use_on(&args);
+        }
+        BlockActionResult::PassToDefaultBlockAction
+    }
+
     /// `useItemOn`: an empty hand starts or stops the elevator.
     fn normal_use(&self, args: NormalUseArgs<'_>) -> BlockActionResult {
         if !args.player.may_build() || args.player.get_entity().is_sneaking() {
@@ -1550,6 +1557,11 @@ impl ElevatorPulleyBlockEntity {
             return;
         }
         if !self.is_running() {
+            return;
+        }
+        if self.arrived.load(Ordering::Relaxed)
+            && self.target_offset(world) == self.offset().round() as i32
+        {
             return;
         }
         let cabin = self.cabin();

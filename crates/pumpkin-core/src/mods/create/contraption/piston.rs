@@ -278,6 +278,7 @@ impl MechanicalPistonBlockEntity {
     }
 
     pub(super) fn on_stall(&self, world: &Arc<World>) {
+        self.force_move.store(true, Ordering::Relaxed);
         self.tell(world);
     }
 
@@ -521,7 +522,7 @@ impl MechanicalPistonBlockEntity {
             && self.move_and_collide(world, c)
         {
             c.set_contraption_motion(Vector3::new(0.0, 0.0, 0.0));
-            let snapped = self.grid_offset(self.offset()) as f32;
+            let snapped = self.grid_offset(self.offset() - movement_speed) as f32;
             self.set_offset(snapped);
             self.reset_contraption_to_offset(world);
             self.try_disassemble(world, false);
@@ -791,7 +792,7 @@ impl BlockBehaviour for MechanicalPistonBlock {
     }
 
     fn broken(&self, args: BrokenArgs<'_>) {
-        if mods::state_prop(args.state.id, "state") == Some("extended")
+        if mods::state_prop(args.state.id, "state") != Some("retracted")
             && let Some(facing) = super::facing_of(args.state.id)
         {
             let drop = args.player.gamemode.load() != GameMode::Creative;
