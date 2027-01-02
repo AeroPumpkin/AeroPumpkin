@@ -220,6 +220,20 @@ impl FluidPipeBlockEntity {
         }
     }
 
+    /// Returns the fluid currently flowing through this pipe, if active.
+    #[must_use]
+    pub fn flowing_fluid(&self) -> FluidStack {
+        let v = self
+            .visual
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if v.ttl > 0 && !v.fluid.is_empty() {
+            v.fluid.clone()
+        } else {
+            FluidStack::EMPTY
+        }
+    }
+
     fn note_flow(
         &self,
         world: &Arc<World>,
@@ -347,6 +361,20 @@ impl SmartFluidPipeBlockEntity {
     pub fn allows_fluid(&self, fluid: &FluidStack) -> bool {
         let filter = self.filtering.filter();
         crate::mods::create::logistics::filter::test_fluid(&filter, fluid)
+    }
+
+    /// Returns the fluid currently flowing through this smart pipe, if active.
+    #[must_use]
+    pub fn flowing_fluid(&self) -> FluidStack {
+        let v = self
+            .visual
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if v.ttl > 0 && !v.fluid.is_empty() {
+            v.fluid.clone()
+        } else {
+            FluidStack::EMPTY
+        }
     }
 
     fn note_flow(

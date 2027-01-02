@@ -11,7 +11,7 @@ use std::sync::Arc;
 
 use pumpkin_data::item::Item;
 use pumpkin_data::item_stack::ItemStack;
-use pumpkin_data::sound::{Sound, SoundCategory};
+use pumpkin_data::sound::SoundCategory;
 use pumpkin_data::{Block, BlockDirection, BlockStateId, mods};
 use pumpkin_inventory::player::player_inventory::PlayerInventory;
 use pumpkin_nbt::tag::NbtTag;
@@ -439,6 +439,7 @@ pub fn collect_brush_positions(
             let range_sq = f64::from(range * range);
             let target_block_id = world.get_block(&center).id;
 
+            let face_axis = face.to_axis();
             let mut offsets = Vec::new();
             for dx in -1..=1 {
                 for dy in -1..=1 {
@@ -446,6 +447,17 @@ pub fn collect_brush_positions(
                         let manhattan = i32::abs(dx) + i32::abs(dy) + i32::abs(dz);
                         if manhattan == 0 || (!diagonals && manhattan > 1) {
                             continue;
+                        }
+                        // `SurfaceBrush`: stays on the 2D plane perpendicular to `face`.
+                        if surface {
+                            let along_face = match face_axis {
+                                pumpkin_data::block_properties::Axis::X => dx != 0,
+                                pumpkin_data::block_properties::Axis::Y => dy != 0,
+                                pumpkin_data::block_properties::Axis::Z => dz != 0,
+                            };
+                            if along_face {
+                                continue;
+                            }
                         }
                         offsets.push(Vector3::new(dx, dy, dz));
                     }
@@ -667,10 +679,15 @@ fn run_terrain_tool(
     face: BlockDirection,
     chosen_state: BlockStateId,
 ) {
+    let can_modify = |pos: &BlockPos| {
+        pos.0.y >= world.get_bottom_y()
+            && pos.0.y <= world.get_top_y()
+            && world.get_block(pos).hardness >= 0.0
+    };
     match tool {
         TerrainTool::Clear => {
             for &pos in positions {
-                if pos.0.y < world.get_bottom_y() || pos.0.y > world.get_top_y() {
+                if !can_modify(&pos) {
                     continue;
                 }
                 world.set_block_state(&pos, BlockStateId::AIR, BlockFlags::NOTIFY_ALL);
@@ -678,7 +695,7 @@ fn run_terrain_tool(
         }
         TerrainTool::Fill => {
             for &pos in positions {
-                if pos.0.y < world.get_bottom_y() || pos.0.y > world.get_top_y() {
+                if !can_modify(&pos) {
                     continue;
                 }
                 if world.get_block_state(&pos).replaceable() {
@@ -688,7 +705,7 @@ fn run_terrain_tool(
         }
         TerrainTool::Place => {
             for &pos in positions {
-                if pos.0.y < world.get_bottom_y() || pos.0.y > world.get_top_y() {
+                if !can_modify(&pos) {
                     continue;
                 }
                 world.set_block_state(&pos, chosen_state, BlockFlags::NOTIFY_ALL);
@@ -696,7 +713,7 @@ fn run_terrain_tool(
         }
         TerrainTool::Replace => {
             for &pos in positions {
-                if pos.0.y < world.get_bottom_y() || pos.0.y > world.get_top_y() {
+                if !can_modify(&pos) {
                     continue;
                 }
                 if !world.get_block_state(&pos).replaceable() {
@@ -711,7 +728,7 @@ fn run_terrain_tool(
                     continue;
                 }
                 let above = pos.up();
-                if above.0.y > world.get_top_y() {
+                if !can_modify(&above) {
                     continue;
                 }
                 if world.get_block_state(&above).replaceable() {
@@ -802,7 +819,10 @@ fn raycast_zapper(
 /// `ZapperInteractionHandler.trySelect`: left-clicking a block (or air toward a
 /// distant block via `create:left_click`) selects that block for the Worldshaper.
 pub fn try_select(player: &Player) -> bool {
-    if player.get_entity().is_sneaking() {
+    if !player.may_build()
+        || player.gamemode.load() != pumpkin_util::GameMode::Creative
+        || player.get_entity().is_sneaking()
+    {
         return false;
     }
     let mut stack = player.inventory.held_item();
@@ -829,12 +849,14 @@ pub fn try_select(player: &Player) -> bool {
     let slot = player.inventory.get_selected_slot() as usize;
     player.inventory.set_held_item(stack.clone());
     player.sync_hand_slot(slot, stack);
-    world.play_sound_fine(
-        Sound::EntityExperienceOrbPickup,
+    crate::mods::glue::play_named_sound(
+        &world,
+        "create:confirm",
         SoundCategory::Players,
         &player.get_entity().pos.load(),
         0.5,
         1.5,
+        None,
     );
     true
 }
@@ -933,7 +955,10 @@ impl ItemMetadata for WorldshaperItem {
 
 impl WorldshaperItem {
     fn activate(player: &Player, hand: Hand, yaw: f32, pitch: f32) -> bool {
-        if player.has_item_cooldown(HANDHELD_WORLDSHAPER) {
+        if !player.may_build()
+            || player.gamemode.load() != pumpkin_util::GameMode::Creative
+            || player.has_item_cooldown(HANDHELD_WORLDSHAPER)
+        {
             return false;
         }
         let stack = player.inventory.get_stack_in_hand(hand);
@@ -957,6 +982,15 @@ impl WorldshaperItem {
                 &TextComponent::translate("create.terrainzapper.shiftRightClickToSet", [])
                     .color_named(NamedColor::Red),
                 true,
+            );
+            crate::mods::glue::play_named_sound(
+                &player.world(),
+                "create:deny",
+                SoundCategory::Players,
+                &player.get_entity().pos.load(),
+                0.5,
+                1.0,
+                None,
             );
             return false;
         };

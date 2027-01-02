@@ -1148,12 +1148,17 @@ impl BlockBehaviour for FunnelBlock {
         handle_value_settings(&args);
     }
 
-    /// `FunnelBlock.entityInside`: an item entity entering the open half of a
-    /// collecting funnel goes into the attached inventory.
+    /// `FunnelBlock.entityInside`: an item or package entity entering the open
+    /// half of a collecting funnel goes into the attached inventory.
     fn on_entity_collision(&self, args: OnEntityCollisionArgs<'_>) {
-        let Some(item) = args.entity.cast_any().downcast_ref::<ItemEntity>() else {
+        let item = args.entity.cast_any().downcast_ref::<ItemEntity>();
+        let pkg = args
+            .entity
+            .cast_any()
+            .downcast_ref::<super::package_entity::PackageEntity>();
+        if item.is_none() && pkg.is_none() {
             return;
-        };
+        }
         let state = args.state.id;
         if mods::state_prop(state, "powered") == Some("true")
             || mods::state_prop(state, "extracting") == Some("true")
@@ -1192,6 +1197,20 @@ impl BlockBehaviour for FunnelBlock {
             return;
         }
 
+        if let Some(pkg) = pkg {
+            let box_stack = pkg.box_stack();
+            if box_stack.is_empty() {
+                return;
+            }
+            let remainder = try_insert(args.world, args.position, &box_stack, false);
+            if remainder.is_empty() {
+                pkg.consume();
+            }
+            return;
+        }
+        let Some(item) = item else {
+            return;
+        };
         let to_insert = {
             let stack = item
                 .get_item_stack()

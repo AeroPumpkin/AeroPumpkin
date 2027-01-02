@@ -350,11 +350,9 @@ impl JavaClient {
             let mut event = ChunkSend::new(player.world(), chunk.clone());
             server.plugin_manager.fire(&server, &mut event).await;
             if !event.cancelled {
-                player
-                    .world()
-                    .flush_dirty_block_entities(pumpkin_util::math::vector2::Vector2::new(
-                        chunk.x, chunk.z,
-                    ));
+                player.world().flush_dirty_block_entities(
+                    pumpkin_util::math::vector2::Vector2::new(chunk.x, chunk.z),
+                );
                 valid_chunks.push(chunk.clone());
             }
         }
@@ -1380,6 +1378,11 @@ impl JavaClient {
                     == crate::mods::create::displays::CONFIGURE_DATA_GATHERER
                 {
                     crate::mods::create::displays::handle_configure_data_gatherer(
+                        player,
+                        payload.data,
+                    );
+                } else if channel_str == crate::mods::create::logistics::filter::CONFIGURE_FILTER {
+                    crate::mods::create::logistics::filter::handle_configure_filter(
                         player,
                         payload.data,
                     );

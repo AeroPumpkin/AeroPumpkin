@@ -737,21 +737,103 @@ impl PotatoProjectileEntity {
             AmmoHitEffect::ChorusTeleport => {
                 let mut rng = rand::rng();
                 let base = entity.pos.load();
-                let dx = rng.random_range(-8.0..=8.0);
-                let dz = rng.random_range(-8.0..=8.0);
-                entity.set_pos(Vector3::new(base.x + dx, base.y, base.z + dz));
+                let world = entity.world.load();
+                for _ in 0..16 {
+                    let tx = base.x + rng.random_range(-8.0..=8.0);
+                    let ty = (base.y + rng.random_range(-8.0..=8.0)).clamp(
+                        f64::from(world.get_bottom_y() + 1),
+                        f64::from(world.get_top_y() - 2),
+                    );
+                    let tz = base.z + rng.random_range(-8.0..=8.0);
+                    let feet = BlockPos::floored(tx, ty, tz);
+                    if world.get_block_state(&feet.down()).is_solid()
+                        && world.get_block_state(&feet).replaceable()
+                        && world.get_block_state(&feet.up()).replaceable()
+                    {
+                        entity.set_pos(Vector3::new(tx, f64::from(feet.0.y), tz));
+                        world.play_sound_fine(
+                            Sound::ItemChorusFruitTeleport,
+                            SoundCategory::Players,
+                            &Vector3::new(tx, f64::from(feet.0.y), tz),
+                            1.0,
+                            1.0,
+                        );
+                        break;
+                    }
+                }
             }
         }
     }
 
     fn play_pop_sound(&self, world: &World, sticky: bool, pitch: f32) {
         let pos = self.thrown.entity.pos.load();
-        let sound = if sticky {
-            Sound::BlockSlimeBlockBreak
+        if sticky {
+            world.play_sound_fine(
+                Sound::BlockSlimeBlockBreak,
+                SoundCategory::Players,
+                &pos,
+                0.75,
+                pitch,
+            );
         } else {
-            Sound::EntityItemPickup
+            crate::mods::glue::play_named_sound(
+                world,
+                "create:potato_hit",
+                SoundCategory::Players,
+                &pos,
+                0.75,
+                pitch,
+                None,
+            );
+        }
+    }
+
+    fn try_plant_or_place_on_block(
+        &self,
+        world: &Arc<World>,
+        hit_pos: BlockPos,
+        face: BlockDirection,
+    ) {
+        let item_key = self
+            .stack
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .item
+            .registry_key;
+        let place_pos = hit_pos.offset(face.to_offset());
+        if !world.get_block_state(&place_pos).replaceable() {
+            return;
+        }
+        let target = match item_key {
+            "minecraft:potato"
+                if face == BlockDirection::Up
+                    && world.get_block(&hit_pos).id == Block::FARMLAND.id =>
+            {
+                Some(Block::POTATOES.default_state.id)
+            }
+            "minecraft:carrot"
+                if face == BlockDirection::Up
+                    && world.get_block(&hit_pos).id == Block::FARMLAND.id =>
+            {
+                Some(Block::CARROTS.default_state.id)
+            }
+            "minecraft:beetroot"
+                if face == BlockDirection::Up
+                    && world.get_block(&hit_pos).id == Block::FARMLAND.id =>
+            {
+                Some(Block::BEETROOTS.default_state.id)
+            }
+            "minecraft:melon" => Some(Block::MELON.default_state.id),
+            "minecraft:pumpkin" => Some(Block::PUMPKIN.default_state.id),
+            _ => None,
         };
-        world.play_sound_fine(sound, SoundCategory::Players, &pos, 0.75, pitch);
+        if let Some(state_id) = target {
+            world.set_block_state(
+                &place_pos,
+                state_id,
+                pumpkin_world::world::BlockFlags::NOTIFY_ALL,
+            );
+        }
     }
 
     fn maybe_recover_item(&self, world: &Arc<World>) {
@@ -834,7 +916,8 @@ impl EntityBase for PotatoProjectileEntity {
                 self.play_pop_sound(&world, ammo.sticky, ammo.sound_pitch);
                 self.maybe_recover_item(&world);
             }
-            ProjectileHit::Block { .. } => {
+            ProjectileHit::Block { pos, face, .. } => {
+                self.try_plant_or_place_on_block(&world, pos, face);
                 self.play_pop_sound(&world, ammo.sticky, ammo.sound_pitch);
                 self.maybe_recover_item(&world);
             }

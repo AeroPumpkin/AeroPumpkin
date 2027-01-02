@@ -111,6 +111,7 @@ pub fn register_items(items: &mut ItemRegistry) {
     items.register(kinetics::blocks::CogwheelItem::<true>);
     items.register(kinetics::blocks::ShaftItem);
     items.register(logistics::chute::ChuteItem);
+    items.register(logistics::filter::FilterItem);
     items.register(logistics::vault::ItemVaultItem);
     items.register(logistics::package::PackageItem);
     items.register(logistics::frogport::FrogportItem);

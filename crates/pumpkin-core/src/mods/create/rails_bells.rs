@@ -29,7 +29,7 @@ use crate::block::blocks::redstone::get_redstone_power;
 use crate::block::entities::BlockEntity;
 use crate::block::registry::BlockActionResult;
 use crate::block::{
-    BlockBehaviour, BlockMetadata, EmitsRedstonePowerArgs, GetComparatorOutputArgs,
+    BlockBehaviour, BlockMetadata, CanPlaceAtArgs, EmitsRedstonePowerArgs, GetComparatorOutputArgs,
     GetRedstonePowerArgs, GetStateForNeighborUpdateArgs, NormalUseArgs, OnNeighborUpdateArgs,
     OnPlaceArgs, OnStateReplacedArgs, PlacedArgs, UseWithItemArgs,
 };
@@ -252,6 +252,15 @@ impl BlockMetadata for ControllerRailBlock {
 }
 
 impl BlockBehaviour for ControllerRailBlock {
+    fn can_place_at(&self, args: CanPlaceAtArgs<'_>) -> bool {
+        let Some(world) = args.world else {
+            return true;
+        };
+        world
+            .get_block_state(&args.position.down())
+            .is_side_solid(BlockDirection::Up)
+    }
+
     fn on_place(&self, args: OnPlaceArgs<'_>) -> BlockStateId {
         let dir = args
             .player
@@ -298,14 +307,22 @@ impl BlockBehaviour for ControllerRailBlock {
             }
             let state = args.world.get_block_state_id(args.position);
             let shape = mods::state_prop(state, "shape").unwrap_or("north_south");
-            let next = match shape {
-                "north_south" => set_props(args.block, state, &[("shape", "east_west")]),
-                "east_west" => set_props(args.block, state, &[("shape", "north_south")]),
-                _ => set_props(
+            let backwards = flag(state, "backwards");
+            let next = match (shape, backwards) {
+                ("north_south" | "east_west", false) => {
+                    set_props(args.block, state, &[("backwards", "true")])
+                }
+                ("north_south", true) => set_props(
                     args.block,
                     state,
-                    &[("backwards", bool_str(!flag(state, "backwards")))],
+                    &[("shape", "east_west"), ("backwards", "false")],
                 ),
+                ("east_west", true) => set_props(
+                    args.block,
+                    state,
+                    &[("shape", "north_south"), ("backwards", "false")],
+                ),
+                _ => set_props(args.block, state, &[("backwards", bool_str(!backwards))]),
             };
             args.world
                 .set_block_state(args.position, next, BlockFlags::NOTIFY_ALL);
@@ -789,6 +806,9 @@ impl<const HAUNTED: bool> BlockBehaviour for CreateBellBlock<HAUNTED> {
                 ],
             );
         }
+        if !bell_has_support(args.world, args.position, args.state_id) {
+            return Block::AIR.default_state.id;
+        }
         args.state_id
     }
 
@@ -811,12 +831,18 @@ impl<const HAUNTED: bool> BlockBehaviour for CreateBellBlock<HAUNTED> {
     }
 
     fn normal_use(&self, args: NormalUseArgs<'_>) -> BlockActionResult {
+        let state = args.world.get_block_state_id(args.position);
+        if !bell_can_ring_from(state, *args.hit.face, args.hit.cursor_pos.y) {
+            return BlockActionResult::Pass;
+        }
         if let Some(bell) = bell_at(args.world, args.position) {
-            let dir = args
-                .player
-                .get_entity()
-                .get_horizontal_facing()
-                .to_block_direction();
+            let dir = bell_ring_dir(
+                *args.hit.face,
+                args.player
+                    .get_entity()
+                    .get_horizontal_facing()
+                    .to_block_direction(),
+            );
             if bell.ring(args.world, dir) {
                 return BlockActionResult::Success;
             }
@@ -828,18 +854,69 @@ impl<const HAUNTED: bool> BlockBehaviour for CreateBellBlock<HAUNTED> {
         if wrench::is_wrench(args.item_stack) {
             return wrench::use_on(&args);
         }
+        let state = args.world.get_block_state_id(args.position);
+        if !bell_can_ring_from(state, *args.hit.face, args.hit.cursor_pos.y) {
+            return BlockActionResult::PassToDefaultBlockAction;
+        }
         if let Some(bell) = bell_at(args.world, args.position) {
-            let dir = args
-                .player
-                .get_entity()
-                .get_horizontal_facing()
-                .to_block_direction();
+            let dir = bell_ring_dir(
+                *args.hit.face,
+                args.player
+                    .get_entity()
+                    .get_horizontal_facing()
+                    .to_block_direction(),
+            );
             if bell.ring(args.world, dir) {
                 return BlockActionResult::Success;
             }
         }
         BlockActionResult::PassToDefaultBlockAction
     }
+}
+
+/// Vanilla `BellBlock.isProperHit` / `canRingFrom`: validates click height and
+/// hit face against the bell's attachment and facing.
+fn bell_can_ring_from(state: BlockStateId, hit_face: BlockDirection, hit_y: f32) -> bool {
+    if hit_face == BlockDirection::Up || hit_y > 0.8124 {
+        return false;
+    }
+    let facing = facing_of(state).unwrap_or(BlockDirection::North);
+    match mods::state_prop(state, "attachment") {
+        Some("floor") => facing.to_axis() == hit_face.to_axis(),
+        Some("single_wall" | "double_wall") => {
+            hit_face.is_horizontal() && facing.to_axis() != hit_face.to_axis()
+        }
+        Some("ceiling") => hit_face.is_horizontal(),
+        _ => true,
+    }
+}
+
+const fn bell_ring_dir(hit_face: BlockDirection, fallback: BlockDirection) -> BlockDirection {
+    if hit_face.is_horizontal() {
+        hit_face.opposite()
+    } else {
+        fallback
+    }
+}
+
+fn bell_has_support(world: &World, pos: &BlockPos, state: BlockStateId) -> bool {
+    let facing = facing_of(state).unwrap_or(BlockDirection::North);
+    let attach_dir = match mods::state_prop(state, "attachment") {
+        Some("floor") => BlockDirection::Down,
+        Some("ceiling") => BlockDirection::Up,
+        Some("single_wall") => facing,
+        Some("double_wall") => {
+            let a = pos.offset(facing.to_offset());
+            let b = pos.offset(facing.opposite().to_offset());
+            return world.get_block_state(&a).is_side_solid(facing.opposite())
+                && world.get_block_state(&b).is_side_solid(facing);
+        }
+        _ => return true,
+    };
+    let support = pos.offset(attach_dir.to_offset());
+    world
+        .get_block_state(&support)
+        .is_side_solid(attach_dir.opposite())
 }
 
 /// `HauntedBellPulser`: sends S2C `create:soul_pulse` (distance 3) every 8 ticks

@@ -7,10 +7,11 @@
 
 use std::any::Any;
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
+use dashmap::DashMap;
 use pumpkin_data::block_transformer::AXE;
-use pumpkin_data::data_component_impl::{EnchantmentsImpl, EquipmentSlot};
+use pumpkin_data::data_component_impl::{CustomNameImpl, EnchantmentsImpl, EquipmentSlot};
 use pumpkin_data::effect::StatusEffect;
 use pumpkin_data::entity::EntityType;
 use pumpkin_data::item::Item;
@@ -535,6 +536,14 @@ impl Clearable for ToolboxInventory {
     }
 }
 
+/// Tracks which toolbox positions each player is currently linked to so
+/// `ToolboxEquipPacket` with `toolbox = None` can unequip them.
+static TOOLBOX_PLAYER_LINKS: OnceLock<DashMap<Uuid, Vec<BlockPos>>> = OnceLock::new();
+
+fn toolbox_player_links() -> &'static DashMap<Uuid, Vec<BlockPos>> {
+    TOOLBOX_PLAYER_LINKS.get_or_init(DashMap::new)
+}
+
 /// Create's `ToolboxBlockEntity` (`create:toolbox`).
 pub struct ToolboxBlockEntity {
     position: BlockPos,
@@ -566,17 +575,34 @@ impl ToolboxBlockEntity {
         be
     }
 
+    fn sync(&self, world: &Arc<World>) {
+        if let Some(be) = world.get_block_entity(&self.position) {
+            world.update_block_entity(&be);
+        }
+    }
+
     /// `ToolboxEquipPacket`: `player`'s selected hotbar slot tracks compartment
     /// `slot` of this toolbox from now on (`None` only unequips).
     pub fn equip(&self, player: &Player, slot: Option<usize>) {
         let hotbar = player.inventory.get_selected_slot() as usize;
+        let uid = player.gameprofile.id;
         let mut links = self
             .links
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        links.retain(|&(uid, _, _)| uid != player.gameprofile.id);
+        links.retain(|&(id, _, _)| id != uid);
         if let Some(slot) = slot {
-            links.push((player.gameprofile.id, hotbar, slot));
+            links.push((uid, hotbar, slot));
+            drop(links);
+            let mut entry = toolbox_player_links().entry(uid).or_default();
+            if !entry.contains(&self.position) {
+                entry.push(self.position);
+            }
+        } else {
+            drop(links);
+            if let Some(mut entry) = toolbox_player_links().get_mut(&uid) {
+                entry.retain(|p| *p != self.position);
+            }
         }
     }
 
@@ -672,8 +698,56 @@ impl BlockEntity for ToolboxBlockEntity {
 
     fn chunk_data_nbt(&self) -> Option<NbtCompound> {
         let mut nbt = NbtCompound::new();
+        self.write_nbt(&mut nbt);
         nbt.put_int("OpenCount", self.inv.open_count.load(Ordering::Relaxed));
         Some(nbt)
+    }
+
+    fn apply_item_components(&self, stack: &ItemStack) {
+        if let Some(inv_id) = mods::data_component_type_id(TOOLBOX_INVENTORY)
+            && let Some(NbtTag::Compound(comp)) = stack.get_modded_component(inv_id)
+        {
+            self.inv.read_nbt(comp);
+        }
+        if let Some(uuid_id) = mods::data_component_type_id(TOOLBOX_UUID)
+            && let Some(NbtTag::IntArray(arr)) = stack.get_modded_component(uuid_id)
+            && arr.len() == 4
+        {
+            let hi = (u64::from(arr[0] as u32) << 32) | u64::from(arr[1] as u32);
+            let lo = (u64::from(arr[2] as u32) << 32) | u64::from(arr[3] as u32);
+            *self
+                .inv
+                .uuid
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                Some(Uuid::from_u64_pair(hi, lo));
+        }
+    }
+
+    fn collect_item_components(&self, stack: &mut ItemStack) {
+        if let Some(inv_id) = mods::data_component_type_id(TOOLBOX_INVENTORY) {
+            let mut comp = NbtCompound::new();
+            self.inv.write_nbt(&mut comp);
+            stack.set_modded_component(inv_id, NbtTag::Compound(comp));
+        }
+        if let Some(uuid_id) = mods::data_component_type_id(TOOLBOX_UUID) {
+            let uid = *self
+                .inv
+                .uuid
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .get_or_insert_with(Uuid::new_v4);
+            let (hi, lo) = uid.as_u64_pair();
+            stack.set_modded_component(
+                uuid_id,
+                NbtTag::IntArray(vec![
+                    (hi >> 32) as i32,
+                    hi as i32,
+                    (lo >> 32) as i32,
+                    lo as i32,
+                ]),
+            );
+        }
     }
 
     fn as_any(&self) -> &dyn Any {
@@ -687,6 +761,8 @@ impl BlockEntity for ToolboxBlockEntity {
 
 struct ToolboxScreenHandler {
     inv: Arc<ToolboxInventory>,
+    world: Arc<World>,
+    pos: BlockPos,
     behaviour: ScreenHandlerBehaviour,
 }
 
@@ -711,6 +787,9 @@ impl ScreenHandler for ToolboxScreenHandler {
         self.default_on_closed(player);
         if !player.is_spectator() {
             self.inv.on_close();
+            if let Some(be) = self.world.get_block_entity(&self.pos) {
+                self.world.update_block_entity(&be);
+            }
         }
     }
 
@@ -738,6 +817,8 @@ impl ScreenHandler for ToolboxScreenHandler {
 
 struct ToolboxScreenFactory {
     inv: Arc<ToolboxInventory>,
+    world: Arc<World>,
+    pos: BlockPos,
 }
 
 impl ScreenHandlerFactory for ToolboxScreenFactory {
@@ -749,9 +830,14 @@ impl ScreenHandlerFactory for ToolboxScreenFactory {
     ) -> Option<SharedScreenHandler> {
         if !player.is_spectator() {
             self.inv.on_open();
+            if let Some(be) = self.world.get_block_entity(&self.pos) {
+                self.world.update_block_entity(&be);
+            }
         }
         let mut handler = ToolboxScreenHandler {
             inv: Arc::clone(&self.inv),
+            world: Arc::clone(&self.world),
+            pos: self.pos,
             behaviour: ScreenHandlerBehaviour::new(sync_id, None),
         };
         let inv: Arc<dyn Inventory> = Arc::clone(&self.inv) as Arc<dyn Inventory>;
@@ -798,8 +884,14 @@ pub fn handle_toolbox_equip(player: &Player, mut data: &[u8]) {
     let world = player.world();
     let Some(pos) = toolbox else {
         // No toolbox: unequip from every one tracking this player.
-        for (uid, _, _) in player_toolbox_links(player, &world) {
-            let _ = uid;
+        let positions = toolbox_player_links()
+            .remove(&player.gameprofile.id)
+            .map(|(_, v)| v)
+            .unwrap_or_default();
+        for tb_pos in positions {
+            if let Some(be) = toolbox_at(&world, &tb_pos) {
+                be.equip(player, None);
+            }
         }
         return;
     };
@@ -813,12 +905,7 @@ pub fn handle_toolbox_equip(player: &Player, mut data: &[u8]) {
         player,
         usize::try_from(slot).ok().filter(|s| *s < COMPARTMENTS),
     );
-}
-
-/// The toolboxes tracking `player`, from its persistent data.
-const fn player_toolbox_links(player: &Player, world: &Arc<World>) -> Vec<(Uuid, BlockPos, usize)> {
-    let _ = (player, world);
-    Vec::new()
+    be.sync(&world);
 }
 
 /// C2S `create:toolbox_dispose_all` (`ToolboxDisposeAllPacket`).
@@ -833,23 +920,20 @@ pub fn handle_toolbox_dispose_all(player: &Player, mut data: &[u8]) {
     let Some(be) = toolbox_at(&world, &pos) else {
         return;
     };
-    let linked: Vec<usize> = be
-        .links
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .iter()
-        .filter(|(uid, _, _)| *uid == player.gameprofile.id)
-        .map(|(_, hotbar, _)| *hotbar)
-        .collect();
-    for hotbar in linked {
-        let held = player.inventory.get_stack(hotbar);
+    for slot in 0..36 {
+        let held = player.inventory.get_stack(slot);
         if held.is_empty() {
             continue;
         }
+        let before = held.item_count;
         let rest = be.inv.insert(&held, false, true);
-        player.inventory.set_stack(hotbar, rest);
+        if rest.item_count != before {
+            player.inventory.set_stack(slot, rest.clone());
+            player.sync_hand_slot(slot, rest);
+        }
     }
     be.equip(player, None);
+    be.sync(&world);
 }
 
 /// Create's `ToolboxBlock` (the 16 dyed toolboxes).
@@ -883,6 +967,23 @@ impl BlockBehaviour for ToolboxBlock {
         if args.world.get_block_entity(args.position).is_none() {
             args.world
                 .add_block_entity(Arc::new(ToolboxBlockEntity::new(*args.position)));
+        }
+    }
+
+    fn player_placed(&self, args: PlayerPlacedArgs<'_>) {
+        let Some(be) = toolbox_at(args.world, args.position) else {
+            return;
+        };
+        let main = args.player.inventory.held_item();
+        let placed_stack = if TOOLBOXES.contains(&main.item.registry_key) {
+            Some(main)
+        } else {
+            let off = args.player.inventory.off_hand_item();
+            TOOLBOXES.contains(&off.item.registry_key).then_some(off)
+        };
+        if let Some(stack) = placed_stack {
+            be.apply_item_components(&stack);
+            be.sync(args.world);
         }
     }
 
@@ -930,6 +1031,8 @@ impl BlockBehaviour for ToolboxBlock {
         let extra = args.position.as_long().to_be_bytes();
         let factory = ToolboxScreenFactory {
             inv: Arc::clone(&be.inv),
+            world: Arc::clone(args.world),
+            pos: *args.position,
         };
         let _ = args
             .player
@@ -949,6 +1052,8 @@ pub struct BacktankBlockEntity {
     air: AtomicI32,
     timer: AtomicI32,
     capacity_level: AtomicI32,
+    custom_name: Mutex<Option<TextComponent>>,
+    enchantments: Mutex<Option<EnchantmentsImpl>>,
 }
 
 impl BacktankBlockEntity {
@@ -960,6 +1065,8 @@ impl BacktankBlockEntity {
             air: AtomicI32::new(0),
             timer: AtomicI32::new(0),
             capacity_level: AtomicI32::new(0),
+            custom_name: Mutex::new(None),
+            enchantments: Mutex::new(None),
         }
     }
 
@@ -1050,9 +1157,14 @@ impl BlockEntity for BacktankBlockEntity {
             return;
         }
         let increment = (((speed as i32) - 100) / 20).clamp(1, 5);
-        self.air
-            .store((air + increment).min(max), Ordering::Relaxed);
+        let new_air = (air + increment).min(max);
+        self.air.store(new_air, Ordering::Relaxed);
         world.update_neighbors(&self.position, None);
+        if new_air >= max
+            && let Some(be) = world.get_block_entity(&self.position)
+        {
+            world.update_block_entity(&be);
+        }
         self.timer.store(
             (128 - (speed / 5.0) as i32 - 108).clamp(0, 20),
             Ordering::Relaxed,
@@ -1092,23 +1204,59 @@ impl BlockEntity for BacktankBlockEntity {
         self
     }
 
-    /// `applyImplicitComponents`/`setPlacedBy`: the placed item's air.
+    /// `applyImplicitComponents`/`setPlacedBy`: preserves air, custom name, and
+    /// enchantments (including `create:capacity` level).
     fn apply_item_components(&self, stack: &ItemStack) {
-        read_air(stack).inspect(|air| self.air.store(*air, Ordering::Relaxed));
+        if let Some(enchants) = stack.get_data_component::<EnchantmentsImpl>() {
+            let cap = enchants
+                .enchantment
+                .iter()
+                .find(|(e, _)| e.name.contains("capacity"))
+                .map_or(0, |(_, lvl)| *lvl);
+            self.capacity_level.store(cap.max(0), Ordering::Relaxed);
+            *self
+                .enchantments
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(enchants.clone());
+        }
+        if let Some(name) = stack.get_data_component::<CustomNameImpl>() {
+            *self
+                .custom_name
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(name.name.clone());
+        }
+        let max = self.max_air();
+        read_air(stack).inspect(|air| self.air.store((*air).clamp(0, max), Ordering::Relaxed));
     }
 
-    /// `addComponents`/`getDrops`: the block's air goes back onto the item.
+    /// `addComponents`/`getDrops`: the block's air, name, and enchantments return to the item.
     fn collect_item_components(&self, stack: &mut ItemStack) {
         if let Some(id) = mods::data_component_type_id(BACKTANK_AIR) {
-            stack.set_modded_component(id, NbtTag::Int(self.air_level()));
+            stack.set_modded_component(id, NbtTag::Int(self.air_level().clamp(0, self.max_air())));
+        }
+        if let Some(name) = self
+            .custom_name
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+        {
+            stack.set_data_component(CustomNameImpl { name });
+        }
+        if let Some(enchants) = self
+            .enchantments
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+        {
+            stack.set_data_component(enchants);
         }
     }
 }
 
-/// `DivingHelmetItem.breatheUnderwater`: while a player wearing a diving helmet
-/// and pressurized backtank is underwater (or in lava with netherite diving
-/// gear), consumes 1 air every 20 ticks and keeps their air supply topped up
-/// (plus grants Fire Resistance in lava).
+/// `DivingHelmetItem.breatheUnderwater`: consumes backtank air while diving.
+///
+/// Tops up underwater air supply and grants Fire Resistance in lava when
+/// wearing a full fire-resistant netherite set.
 pub fn tick_backtank_breathing(player: &Player) {
     let world = player.world();
     let age = world
@@ -1141,8 +1289,16 @@ pub fn tick_backtank_breathing(player: &Player) {
     if !copper_tank && !netherite_tank {
         return;
     }
-    if in_lava && (!netherite_helm || !netherite_tank) {
-        return;
+    if in_lava {
+        let legs = equipment.get(&EquipmentSlot::LEGS);
+        let feet = equipment.get(&EquipmentSlot::FEET);
+        let full_fire_set = netherite_helm
+            && netherite_tank
+            && legs.item.registry_key.contains("netherite")
+            && feet.item.registry_key.contains("netherite");
+        if !full_fire_set {
+            return;
+        }
     }
     let Some(air_left) = read_air(&chest) else {
         return;
@@ -1151,10 +1307,13 @@ pub fn tick_backtank_breathing(player: &Player) {
         return;
     }
     if current_air < 300 {
-        player
-            .breath_manager
-            .air_supply
-            .store(300, Ordering::Relaxed);
+        drop(equipment);
+        player.breath_manager.reset(player);
+        equipment = player
+            .inventory()
+            .entity_equipment
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
     }
     if in_lava {
         player.living_entity.add_effect(Effect {
@@ -1167,7 +1326,7 @@ pub fn tick_backtank_breathing(player: &Player) {
             blend: false,
         });
     }
-    if age % 20 == 0 {
+    if age % 20 == 0 && player.gamemode.load() != GameMode::Creative {
         chest.set_modded_component(air_comp_id, NbtTag::Int((air_left - 1).max(0)));
         equipment.put(&EquipmentSlot::CHEST, chest.clone());
         drop(equipment);
@@ -1320,10 +1479,11 @@ pub fn handle_extendo_interact(player: &Arc<Player>, mut data: &[u8]) {
 // Cardboard Sword (`create:cardboard_sword`)
 // ---------------------------------------------------------------------------
 
-/// `CardboardSwordItem.cardboardSwordsCannotHurtYou`: non-arthropod living
-/// targets take zero damage, receive strong knockback + `create:knockback`
-/// packet (if a player), and passive mobs get Slowness X for 3 seconds.
-/// Returns `true` when the sword intercepted the attack.
+/// `CardboardSwordItem.cardboardSwordsCannotHurtYou`: intercepts sword hits.
+///
+/// Non-arthropod living targets take zero damage, receive strong knockback +
+/// `create:knockback` packet (if a player), and non-boss mobs get Slowness X
+/// for 3 seconds. Returns `true` when the sword intercepted the attack.
 pub fn handle_cardboard_sword_attack(
     attacker: &Player,
     victim: &Arc<dyn EntityBase>,
@@ -1375,7 +1535,11 @@ pub fn handle_cardboard_sword_attack(
                 client.try_enqueue_packet(encoded);
             }
         }
-    } else if victim.get_mob().is_some() {
+    } else if victim.get_mob().is_some()
+        && *et != EntityType::ENDER_DRAGON
+        && *et != EntityType::WITHER
+        && *et != EntityType::WARDEN
+    {
         living.add_effect(Effect {
             effect_type: &StatusEffect::SLOWNESS,
             duration: 60,
@@ -1387,13 +1551,21 @@ pub fn handle_cardboard_sword_attack(
         });
     }
 
-    attacker.world().play_sound_fine(
-        Sound::EntityPlayerAttackKnockback,
+    crate::mods::glue::play_named_sound(
+        &attacker.world(),
+        "create:cardboard_sword",
         SoundCategory::Players,
         &attacker.get_entity().pos.load(),
         0.75,
         1.85,
+        None,
     );
+    if attacker.get_entity().sprinting.load(Ordering::Relaxed) {
+        let vel = attacker.get_entity().velocity.load();
+        attacker
+            .get_entity()
+            .set_velocity(Vector3::new(vel.x * 0.6, vel.y, vel.z * 0.6));
+    }
     attacker.get_entity().set_sprinting(false);
     true
 }
@@ -1973,7 +2145,8 @@ pub fn handle_clipboard_edit(player: &Player, mut data: &[u8]) {
         Some(c) => updated.set_modded_component(id, NbtTag::Compound(c)),
         None => updated.remove_modded_component(id),
     }
-    player.inventory.set_stack(hotbar, updated);
+    player.inventory.set_stack(hotbar, updated.clone());
+    player.sync_hand_slot(hotbar, updated);
 }
 
 /// `BlockEntityConfigurationPacket`'s reach check (`canInteractWithBlock(pos, 20)`).
@@ -2039,8 +2212,14 @@ impl BlockBehaviour for ClipboardBlock {
         let Some(be) = clipboard_at(args.world, args.position) else {
             return;
         };
-        let held = args.player.inventory.held_item();
-        if is_clipboard(&held) {
+        let main = args.player.inventory.held_item();
+        let placed = if is_clipboard(&main) {
+            Some(main)
+        } else {
+            let off = args.player.inventory.off_hand_item();
+            is_clipboard(&off).then_some(off)
+        };
+        if let Some(held) = placed {
             be.apply_item_components(&held);
             let written = be
                 .content
@@ -2052,7 +2231,40 @@ impl BlockBehaviour for ClipboardBlock {
                 args.world
                     .set_block_state(args.position, next, BlockFlags::NOTIFY_ALL);
             }
+            be.sync(args.world);
         }
+    }
+
+    fn normal_use(&self, args: NormalUseArgs<'_>) -> BlockActionResult {
+        if !args.player.get_entity().is_sneaking() || !args.player.may_build() {
+            return BlockActionResult::Pass;
+        }
+        let Some(be) = clipboard_at(args.world, args.position) else {
+            return BlockActionResult::Pass;
+        };
+        let Some(item) = Item::from_registry_key(CLIPBOARD) else {
+            return BlockActionResult::Pass;
+        };
+        let mut stack = ItemStack::new(1, item);
+        be.collect_item_components(&mut stack);
+        offer_or_drop_stack(args.player.as_ref(), stack);
+        args.world
+            .set_block_state(args.position, BlockStateId::AIR, BlockFlags::NOTIFY_ALL);
+        args.world.play_sound_fine(
+            Sound::EntityItemPickup,
+            SoundCategory::Players,
+            &args.position.to_centered_f64(),
+            0.75,
+            1.0,
+        );
+        BlockActionResult::Success
+    }
+
+    fn use_with_item(&self, args: UseWithItemArgs<'_>) -> BlockActionResult {
+        if wrench::is_wrench(args.item_stack) {
+            return wrench::use_on(&args);
+        }
+        BlockActionResult::PassToDefaultBlockAction
     }
 }
 

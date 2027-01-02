@@ -1475,6 +1475,18 @@ impl BeltBlockEntity {
                 let Some(carrier) = as_belt(&carrier) else {
                     continue;
                 };
+                if let Some(pkg) = entity
+                    .cast_any()
+                    .downcast_ref::<crate::mods::create::logistics::package_entity::PackageEntity>(
+                ) {
+                    if !entity.get_entity().is_removed()
+                        && entity.get_entity().velocity.load().y <= 0.0
+                    {
+                        let index = belt.lock_chain().index;
+                        carrier.insert_package_entity(world, pkg, index);
+                    }
+                    continue;
+                }
                 if let Some(item) = entity.get_item_entity() {
                     if !item.get_entity().is_removed() && item.get_entity().velocity.load().y <= 0.0
                     {
@@ -1553,6 +1565,36 @@ impl BeltBlockEntity {
 
         let mut transported = TransportedItemStack::new(stack);
         transported.extra_count = overflow;
+        transported.inserted_at = segment;
+        let towards = if inventory.movement_positive {
+            -1.0
+        } else {
+            1.0
+        };
+        transported.belt_position = (segment as f32) + 0.5 + towards / 16.0;
+        transported.prev_belt_position = transported.belt_position;
+        inventory.to_insert.push(transported);
+        drop(inventory);
+        self.send_data(world);
+        true
+    }
+
+    fn insert_package_entity(
+        &self,
+        world: &Arc<World>,
+        pkg: &crate::mods::create::logistics::package_entity::PackageEntity,
+        segment: i32,
+    ) -> bool {
+        let mut inventory = self.lock_inventory();
+        if !inventory.can_insert_at_from_side(self, world, segment, BlockDirection::Up) {
+            return false;
+        }
+        let stack = pkg.box_stack();
+        if stack.is_empty() {
+            return false;
+        }
+        pkg.consume();
+        let mut transported = TransportedItemStack::new(stack);
         transported.inserted_at = segment;
         let towards = if inventory.movement_positive {
             -1.0
@@ -2457,12 +2499,39 @@ fn rides(entity: &crate::entity::Entity, other: &Arc<dyn EntityBase>) -> bool {
     })
 }
 
-/// `BeltMovementHandler.canBeTransported`: alive, and not a sneaking player.
+/// `BeltMovementHandler.canBeTransported`: alive, not a sneaking player, and
+/// not wearing Create diving boots (`DivingBootsItem` belt immunity).
 fn can_be_transported(entity: &Arc<dyn EntityBase>) -> bool {
-    entity.get_entity().is_alive()
-        && !entity
-            .get_player()
-            .is_some_and(|player| player.get_entity().is_sneaking())
+    if !entity.get_entity().is_alive() {
+        return false;
+    }
+    let boots_block = |stack: &ItemStack| {
+        matches!(
+            stack.item.registry_key,
+            "create:copper_diving_boots" | "create:netherite_diving_boots"
+        )
+    };
+    if let Some(player) = entity.get_player() {
+        if player.get_entity().is_sneaking() {
+            return false;
+        }
+        let feet = player
+            .inventory()
+            .entity_equipment
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&pumpkin_data::data_component_impl::EquipmentSlot::FEET);
+        return !boots_block(&feet);
+    }
+    if let Some(living) = entity.get_living_entity() {
+        let feet = living
+            .entity_equipment
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&pumpkin_data::data_component_impl::EquipmentSlot::FEET);
+        return !boots_block(&feet);
+    }
+    true
 }
 
 /// `BeltBlock.initBelt`: the chain the segment at `position` is in is

@@ -28,8 +28,8 @@ use crate::block::entities::BlockEntity;
 use crate::block::registry::BlockActionResult;
 use crate::block::{
     BlockBehaviour, BlockMetadata, CanPlaceAtArgs, GetStateForNeighborUpdateArgs, NormalUseArgs,
-    OnPlaceArgs, OnShortInteractArgs, OnStateReplacedArgs, PlacedArgs, SetValueSettingsArgs,
-    UseWithItemArgs,
+    OnNeighborUpdateArgs, OnPlaceArgs, OnShortInteractArgs, OnStateReplacedArgs, PlacedArgs,
+    SetValueSettingsArgs, UseWithItemArgs,
 };
 use crate::entity::EntityBase;
 use crate::mods::create::contraption::{direction_3d, direction_from_3d};
@@ -192,6 +192,13 @@ impl TunnelBlockEntity {
                     }
                 }
             }
+            // Java `SidedFilteringBehaviour` saves each side under its capitalized
+            // or lowercase direction name (e.g. `North` / `north`).
+            for (idx, (upper, lower)) in SIDE_NBT_NAMES.iter().enumerate() {
+                if let Some(comp) = nbt.get_compound(upper).or_else(|| nbt.get_compound(lower)) {
+                    tunnel.side_filters[idx].read_nbt(comp);
+                }
+            }
         }
         drop(d);
         tunnel
@@ -271,10 +278,12 @@ impl TunnelBlockEntity {
             sides.push(right);
             flaps.push(right);
         }
+        // `BrassTunnelBlockEntity.getAdjacent`: `leftSide` is CCW of positive axis
+        // (`right` from `axis_directions`), and `rightSide` is CW (`left`).
         let (connected_left, connected_right) = if self.brass {
             (
-                has_brass_tunnel_with_axis(world, self.position.offset(left.to_offset()), axis),
                 has_brass_tunnel_with_axis(world, self.position.offset(right.to_offset()), axis),
+                has_brass_tunnel_with_axis(world, self.position.offset(left.to_offset()), axis),
             )
         } else {
             (false, false)
@@ -401,17 +410,37 @@ impl TunnelBlockEntity {
             return;
         }
 
-        // Synchronize mode waits until every tunnel in the connected group holds a stack.
+        // Synchronize mode activates output across the whole group once every
+        // member holds a stack, and clears `synced_output_active` once all empty.
         let group = self.connected_brass_group(world);
         if mode == SelectionMode::Synchronize {
-            let all_ready = group.iter().all(|t| {
-                !t.data
+            let mut all_full = true;
+            let mut all_empty = true;
+            for t in &group {
+                let has_item = !t
+                    .data
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .stack_to_distribute
-                    .is_empty()
-            });
-            if !all_ready {
+                    .is_empty();
+                all_full &= has_item;
+                all_empty &= !has_item;
+            }
+            if all_full || all_empty {
+                let active = !all_empty;
+                for t in &group {
+                    t.data
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .synced_output_active = active;
+                }
+            }
+            let active = self
+                .data
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .synced_output_active;
+            if !active {
                 self.data
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -427,9 +456,11 @@ impl TunnelBlockEntity {
             .stack_to_distribute
             .clone();
 
-        // Gather candidate output targets across the connected brass group.
-        let mut filtered_targets: Vec<(Arc<Self>, BlockDirection, BlockPos)> = Vec::new();
-        let mut plain_targets: Vec<(Arc<Self>, BlockDirection, BlockPos)> = Vec::new();
+        // Gather candidate output targets across the connected brass group,
+        // keeping `can_accept` so forced modes wait on a blocked slot instead of
+        // silently skipping to another output.
+        let mut filtered_targets: Vec<(Arc<Self>, BlockDirection, BlockPos, bool)> = Vec::new();
+        let mut plain_targets: Vec<(Arc<Self>, BlockDirection, BlockPos, bool)> = Vec::new();
 
         for tunnel in &group {
             let t_belt_pos = tunnel.position.down();
@@ -456,24 +487,18 @@ impl TunnelBlockEntity {
                     continue;
                 }
                 let out_pos = t_belt_pos.offset(side.to_offset());
-                // Check target accepts at least 1 simulated item (or open belt end).
-                let ok = belt::direct_input_at(world, &out_pos).map_or(side == t_move, |direct| {
-                    belt::handle_insertion_stack(
-                        &direct,
-                        world,
-                        &stack.copy_with_count(1),
-                        side,
-                        true,
-                    )
-                    .is_empty()
-                });
-                if !ok {
+                let direct = belt::direct_input_at(world, &out_pos);
+                if direct.is_none() && side != t_move {
                     continue;
                 }
+                let can_accept = direct.is_none_or(|d| {
+                    belt::handle_insertion_stack(&d, world, &stack.copy_with_count(1), side, true)
+                        .is_empty()
+                });
                 if filter.filter().is_empty() {
-                    plain_targets.push((Arc::clone(tunnel), side, out_pos));
+                    plain_targets.push((Arc::clone(tunnel), side, out_pos, can_accept));
                 } else {
-                    filtered_targets.push((Arc::clone(tunnel), side, out_pos));
+                    filtered_targets.push((Arc::clone(tunnel), side, out_pos, can_accept));
                 }
             }
         }
@@ -493,6 +518,22 @@ impl TunnelBlockEntity {
         d.stack_to_distribute = remaining;
         d.distribution_progress = -1.0;
         drop(d);
+        if mode == SelectionMode::Synchronize
+            && group.iter().all(|t| {
+                t.data
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .stack_to_distribute
+                    .is_empty()
+            })
+        {
+            for t in &group {
+                t.data
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .synced_output_active = false;
+            }
+        }
         self.sync(world);
     }
 
@@ -500,62 +541,85 @@ impl TunnelBlockEntity {
         &self,
         world: &Arc<World>,
         mut stack: ItemStack,
-        targets: &[(Arc<Self>, BlockDirection, BlockPos)],
+        targets: &[(Arc<Self>, BlockDirection, BlockPos, bool)],
         mode: SelectionMode,
     ) -> ItemStack {
-        let count = targets.len();
-        if count == 0 || stack.is_empty() {
+        if targets.is_empty() || stack.is_empty() {
             return stack;
         }
-        let total = usize::from(stack.item_count);
         match mode {
-            SelectionMode::Split | SelectionMode::ForcedSplit => {
-                if mode == SelectionMode::ForcedSplit && total < count {
+            SelectionMode::ForcedSplit => {
+                if usize::from(stack.item_count) < targets.len()
+                    || targets.iter().any(|(_, _, _, ok)| !*ok)
+                {
                     return stack;
                 }
-                let base = (total / count).max(1);
-                let mut extra = total % count;
-                for (tunnel, side, out_pos) in targets {
-                    if stack.is_empty() {
-                        break;
-                    }
-                    let want =
-                        (base + usize::from(extra > 0)).min(usize::from(stack.item_count)) as u8;
-                    extra = extra.saturating_sub(1);
-                    let chunk = stack.copy_with_count(want);
-                    let left = emit_from_tunnel(world, tunnel, *side, *out_pos, chunk);
-                    let sent = want.saturating_sub(left.item_count);
-                    stack.decrement(sent);
-                }
+                split_across_targets(world, stack, targets)
             }
-            SelectionMode::RoundRobin | SelectionMode::ForcedRoundRobin => {
+            SelectionMode::Split => {
+                let open: Vec<_> = targets
+                    .iter()
+                    .filter(|(_, _, _, ok)| *ok)
+                    .cloned()
+                    .collect();
+                split_across_targets(world, stack, &open)
+            }
+            SelectionMode::ForcedRoundRobin => {
+                let count = targets.len();
+                let idx = self
+                    .data
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .previous_index
+                    % count;
+                let (tunnel, side, out_pos, can_accept) = &targets[idx];
+                if !*can_accept {
+                    return stack;
+                }
+                self.data
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .previous_index = (idx + 1) % count;
+                emit_from_tunnel(world, tunnel, *side, *out_pos, stack)
+            }
+            SelectionMode::RoundRobin => {
+                let open: Vec<_> = targets.iter().filter(|(_, _, _, ok)| *ok).collect();
+                if open.is_empty() {
+                    return stack;
+                }
                 let idx = {
                     let mut d = self
                         .data
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    let i = d.previous_index % count;
-                    d.previous_index = (i + 1) % count;
+                    let i = d.previous_index % open.len();
+                    d.previous_index = (i + 1) % open.len();
                     i
                 };
-                let (tunnel, side, out_pos) = &targets[idx];
-                stack = emit_from_tunnel(world, tunnel, *side, *out_pos, stack);
+                let (tunnel, side, out_pos, _) = open[idx];
+                emit_from_tunnel(world, tunnel, *side, *out_pos, stack)
             }
             SelectionMode::Randomize => {
-                let idx = rand::rng().random_range(0..count);
-                let (tunnel, side, out_pos) = &targets[idx];
-                stack = emit_from_tunnel(world, tunnel, *side, *out_pos, stack);
+                let open: Vec<_> = targets.iter().filter(|(_, _, _, ok)| *ok).collect();
+                if open.is_empty() {
+                    return stack;
+                }
+                let (tunnel, side, out_pos, _) = open[rand::rng().random_range(0..open.len())];
+                emit_from_tunnel(world, tunnel, *side, *out_pos, stack)
             }
             SelectionMode::PreferNearest | SelectionMode::Synchronize => {
-                for (tunnel, side, out_pos) in targets {
+                for (tunnel, side, out_pos, can_accept) in targets {
+                    if !*can_accept {
+                        continue;
+                    }
                     if stack.is_empty() {
                         break;
                     }
                     stack = emit_from_tunnel(world, tunnel, *side, *out_pos, stack);
                 }
+                stack
             }
         }
-        stack
     }
 
     fn drop_all(&self, world: &Arc<World>) {
@@ -573,6 +637,32 @@ impl TunnelBlockEntity {
             filter.destroy(world, &self.position);
         }
     }
+}
+
+fn split_across_targets(
+    world: &Arc<World>,
+    mut stack: ItemStack,
+    targets: &[(Arc<TunnelBlockEntity>, BlockDirection, BlockPos, bool)],
+) -> ItemStack {
+    let count = targets.len();
+    if count == 0 || stack.is_empty() {
+        return stack;
+    }
+    let total = usize::from(stack.item_count);
+    let base = (total / count).max(1);
+    let mut extra = total % count;
+    for (tunnel, side, out_pos, _) in targets {
+        if stack.is_empty() {
+            break;
+        }
+        let want = (base + usize::from(extra > 0)).min(usize::from(stack.item_count)) as u8;
+        extra = extra.saturating_sub(1);
+        let chunk = stack.copy_with_count(want);
+        let left = emit_from_tunnel(world, tunnel, *side, *out_pos, chunk);
+        let sent = want.saturating_sub(left.item_count);
+        stack.decrement(sent);
+    }
+    stack
 }
 
 fn emit_from_tunnel(
@@ -716,6 +806,13 @@ impl BlockEntity for TunnelBlockEntity {
                 })
                 .collect();
             nbt.put("Filters", NbtTag::List(filters));
+            for (i, (upper, _)) in SIDE_NBT_NAMES.iter().enumerate() {
+                if !self.side_filters[i].filter().is_empty() {
+                    let mut c = NbtCompound::new();
+                    self.side_filters[i].write_nbt(&mut c);
+                    nbt.put_compound(upper, c);
+                }
+            }
         }
     }
 
@@ -742,6 +839,13 @@ const HORIZONTAL_SIDES: [BlockDirection; 4] = [
     BlockDirection::South,
     BlockDirection::West,
     BlockDirection::East,
+];
+
+const SIDE_NBT_NAMES: [(&str, &str); 4] = [
+    ("North", "north"),
+    ("South", "south"),
+    ("West", "west"),
+    ("East", "east"),
 ];
 
 const fn side_index(dir: BlockDirection) -> Option<usize> {
@@ -999,6 +1103,15 @@ impl<const BRASS: bool> BlockBehaviour for TunnelBlock<BRASS> {
             return args.state_id;
         }
         set_props(args.block, args.state_id, &[("shape", new_shape)])
+    }
+
+    fn on_neighbor_update(&self, args: OnNeighborUpdateArgs<'_>) {
+        let below = args.position.down();
+        let (b, s) = args.world.get_block_and_state(&below);
+        if b.name != "create:belt" || mods::state_prop(s.id, "slope") != Some("horizontal") {
+            args.world
+                .break_block(args.position, None, BlockFlags::NOTIFY_ALL);
+        }
     }
 
     fn on_state_replaced(&self, args: OnStateReplacedArgs<'_>) {

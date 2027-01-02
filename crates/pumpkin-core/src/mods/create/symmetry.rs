@@ -383,6 +383,9 @@ fn consume_block_item(player: &Player, block: &Block) -> bool {
 /// `SymmetryHandler.onBlockPlaced`: mirrors a block placement if the player has
 /// an enabled Wand of Symmetry in their hotbar.
 pub fn on_block_placed(world: &Arc<World>, player: &Player, pos: BlockPos, state_id: BlockStateId) {
+    if !player.may_build() {
+        return;
+    }
     let Some(mirror) = find_enabled_wand(player) else {
         return;
     };
@@ -435,6 +438,9 @@ pub fn on_block_broken(
     pos: BlockPos,
     broken_block: &Block,
 ) {
+    if !player.may_build() {
+        return;
+    }
     let Some(mirror) = find_enabled_wand(player) else {
         return;
     };
@@ -472,6 +478,17 @@ pub fn on_block_broken(
         };
         if world.break_block(&mpos, Some(player), flags).is_some() {
             broken_positions.push(mpos);
+            if !creative {
+                let held = player.inventory.held_item();
+                if held.is_damageable() {
+                    let slot = player.inventory.get_selected_slot() as usize;
+                    player.damage_item_in_inventory_slot(
+                        slot,
+                        1,
+                        &pumpkin_data::data_component_impl::EquipmentSlot::MAIN_HAND,
+                    );
+                }
+            }
         }
     }
     if broken_positions.len() > 1 {
@@ -494,7 +511,13 @@ pub fn handle_configure_symmetry_wand(player: &Player, mut data: &[u8]) {
     let (Ok(x), Ok(y), Ok(z)) = (data.get_f64_be(), data.get_f64_be(), data.get_f64_be()) else {
         return;
     };
-    if !x.is_finite() || !y.is_finite() || !z.is_finite() {
+    if !x.is_finite()
+        || !y.is_finite()
+        || !z.is_finite()
+        || x.abs() > 30_000_000.0
+        || y.abs() > 30_000_000.0
+        || z.abs() > 30_000_000.0
+    {
         return;
     }
     let Ok(kind_str) = data.get_str_bounded(64) else {

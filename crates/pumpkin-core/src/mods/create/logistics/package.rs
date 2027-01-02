@@ -602,18 +602,25 @@ impl ItemBehaviour for PackageItem {
     /// a throw.
     fn normal_use(&self, _item: &Item, player: &Player) {
         let inventory = player.inventory();
-        let held = inventory.held_item();
-        if !is_package(&held) {
-            return;
-        }
+        let main = inventory.held_item();
+        let (hand, held) = if is_package(&main) {
+            (Hand::Right, main)
+        } else {
+            let off = inventory.get_stack_in_hand(Hand::Left);
+            if is_package(&off) {
+                (Hand::Left, off)
+            } else {
+                return;
+            }
+        };
         if player.get_entity().is_sneaking() {
             let mut held = held;
-            unpack_in_hand(player, &mut held, Hand::Right);
+            unpack_in_hand(player, &mut held, hand);
             return;
         }
         player
             .living_entity
-            .set_active_hand(Hand::Right, held, Self::USE_DURATION);
+            .set_active_hand(hand, held, Self::USE_DURATION);
     }
 
     fn on_stopped_using(&self, stack: &ItemStack, player: &Player) {
@@ -639,7 +646,12 @@ impl ItemBehaviour for PackageItem {
         _server: &crate::server::Server,
     ) -> BlockActionResult {
         if player.get_entity().is_sneaking() {
-            unpack_in_hand(player, item, Hand::Right);
+            let hand = if is_package(&player.inventory().held_item()) {
+                Hand::Right
+            } else {
+                Hand::Left
+            };
+            unpack_in_hand(player, item, hand);
             return BlockActionResult::Success;
         }
         let world = player.world();

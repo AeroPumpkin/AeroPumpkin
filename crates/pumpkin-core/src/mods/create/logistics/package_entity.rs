@@ -50,6 +50,8 @@ pub struct PackageEntity {
     /// `box`: the package item this entity is.
     box_stack: Mutex<ItemStack>,
     insertion_delay: AtomicI32,
+    /// `PackageEntity` fire/burn health (5 HP before popping).
+    health: AtomicI32,
 }
 
 impl PackageEntity {
@@ -59,6 +61,7 @@ impl PackageEntity {
             entity,
             box_stack: Mutex::new(ItemStack::EMPTY.clone()),
             insertion_delay: AtomicI32::new(INSERTION_DELAY),
+            health: AtomicI32::new(5),
         });
         package.set_box(stack);
         package
@@ -99,7 +102,14 @@ impl PackageEntity {
             entity,
             box_stack: Mutex::new(ItemStack::EMPTY.clone()),
             insertion_delay: AtomicI32::new(INSERTION_DELAY),
+            health: AtomicI32::new(5),
         })
+    }
+
+    /// Consumes this package entity when a belt, depot, chute, funnel, or
+    /// ejector absorbs it into its block inventory.
+    pub fn consume(&self) {
+        self.entity.remove();
     }
 
     /// `getBox`.
@@ -222,9 +232,14 @@ pub fn release_throw(player: &Player, stack: &ItemStack) {
     );
     if player.gamemode.load() != pumpkin_util::GameMode::Creative {
         let inventory = player.inventory();
-        let mut held = inventory.held_item();
+        let hand = if package::is_package(&inventory.held_item()) {
+            pumpkin_util::Hand::Right
+        } else {
+            pumpkin_util::Hand::Left
+        };
+        let mut held = inventory.get_stack_in_hand(hand);
         held.decrement(1);
-        inventory.set_stack_in_hand(pumpkin_util::Hand::Right, held);
+        inventory.set_stack_in_hand(hand, held);
     }
     let look = Vector3::from_yaw_pitch(entity.yaw.load(), entity.pitch.load());
     let motion = look * f64::from(speed * 2.0);
@@ -303,11 +318,12 @@ impl EntityBase for PackageEntity {
         true
     }
 
-    /// `hurt`: a fall or a wall does nothing to a box; anything else pops it.
+    /// `hurt`: falls/walls ignored, void discards without dropping, fire burns
+    /// over 5 HP, and player attacks require `may_build()`.
     fn damage_with_context(
         &self,
         _caller: &dyn EntityBase,
-        _amount: f32,
+        amount: f32,
         damage_type: DamageType,
         _position: Option<Vector3<f64>>,
         _source: Option<&dyn EntityBase>,
@@ -320,6 +336,25 @@ impl EntityBase for PackageEntity {
             )
         {
             return false;
+        }
+        if let Some(player) = cause.and_then(EntityBase::get_player)
+            && !player.may_build()
+        {
+            return false;
+        }
+        if damage_type == DamageType::OUT_OF_WORLD {
+            self.entity.remove();
+            return true;
+        }
+        if matches!(
+            damage_type,
+            DamageType::IN_FIRE | DamageType::ON_FIRE | DamageType::LAVA | DamageType::CACTUS
+        ) {
+            let dmg = amount.ceil().max(1.0) as i32;
+            let left = self.health.fetch_sub(dmg, Ordering::Relaxed) - dmg;
+            if left > 0 {
+                return true;
+            }
         }
         let world = self.entity.world.load_full();
         self.destroy(&world);

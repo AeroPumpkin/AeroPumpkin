@@ -179,10 +179,7 @@ impl SmartObserverBlockEntity {
 
     fn matches_fluid(&self, fluid: &fluids::FluidStack) -> bool {
         let fstack = self.filtering.filter();
-        if fstack.is_empty() {
-            return true;
-        }
-        fluids::fluid_from_item(&fstack).is_some_and(|(expected, _)| expected.same_fluid(fluid))
+        filter::test_fluid(&fstack, fluid)
     }
 
     fn sync(&self, world: &Arc<World>) {
@@ -279,6 +276,25 @@ impl BlockEntity for SmartObserverBlockEntity {
                     self.activate(world, 6);
                     return;
                 }
+            }
+        }
+
+        // 6. Flowing fluid pipe (`FluidTransportBehaviour.getProvidedOutwardFluid`).
+        if let Some(be) = world.get_block_entity(&target_pos) {
+            let flowing = be
+                .as_any()
+                .downcast_ref::<fluids::pipe::FluidPipeBlockEntity>()
+                .map(fluids::pipe::FluidPipeBlockEntity::flowing_fluid)
+                .or_else(|| {
+                    be.as_any()
+                        .downcast_ref::<fluids::pipe::SmartFluidPipeBlockEntity>()
+                        .map(fluids::pipe::SmartFluidPipeBlockEntity::flowing_fluid)
+                });
+            if let Some(f) = flowing
+                && !f.is_empty()
+                && self.matches_fluid(&f)
+            {
+                self.activate(world, 6);
             }
         }
     }

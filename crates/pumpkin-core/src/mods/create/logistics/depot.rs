@@ -708,6 +708,28 @@ fn on_use(
 /// `SharedDepotBlockMethods.onLanded`: an item entity that falls onto the
 /// depot is put on it.
 fn on_landed(world: &Arc<World>, position: &BlockPos, entity: &dyn EntityBase) {
+    if let Some(pkg) = entity
+        .cast_any()
+        .downcast_ref::<super::package_entity::PackageEntity>()
+    {
+        if !entity.get_entity().is_alive() {
+            return;
+        }
+        let stack = pkg.box_stack();
+        if !stack.is_empty()
+            && let Some(depot) = depot_at(world, position)
+            && depot
+                .try_inserting_from_side(
+                    &TransportedItemStack::new(stack),
+                    BlockDirection::Down,
+                    false,
+                )
+                .is_empty()
+        {
+            pkg.consume();
+        }
+        return;
+    }
     let Some(item) = entity.cast_any().downcast_ref::<ItemEntity>() else {
         return;
     };

@@ -1003,6 +1003,20 @@ impl BlockBehaviour for WeightedEjectorBlock {
         let Some(ejector) = ejector_at(&world, &pos) else {
             return;
         };
+        if let Some(pkg) = args
+            .entity
+            .cast_any()
+            .downcast_ref::<super::package_entity::PackageEntity>()
+        {
+            if base.is_alive() {
+                let stack = pkg.box_stack();
+                if !stack.is_empty() && ejector.insert(0, &stack, false).is_empty() {
+                    pkg.consume();
+                    ejector.sync(&world);
+                }
+            }
+            return;
+        }
         if let Some(item_entity) = args.entity.get_item_entity() {
             let stack = item_entity
                 .get_item_stack()

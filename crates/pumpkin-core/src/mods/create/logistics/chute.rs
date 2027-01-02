@@ -829,9 +829,6 @@ fn schedule_chute_tick(world: &Arc<World>, at: &BlockPos) {
 /// `AbstractChuteBlock.updateEntityAfterFallOn`: an item entity that lands
 /// on a chute goes into it.
 fn item_lands(world: &Arc<World>, entity: &dyn EntityBase) {
-    let Some(item) = entity.cast_any().downcast_ref::<ItemEntity>() else {
-        return;
-    };
     let base = entity.get_entity();
     let at = base
         .pos
@@ -845,6 +842,25 @@ fn item_lands(world: &Arc<World>, entity: &dyn EntityBase) {
     if !belt::can_insert_from_side(&input, world, BlockDirection::Up) {
         return;
     }
+    if let Some(pkg) = entity
+        .cast_any()
+        .downcast_ref::<super::package_entity::PackageEntity>()
+    {
+        if !base.is_alive() {
+            return;
+        }
+        let stack = pkg.box_stack();
+        if !stack.is_empty()
+            && belt::handle_insertion_stack(&input, world, &stack, BlockDirection::Up, false)
+                .is_empty()
+        {
+            pkg.consume();
+        }
+        return;
+    }
+    let Some(item) = entity.cast_any().downcast_ref::<ItemEntity>() else {
+        return;
+    };
     let taken = {
         let stack = item
             .get_item_stack()

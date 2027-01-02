@@ -557,7 +557,8 @@ impl BlockBehaviour for NixieTubeBlock {
                 let prev_be = args.world.get_block_entity(&p);
                 args.world.set_block_state(&p, next, BlockFlags::NOTIFY_ALL);
                 if let Some(be) = prev_be {
-                    args.world.add_block_entity(be);
+                    args.world.add_block_entity(Arc::clone(&be));
+                    args.world.update_block_entity(&be);
                 }
             }
             args.world.play_sound_fine(
@@ -837,9 +838,11 @@ impl FlapDisplayBlockEntity {
         let left = facing.rotate_clockwise();
         let right = left.opposite();
         let left_pos = self.position.offset(left.to_offset());
+        let left_state = world.get_block_state_id(&left_pos);
         let is_ctrl = !flag(state, "up")
             && (!is_display_board(world.get_block(&left_pos).name)
-                || world.get_block_state_id(&left_pos) != state);
+                || facing_of(left_state) != Some(facing)
+                || flag(left_state, "up"));
 
         let (x_size, y_size) = if is_ctrl {
             let mut x = 1;
@@ -1267,6 +1270,7 @@ impl BlockBehaviour for FlapDisplayBlock {
 struct DisplayLinkData {
     target_offset: BlockPos,
     target_line: i32,
+    target_type: Option<String>,
     source_id: Option<String>,
     source_config: NbtCompound,
     refresh_ticks: i32,
@@ -1277,6 +1281,7 @@ impl Default for DisplayLinkData {
         Self {
             target_offset: BlockPos::new(0, 0, 0),
             target_line: 0,
+            target_type: None,
             source_id: None,
             source_config: NbtCompound::new(),
             refresh_ticks: 0,
@@ -1311,6 +1316,7 @@ impl DisplayLinkBlockEntity {
         d.target_offset = inventory::read_block_pos(nbt, "TargetOffset")
             .unwrap_or_else(|| BlockPos::new(0, 0, 0));
         d.target_line = nbt.get_int("TargetLine").unwrap_or(0).max(0);
+        d.target_type = nbt.get_string("TargetType").map(str::to_owned);
         if let Some(src) = nbt.get_compound("Source") {
             d.source_id = src.get_string("Id").map(str::to_owned);
             d.source_config = src.clone();
@@ -1330,11 +1336,43 @@ impl DisplayLinkBlockEntity {
     }
 
     pub fn set_target_offset(&self, world: &Arc<World>, offset: BlockPos) {
-        self.data
+        let target_pos = BlockPos(self.position.0 + offset.0);
+        let ttype = target_type_id(world, &target_pos).map(str::to_owned);
+        let mut d = self
+            .data
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        d.target_offset = offset;
+        d.target_type = ttype;
+        drop(d);
+        self.sync(world);
+    }
+
+    pub fn reset_stopwatch_if_active(&self, world: &Arc<World>) {
+        let age = world
+            .level_time
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .target_offset = offset;
-        self.sync(world);
+            .world_age;
+        let changed = {
+            let mut d = self
+                .data
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if matches!(
+                d.source_id.as_deref(),
+                Some("create:stopwatch" | "cuckoo_clock_source_stop_watch")
+            ) {
+                d.source_config.put_long("StartTime", age);
+                true
+            } else {
+                false
+            }
+        };
+        if changed {
+            self.sync(world);
+            self.update_gathered_data(world);
+        }
     }
 
     fn source_pos(&self, world: &World) -> BlockPos {
@@ -1362,6 +1400,7 @@ impl DisplayLinkBlockEntity {
                 }
             }
         }
+        self.sync(world);
         self.update_gathered_data(world);
     }
 
@@ -1379,6 +1418,10 @@ impl DisplayLinkBlockEntity {
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             if d.source_id.is_none() {
                 d.source_id = default_source_for_block(world, &src_pos).map(str::to_owned);
+            }
+            let tpos = BlockPos(self.position.0 + d.target_offset.0);
+            if d.target_offset != BlockPos::new(0, 0, 0) {
+                d.target_type = target_type_id(world, &tpos).map(str::to_owned);
             }
             (
                 d.target_offset,
@@ -1577,13 +1620,102 @@ fn evaluate_display_source(
                 .unwrap_or_default();
             vec![with_label(text)]
         }
+        "accumulate_items" | "brass_tunnel_source_accumulate_items" => {
+            let total: i32 = inventory::handler_at(world, src_pos).map_or(0, |h| {
+                (0..h.slots())
+                    .map(|s| i32::from(h.stack_in_slot(s).item_count))
+                    .sum()
+            });
+            vec![with_label(total.to_string())]
+        }
+        "current_floor" | "elevator_contact_source_current_floor" => {
+            let text = world
+                .get_block_entity(src_pos)
+                .map(|be| {
+                    let mut nbt = NbtCompound::new();
+                    be.write_nbt(&mut nbt);
+                    nbt.get_string("ShortName")
+                        .or_else(|| nbt.get_string("LongName"))
+                        .unwrap_or("")
+                        .to_owned()
+                })
+                .unwrap_or_default();
+            vec![with_label(text)]
+        }
+        "gauge_status" | "factory_gauge_source" => {
+            let text = world
+                .get_block_entity(src_pos)
+                .map(|be| {
+                    let mut nbt = NbtCompound::new();
+                    be.write_nbt(&mut nbt);
+                    let mut parts = Vec::new();
+                    for slot in ["top_left", "top_right", "bottom_left", "bottom_right"] {
+                        if let Some(comp) = nbt.get_compound(slot) {
+                            let count = comp.get_int("Count").unwrap_or(0);
+                            let in_stock = comp.get_int("LastReportedLevelInStorage").unwrap_or(0);
+                            parts.push(format!("{in_stock}/{count}"));
+                        }
+                    }
+                    parts.join(" ")
+                })
+                .unwrap_or_default();
+            vec![with_label(text)]
+        }
+        "enchant_power" | "enchant_power_display_source" => {
+            let mut shelves = 0i32;
+            for dx in -2..=2 {
+                for dz in -2..=2 {
+                    if i32::abs(dx) != 2 && i32::abs(dz) != 2 {
+                        continue;
+                    }
+                    let mid =
+                        BlockPos::new(src_pos.0.x + dx / 2, src_pos.0.y, src_pos.0.z + dz / 2);
+                    if world.get_block(&mid).id != Block::AIR.id {
+                        continue;
+                    }
+                    for dy in 0..=1 {
+                        let shelf =
+                            BlockPos::new(src_pos.0.x + dx, src_pos.0.y + dy, src_pos.0.z + dz);
+                        if world.get_block(&shelf).id == Block::BOOKSHELF.id {
+                            shelves += 1;
+                        }
+                    }
+                }
+            }
+            let level = (shelves.min(15) * 2).min(30);
+            vec![with_label(level.to_string())]
+        }
+        "entity_name" | "entity_name_display_source" => {
+            let box_ = pumpkin_util::math::boundingbox::BoundingBox::new(
+                src_pos.to_f64(),
+                Vector3::new(
+                    f64::from(src_pos.0.x) + 1.0,
+                    f64::from(src_pos.0.y) + 1.5,
+                    f64::from(src_pos.0.z) + 1.0,
+                ),
+            );
+            let name = world
+                .get_entities_at_box(&box_)
+                .into_iter()
+                .find_map(|e| {
+                    e.get_player().map_or_else(
+                        || {
+                            e.get_living_entity()
+                                .map(|l| l.entity.entity_type.resource_name.to_owned())
+                        },
+                        |p| Some(p.gameprofile.name.clone()),
+                    )
+                })
+                .unwrap_or_default();
+            vec![with_label(name)]
+        }
         _ => vec![with_label(String::new())],
     }
 }
 
 fn target_type_id(world: &World, target_pos: &BlockPos) -> Option<&'static str> {
     let block = world.get_block(target_pos);
-    if block.name == DISPLAY_BOARD {
+    if is_display_board(block.name) {
         Some("create:display_board")
     } else if is_nixie_block(block.name) {
         Some("create:nixie_tube")
@@ -1603,7 +1735,7 @@ fn write_to_display_target(
     lines: &[String],
 ) -> bool {
     let block = world.get_block(target_pos);
-    if block.name == DISPLAY_BOARD
+    if is_display_board(block.name)
         && let Some(be) = flap_display_at(world, target_pos)
         && let Some(ctrl) = be.find_controller(world)
     {
@@ -1721,6 +1853,9 @@ impl BlockEntity for DisplayLinkBlockEntity {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         inventory::write_block_pos(nbt, "TargetOffset", d.target_offset);
         nbt.put_int("TargetLine", d.target_line);
+        if let Some(ref ttype) = d.target_type {
+            nbt.put_string("TargetType", ttype.clone());
+        }
         if let Some(ref sid) = d.source_id {
             let mut src = d.source_config.clone();
             src.put_string("Id", sid.clone());
@@ -1834,8 +1969,12 @@ impl BlockBehaviour for DisplayLinkBlock {
             let next = set_props(args.block, state, &[("powered", bool_str(powered))]);
             args.world
                 .set_block_state(args.position, next, BlockFlags::NOTIFY_ALL);
-            if !powered && let Some(link) = display_link_at(args.world, args.position) {
-                link.update_gathered_data(args.world);
+            if let Some(link) = display_link_at(args.world, args.position) {
+                if powered {
+                    link.reset_stopwatch_if_active(args.world);
+                } else {
+                    link.update_gathered_data(args.world);
+                }
             }
         }
     }

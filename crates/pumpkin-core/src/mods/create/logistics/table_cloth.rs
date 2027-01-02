@@ -114,13 +114,32 @@ impl TableClothBlockEntity {
         cloth
     }
 
+    /// `TableClothBlockEntity.isShop`: `!requestData.encodedRequest().isEmpty()`.
+    /// Java always writes an empty `RequestData` compound on decorative cloths,
+    /// so presence alone is not enough.
     #[must_use]
     pub fn is_shop(&self) -> bool {
-        self.data
+        let d = self
+            .data
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .request_data
-            .is_some()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(ref req) = d.request_data else {
+            return false;
+        };
+        if let Some(encoded) = req
+            .get_compound("encoded_request")
+            .or_else(|| req.get_compound("EncodedRequest"))
+        {
+            if let Some(ordered) = encoded.get_compound("ordered_stacks")
+                && let Some(entries) = ordered.get_list("entries")
+            {
+                return !entries.is_empty();
+            }
+            if let Some(entries) = encoded.get_list("entries") {
+                return !entries.is_empty();
+            }
+        }
+        false
     }
 
     fn sync(&self, world: &Arc<World>) {

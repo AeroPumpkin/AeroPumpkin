@@ -1204,7 +1204,7 @@ impl BlockBehaviour for PlacardBlock {
         if held.is_empty() || in_hand.is_empty() || flag(state, "powered") {
             return BlockActionResult::Fail;
         }
-        if !in_hand.are_items_and_components_equal(&held) {
+        if !super::logistics::filter::test_filter_stack_public(&held, &in_hand) {
             play_named_sound(
                 args.world,
                 "create:deny",
@@ -2089,6 +2089,30 @@ impl BlockBehaviour for CopycatBlock {
         }
     }
 
+    fn normal_use(&self, args: NormalUseArgs<'_>) -> BlockActionResult {
+        if !args.player.may_build() {
+            return BlockActionResult::Pass;
+        }
+        let mut offhand = args
+            .player
+            .inventory()
+            .get_stack_in_hand(pumpkin_util::Hand::Left);
+        if offhand.is_empty() {
+            return BlockActionResult::Pass;
+        }
+        if apply_copycat_material(args.world, args.position, args.player, &mut offhand) {
+            args.player
+                .inventory()
+                .set_stack_in_hand(pumpkin_util::Hand::Left, offhand.clone());
+            args.player.sync_hand_slot(
+                pumpkin_inventory::player::player_inventory::PlayerInventory::OFF_HAND_SLOT,
+                offhand,
+            );
+            return BlockActionResult::SuccessServer;
+        }
+        BlockActionResult::Pass
+    }
+
     fn use_with_item(&self, args: UseWithItemArgs<'_>) -> BlockActionResult {
         if wrench::is_wrench(args.item_stack) {
             if let Some(entity) = args.world.get_block_entity(args.position)
@@ -2120,48 +2144,60 @@ impl BlockBehaviour for CopycatBlock {
         if !args.player.may_build() || args.item_stack.is_empty() {
             return BlockActionResult::PassToDefaultBlockAction;
         }
-        let Some(mat_block) = Block::from_item_id(args.item_stack.item.id) else {
-            return BlockActionResult::PassToDefaultBlockAction;
-        };
-        if mat_block.name.starts_with("create:copycat_")
-            || mat_block.name.starts_with("copycats:")
-            || !(mat_block.default_state.is_full_cube() || mat_block.default_state.is_solid())
-            || mods::block_has_tag(mat_block, "create:copycat_deny")
-        {
-            return BlockActionResult::Pass;
+        if apply_copycat_material(args.world, args.position, args.player, args.item_stack) {
+            BlockActionResult::SuccessServer
+        } else {
+            BlockActionResult::Pass
         }
-        let Some(entity) = args.world.get_block_entity(args.position) else {
-            return BlockActionResult::Pass;
-        };
-        let Some(copycat) = entity.as_any().downcast_ref::<CopycatBlockEntity>() else {
-            return BlockActionResult::Pass;
-        };
-        if copycat.has_custom_material() {
-            return BlockActionResult::Pass;
-        }
-        *copycat
-            .material
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = mat_block.default_state.id;
-        *copycat
-            .consumed
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) =
-            args.item_stack.copy_with_count(1);
-        if args.player.gamemode.load() != GameMode::Creative {
-            args.item_stack.decrement(1);
-        }
-        let shown = args.world.shown_position(args.position);
-        args.world.play_sound_fine(
-            Sound::BlockStonePlace,
-            SoundCategory::Blocks,
-            &shown,
-            1.0,
-            0.75,
-        );
-        copycat.tell(args.world);
-        BlockActionResult::SuccessServer
     }
+}
+
+fn apply_copycat_material(
+    world: &Arc<World>,
+    position: &BlockPos,
+    player: &Player,
+    item_stack: &mut ItemStack,
+) -> bool {
+    let Some(mat_block) = Block::from_item_id(item_stack.item.id) else {
+        return false;
+    };
+    if mat_block.name.starts_with("create:copycat_")
+        || mat_block.name.starts_with("copycats:")
+        || !(mat_block.default_state.is_full_cube() || mat_block.default_state.is_solid())
+        || mods::block_has_tag(mat_block, "create:copycat_deny")
+    {
+        return false;
+    }
+    let Some(entity) = world.get_block_entity(position) else {
+        return false;
+    };
+    let Some(copycat) = entity.as_any().downcast_ref::<CopycatBlockEntity>() else {
+        return false;
+    };
+    if copycat.has_custom_material() {
+        return false;
+    }
+    *copycat
+        .material
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = mat_block.default_state.id;
+    *copycat
+        .consumed
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = item_stack.copy_with_count(1);
+    if player.gamemode.load() != GameMode::Creative {
+        item_stack.decrement(1);
+    }
+    let shown = world.shown_position(position);
+    world.play_sound_fine(
+        Sound::BlockStonePlace,
+        SoundCategory::Blocks,
+        &shown,
+        1.0,
+        0.75,
+    );
+    copycat.tell(world);
+    true
 }
 
 // ---------------------------------------------------------------------------
