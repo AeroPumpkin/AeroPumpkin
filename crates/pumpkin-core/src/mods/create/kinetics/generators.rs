@@ -426,23 +426,38 @@ fn valve_clicked(
     world: &Arc<World>,
     position: &BlockPos,
     player: &Arc<Player>,
-    held: &ItemStack,
+    held: &mut ItemStack,
 ) -> bool {
     if player.may_build()
         && let Some(color) = dye_color(held)
-        && let Some(next) = Block::from_registry_key(&format!("create:{color}_valve_handle"))
+        && let Some(next_block) = Block::from_registry_key(&format!("create:{color}_valve_handle"))
     {
-        let state = world.get_block_state_id(position);
-        let next = mods::state_with(
-            next,
-            &mods::state_props(state)
-                .iter()
-                .map(|(key, value)| (*key, *value))
-                .collect::<Vec<_>>(),
-        )
-        .map_or(next.default_state.id, |state| state.id);
-        world.set_block_state(position, next, BlockFlags::NOTIFY_ALL);
-        return true;
+        let (cur_block, cur_state) = world.get_block_and_state(position);
+        if cur_block.id != next_block.id {
+            let saved_nbt = world.get_block_entity(position).map(|be| {
+                let mut tag = NbtCompound::new();
+                be.write_nbt(&mut tag);
+                tag
+            });
+            let next = mods::state_with(
+                next_block,
+                &mods::state_props(cur_state.id)
+                    .iter()
+                    .map(|(key, value)| (*key, *value))
+                    .collect::<Vec<_>>(),
+            )
+            .map_or(next_block.default_state.id, |state| state.id);
+            world.set_block_state(position, next, BlockFlags::NOTIFY_ALL);
+            if let Some(tag) = saved_nbt {
+                let restored = Arc::new(CrankBlockEntity::read(true, &tag, *position));
+                world.add_block_entity(Arc::clone(&restored) as Arc<dyn BlockEntity>);
+                world.update_block_entity(&(restored as Arc<dyn BlockEntity>));
+            }
+            if player.gamemode.load() != pumpkin_util::GameMode::Creative {
+                held.decrement(1);
+            }
+            return true;
+        }
     }
     let Some(entity) = world.get_block_entity(position) else {
         return true;
@@ -517,13 +532,12 @@ impl<const VALVE: bool> BlockBehaviour for CrankBlock<VALVE> {
         if args.player.is_spectator() {
             return BlockActionResult::PassToDefaultBlockAction;
         }
+        if wrench::is_wrench(args.item_stack) {
+            return wrench::use_on(&args);
+        }
         let sneaking = args.player.get_entity().is_sneaking();
         if VALVE {
             if !args.player.may_build() {
-                return BlockActionResult::PassToDefaultBlockAction;
-            }
-            // A sneaking wrench is left to the item, as neither is wrenchable.
-            if wrench::is_wrench(args.item_stack) && sneaking {
                 return BlockActionResult::PassToDefaultBlockAction;
             }
             valve_clicked(args.world, args.position, args.player, args.item_stack);
@@ -557,8 +571,8 @@ impl<const VALVE: bool> BlockBehaviour for CrankBlock<VALVE> {
         if !args.player.may_build() {
             return BlockActionResult::PassToDefaultBlockAction;
         }
-        let held = args.player.inventory().held_item();
-        valve_clicked(args.world, args.position, args.player, &held);
+        let mut held = args.player.inventory().held_item();
+        valve_clicked(args.world, args.position, args.player, &mut held);
         BlockActionResult::Success
     }
 
@@ -568,8 +582,12 @@ impl<const VALVE: bool> BlockBehaviour for CrankBlock<VALVE> {
         if !VALVE {
             return BlockActionResult::Pass;
         }
-        let held = args.player.inventory().get_stack_in_hand(args.hand);
-        valve_clicked(args.world, args.position, args.player, &held);
+        let mut held = args.player.inventory().get_stack_in_hand(args.hand);
+        let prev_count = held.item_count;
+        valve_clicked(args.world, args.position, args.player, &mut held);
+        if held.item_count != prev_count {
+            args.player.inventory().set_stack_in_hand(args.hand, held);
+        }
         BlockActionResult::Success
     }
 
@@ -863,18 +881,13 @@ fn fluid_flow(world: &World, position: &BlockPos) -> Vector3<f64> {
     let (fluid, state) = world.get_fluid_and_fluid_state(position);
     if state.is_empty {
         // A bubble column flows the way its drag pulls.
-        let block = world.get_block_and_state(position).0;
-        if block.name == "minecraft:bubble_column" {
-            return Vector3::new(
-                0.0,
-                if mods::state_prop(world.get_block_state_id(position), "drag_down") == Some("true")
-                {
-                    -1.0
-                } else {
-                    1.0
-                },
-                0.0,
-            );
+        let (block, block_state) = world.get_block_and_state(position);
+        if block.id == Block::BUBBLE_COLUMN.id {
+            let drag = pumpkin_data::block_properties::BubbleColumnLikeProperties::from_state_id(
+                block_state.id,
+            )
+            .drag;
+            return Vector3::new(0.0, if drag { -1.0 } else { 1.0 }, 0.0);
         }
         return Vector3::default();
     }
@@ -954,7 +967,7 @@ fn solid_face(
     }
     !matches!(
         Block::from_state_id(world.get_block_state_id(position)).name,
-        "minecraft:ice" | "minecraft:packed_ice" | "minecraft:blue_ice"
+        "ice" | "packed_ice" | "blue_ice"
     ) && world.get_block_state(position).is_side_solid(side)
 }
 
@@ -1061,6 +1074,9 @@ fn wheel_of(entity: &Arc<dyn BlockEntity>) -> Option<&WaterWheelBlockEntity> {
 
 /// The wheel's block: the water wheel and the large one share `useItemOn`.
 fn wheel_use(args: &UseWithItemArgs<'_>) -> BlockActionResult {
+    if wrench::is_wrench(args.item_stack) {
+        return wrench::use_on(args);
+    }
     if let Some(entity) = args.world.get_block_entity(args.position)
         && let Some(wheel) = wheel_of(&entity)
         && wheel.apply_material(args.world, args.item_stack)

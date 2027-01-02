@@ -302,6 +302,17 @@ impl BlockEntity for SmartFluidPipeBlockEntity {
         Some(nbt)
     }
 
+    fn on_block_replaced(self: Arc<Self>, world: &Arc<World>, position: &BlockPos) {
+        let f = self.filtering.filter();
+        if crate::mods::create::logistics::filter::is_filter_item(&f) {
+            world.drop_stack_at(
+                position.to_centered_f64(),
+                pumpkin_util::math::vector3::Vector3::default(),
+                f,
+            );
+        }
+    }
+
     fn as_any(&self) -> &dyn Any {
         self
     }
@@ -444,6 +455,11 @@ impl BlockEntity for FluidValveBlockEntity {
         let mut nbt = NbtCompound::new();
         self.write_nbt(&mut nbt);
         Some(nbt)
+    }
+
+    fn on_block_replaced(self: Arc<Self>, world: &Arc<World>, _position: &BlockPos) {
+        let entity: Arc<dyn BlockEntity> = self;
+        kinetics::removed(world, &entity);
     }
 
     fn as_any(&self) -> &dyn Any {
@@ -795,6 +811,11 @@ impl BlockEntity for PumpBlockEntity {
         let mut nbt = NbtCompound::new();
         self.write_nbt(&mut nbt);
         Some(nbt)
+    }
+
+    fn on_block_replaced(self: Arc<Self>, world: &Arc<World>, _position: &BlockPos) {
+        let entity: Arc<dyn BlockEntity> = self;
+        kinetics::removed(world, &entity);
     }
 
     fn as_any(&self) -> &dyn Any {
@@ -1640,14 +1661,7 @@ impl BlockBehaviour for MechanicalPumpBlock {
         }
     }
 
-    fn on_state_replaced(&self, args: OnStateReplacedArgs<'_>) {
-        let new_block = Block::from_state_id(args.world.get_block_state_id(args.position));
-        if new_block.id != args.block.id
-            && let Some(be) = args.world.get_block_entity(args.position)
-        {
-            kinetics::removed(args.world, &be);
-        }
-    }
+    fn on_state_replaced(&self, _args: OnStateReplacedArgs<'_>) {}
 
     fn use_with_item(&self, args: UseWithItemArgs<'_>) -> BlockActionResult {
         if wrench::is_wrench(args.item_stack) {
@@ -1817,14 +1831,7 @@ impl BlockBehaviour for FluidValveBlock {
         kinetics::reset(args.world, args.position);
     }
 
-    fn on_state_replaced(&self, args: OnStateReplacedArgs<'_>) {
-        let new_block = Block::from_state_id(args.world.get_block_state_id(args.position));
-        if new_block.id != args.block.id
-            && let Some(be) = args.world.get_block_entity(args.position)
-        {
-            kinetics::removed(args.world, &be);
-        }
-    }
+    fn on_state_replaced(&self, _args: OnStateReplacedArgs<'_>) {}
 
     fn use_with_item(&self, args: UseWithItemArgs<'_>) -> BlockActionResult {
         if wrench::is_wrench(args.item_stack) {

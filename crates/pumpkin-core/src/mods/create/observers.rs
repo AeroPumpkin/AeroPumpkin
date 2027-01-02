@@ -307,6 +307,17 @@ impl BlockEntity for SmartObserverBlockEntity {
         Some(nbt)
     }
 
+    fn on_block_replaced(self: Arc<Self>, world: &Arc<World>, position: &BlockPos) {
+        let f = self.filtering.filter();
+        if filter::is_filter_item(&f) {
+            world.drop_stack_at(
+                position.to_centered_f64(),
+                pumpkin_util::math::vector3::Vector3::default(),
+                f,
+            );
+        }
+    }
+
     fn as_any(&self) -> &dyn Any {
         self
     }
@@ -390,21 +401,7 @@ impl BlockBehaviour for SmartObserverBlock {
         }
     }
 
-    fn on_state_replaced(&self, args: OnStateReplacedArgs<'_>) {
-        let new_block = Block::from_state_id(args.world.get_block_state_id(args.position));
-        if new_block.id != args.block.id
-            && let Some(obs) = observer_at(args.world, args.position)
-        {
-            let f = obs.filtering.filter();
-            if filter::is_filter_item(&f) {
-                args.world.drop_stack_at(
-                    args.position.to_centered_f64(),
-                    pumpkin_util::math::vector3::Vector3::default(),
-                    f,
-                );
-            }
-        }
-    }
+    fn on_state_replaced(&self, _args: OnStateReplacedArgs<'_>) {}
 
     fn emits_redstone_power(&self, args: EmitsRedstonePowerArgs<'_>) -> bool {
         flag(args.state.id, "powered")
@@ -649,9 +646,10 @@ impl ThresholdSwitchBlockEntity {
                 d.current_min = min;
                 d.current_max = max;
                 d.current_level = cur;
-                let mult = if d.in_stacks { 64 } else { 1 };
-                let off_thresh = d.off_below.saturating_mul(mult);
-                let on_thresh = d.on_above.saturating_mul(mult);
+                // `ConfigureThresholdSwitchPacket` already carries raw item counts
+                // (client multiplies by 64 when `in_stacks` is selected).
+                let off_thresh = d.off_below;
+                let on_thresh = d.on_above;
                 if d.redstone_state && cur <= off_thresh {
                     d.redstone_state = false;
                 } else if !d.redstone_state && cur >= on_thresh {
@@ -792,6 +790,17 @@ impl BlockEntity for ThresholdSwitchBlockEntity {
         Some(nbt)
     }
 
+    fn on_block_replaced(self: Arc<Self>, world: &Arc<World>, position: &BlockPos) {
+        let f = self.filtering.filter();
+        if filter::is_filter_item(&f) {
+            world.drop_stack_at(
+                position.to_centered_f64(),
+                pumpkin_util::math::vector3::Vector3::default(),
+                f,
+            );
+        }
+    }
+
     fn as_any(&self) -> &dyn Any {
         self
     }
@@ -891,21 +900,7 @@ impl BlockBehaviour for ThresholdSwitchBlock {
         }
     }
 
-    fn on_state_replaced(&self, args: OnStateReplacedArgs<'_>) {
-        let new_block = Block::from_state_id(args.world.get_block_state_id(args.position));
-        if new_block.id != args.block.id
-            && let Some(sw) = switch_at(args.world, args.position)
-        {
-            let f = sw.filtering.filter();
-            if filter::is_filter_item(&f) {
-                args.world.drop_stack_at(
-                    args.position.to_centered_f64(),
-                    pumpkin_util::math::vector3::Vector3::default(),
-                    f,
-                );
-            }
-        }
-    }
+    fn on_state_replaced(&self, _args: OnStateReplacedArgs<'_>) {}
 
     fn emits_redstone_power(&self, _args: EmitsRedstonePowerArgs<'_>) -> bool {
         true

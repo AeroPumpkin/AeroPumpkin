@@ -1055,6 +1055,11 @@ impl BlockEntity for FlapDisplayBlockEntity {
         Some(nbt)
     }
 
+    fn on_block_replaced(self: Arc<Self>, world: &Arc<World>, _position: &BlockPos) {
+        let entity: Arc<dyn BlockEntity> = self;
+        kinetics::removed(world, &entity);
+    }
+
     fn as_any(&self) -> &dyn Any {
         self
     }
@@ -1170,9 +1175,6 @@ impl BlockBehaviour for FlapDisplayBlock {
     fn on_state_replaced(&self, args: OnStateReplacedArgs<'_>) {
         let new_block = Block::from_state_id(args.world.get_block_state_id(args.position));
         if new_block.id != args.block.id {
-            if let Some(be) = args.world.get_block_entity(args.position) {
-                kinetics::removed(args.world, &be);
-            }
             update_board_row(args.world, args.position.up());
             update_board_row(args.world, args.position.down());
             if let Some(facing) = facing_of(args.old_state_id) {

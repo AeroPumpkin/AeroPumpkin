@@ -20,7 +20,6 @@ use pumpkin_util::GameMode;
 use pumpkin_util::math::boundingbox::BoundingBox;
 use pumpkin_util::math::position::BlockPos;
 use pumpkin_util::math::vector3::Vector3;
-use pumpkin_world::world::BlockFlags;
 
 use super::inventory::{self, ItemHandler, can_stack};
 use crate::block::blocks::redstone::block_receives_redstone_power;
@@ -830,7 +829,7 @@ pub fn handle_place_ejector(player: &Arc<Player>, data: &[u8]) {
         let (block, state) = world.get_block_and_state(&pos);
         if block.name == WEIGHTED_EJECTOR {
             let next = set_props(block, state.id, &[("facing", direction_name(facing))]);
-            world.set_block_state(&pos, next, BlockFlags::NOTIFY_ALL);
+            kinetics::switch_to_block_state(&world, &pos, next);
         }
     }
     ejector.set_target(&world, h, v);
@@ -855,13 +854,27 @@ pub fn handle_trigger_ejector(player: &Arc<Player>, data: &[u8]) {
 /// C2S `EjectorAwardPacket` (`create:ejector_award`) — no-op (advancement only).
 pub const fn handle_ejector_award(_player: &Arc<Player>, _data: &[u8]) {}
 
-/// C2S `EjectorElytraPacket` (`create:ejector_elytra`): starts player elytra glide.
+/// C2S `EjectorElytraPacket` (`create:ejector_elytra`): starts player elytra glide
+/// only when wearing a non-broken Elytra.
 pub fn handle_ejector_elytra(player: &Arc<Player>, data: &[u8]) {
     let Some(pos) = read_block_pos(data, 0) else {
         return;
     };
     let world = player.world();
-    if world.block_within_reach(player, &pos, 20.0) {
+    if !world.block_within_reach(player, &pos, 20.0) {
+        return;
+    }
+    let chest = player
+        .living_entity
+        .entity_equipment
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(&pumpkin_data::data_component_impl::EquipmentSlot::CHEST);
+    let can_glide = chest.item == &pumpkin_data::item::Item::ELYTRA
+        && chest
+            .get_max_damage()
+            .is_none_or(|max| chest.get_damage() < max - 1);
+    if can_glide {
         player.get_entity().set_fall_flying(true);
     }
 }

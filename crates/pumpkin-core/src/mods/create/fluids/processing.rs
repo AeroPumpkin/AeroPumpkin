@@ -417,6 +417,20 @@ impl BlockEntity for ItemDrainBlockEntity {
         Some(nbt)
     }
 
+    fn on_block_replaced(self: Arc<Self>, world: &Arc<World>, position: &BlockPos) {
+        let held = self
+            .data
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .held
+            .take();
+        if let Some(h) = held
+            && !h.stack.is_empty()
+        {
+            world.drop_stack_at(position.to_centered_f64(), Vector3::default(), h.stack);
+        }
+    }
+
     fn as_any(&self) -> &dyn Any {
         self
     }
@@ -444,28 +458,7 @@ impl BlockBehaviour for ItemDrainBlock {
         }
     }
 
-    fn on_state_replaced(&self, args: OnStateReplacedArgs<'_>) {
-        let new_block = Block::from_state_id(args.world.get_block_state_id(args.position));
-        if new_block.id != args.block.id
-            && let Some(drain) = drain_at(args.world, args.position)
-        {
-            let held = drain
-                .data
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .held
-                .take();
-            if let Some(h) = held
-                && !h.stack.is_empty()
-            {
-                args.world.drop_stack_at(
-                    args.position.to_centered_f64(),
-                    Vector3::default(),
-                    h.stack,
-                );
-            }
-        }
-    }
+    fn on_state_replaced(&self, _args: OnStateReplacedArgs<'_>) {}
 
     fn normal_use(&self, args: NormalUseArgs<'_>) -> BlockActionResult {
         let Some(drain) = drain_at(args.world, args.position) else {

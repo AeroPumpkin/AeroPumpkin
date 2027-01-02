@@ -509,6 +509,9 @@ impl KineticBlockEntity {
             _ => return,
         }
         world.update_block_entity(&entity);
+        if matches!(self.relay, Relay::SpeedGauge | Relay::StressGauge) {
+            world.update_neighbors(&self.position, None);
+        }
     }
 
     /// `SequencedGearshiftBlockEntity.onSpeedChanged`: the step's time
@@ -546,6 +549,7 @@ impl KineticBlockEntity {
         }
         self.stress_gauge_read_network(kinetics::data(entity));
         world.update_block_entity(entity);
+        world.update_neighbors(&self.position, None);
     }
 
     /// `StressGaugeBlockEntity.updateFromNetwork`.
@@ -631,7 +635,7 @@ impl KineticBlockEntity {
                 extra.signal = nbt.get_int("Signal").unwrap_or(0);
             }
             Relay::SpeedController => {
-                extra.target_speed = nbt.get_int("ScrollValue").unwrap_or(0);
+                extra.target_speed = nbt.get_int("ScrollValue").unwrap_or(16);
             }
             Relay::SpeedGauge | Relay::StressGauge => {
                 extra.dial_target = nbt.get_float("Value").unwrap_or(0.0);
@@ -1438,7 +1442,7 @@ impl BlockBehaviour for SpeedControllerBlock {
         else {
             return;
         };
-        let value = args.settings.value.max(1);
+        let value = args.settings.value.max(0);
         if (args.settings.row, args.settings.value) != relay.controller_settings() {
             feedback_sound(args.world, args.position);
         }

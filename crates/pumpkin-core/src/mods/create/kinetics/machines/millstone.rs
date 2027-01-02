@@ -130,7 +130,7 @@ impl MillstoneBlockEntity {
         }
         for slot in 0..OUTPUT_SLOTS {
             let stack = self.output.stack_in_slot(slot);
-            if i32::from(stack.item_count) == i32::from(self.output.slot_limit(slot)) {
+            if !stack.is_empty() && stack.item_count >= stack.get_max_stack_size() {
                 return;
             }
         }

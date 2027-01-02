@@ -725,6 +725,12 @@ impl BlockEntity for RedstoneLinkBlockEntity {
         Some(nbt)
     }
 
+    fn on_block_replaced(self: Arc<Self>, world: &Arc<World>, position: &BlockPos) {
+        let freq = self.frequency_pair();
+        unregister_link(world, freq, *position);
+        update_network(world, freq);
+    }
+
     fn as_any(&self) -> &dyn Any {
         self
     }
@@ -872,16 +878,7 @@ impl BlockBehaviour for RedstoneLinkBlock {
         }
     }
 
-    fn on_state_replaced(&self, args: OnStateReplacedArgs<'_>) {
-        let new_block = Block::from_state_id(args.world.get_block_state_id(args.position));
-        if new_block.id != args.block.id
-            && let Some(link) = link_at(args.world, args.position)
-        {
-            let freq = link.frequency_pair();
-            unregister_link(args.world, freq, *args.position);
-            update_network(args.world, freq);
-        }
-    }
+    fn on_state_replaced(&self, _args: OnStateReplacedArgs<'_>) {}
 
     fn emits_redstone_power(&self, args: EmitsRedstonePowerArgs<'_>) -> bool {
         flag(args.state.id, "receiver") && flag(args.state.id, "powered")
@@ -936,7 +933,7 @@ impl BlockBehaviour for RedstoneLinkBlock {
             return BlockActionResult::Pass;
         }
         if args.player.get_entity().is_sneaking() {
-            return BlockActionResult::PassToDefaultBlockAction;
+            return BlockActionResult::Pass;
         }
         let Some(link) = link_at(args.world, args.position) else {
             return BlockActionResult::PassToDefaultBlockAction;
@@ -1166,6 +1163,10 @@ impl BlockEntity for LecternControllerBlockEntity {
         Some(nbt)
     }
 
+    fn on_block_replaced(self: Arc<Self>, world: &Arc<World>, _position: &BlockPos) {
+        self.drop_controller(world);
+    }
+
     fn as_any(&self) -> &dyn Any {
         self
     }
@@ -1211,17 +1212,7 @@ impl BlockBehaviour for LecternControllerBlock {
         }
     }
 
-    fn on_state_replaced(&self, args: OnStateReplacedArgs<'_>) {
-        if args.moved {
-            return;
-        }
-        let new_block = Block::from_state_id(args.world.get_block_state_id(args.position));
-        if new_block.id != args.block.id
-            && let Some(be) = lectern_at(args.world, args.position)
-        {
-            be.drop_controller(args.world);
-        }
-    }
+    fn on_state_replaced(&self, _args: OnStateReplacedArgs<'_>) {}
 
     fn get_comparator_output(&self, _args: GetComparatorOutputArgs<'_>) -> Option<u8> {
         Some(15)

@@ -729,7 +729,7 @@ impl BlockEntity for MechanicalBearingBlockEntity {
 fn use_bearing_with_item(args: &UseWithItemArgs<'_>) -> BlockActionResult {
     if wrench::is_wrench(args.item_stack) {
         let result = wrench::use_on(args);
-        if result == BlockActionResult::Success
+        if result.consumes_action()
             && let Some(bearing) = bearing_at(args.world, args.position)
             && let Some(bearing) = bearing_of(&bearing)
         {

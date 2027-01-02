@@ -455,6 +455,10 @@ fn apply_item_entity(world: &Arc<World>, item: &ItemEntity, kind: FanProcessingT
         item.get_entity().remove();
         return false;
     }
+    *item
+        .fan_processing()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
     let first = outputs.remove(0);
     item.set_item_stack(first);
     for extra in outputs {

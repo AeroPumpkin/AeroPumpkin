@@ -512,7 +512,8 @@ impl ChainConveyorBlockEntity {
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        state.looping_packages.len() + state.travelling_packages.len() < CHAIN_CAPACITY
+        let travelling: usize = state.travelling_packages.values().map(Vec::len).sum();
+        state.looping_packages.len() + travelling < CHAIN_CAPACITY
     }
 
     #[must_use]
@@ -534,7 +535,7 @@ impl ChainConveyorBlockEntity {
             return false;
         }
         let target_pos = add_pos(self.position, connection);
-        conveyor_at(world, &target_pos).is_some_and(|other| other.can_accept_more_packages())
+        conveyor_at(world, &target_pos).is_some_and(|other| other.can_accept_more_from_other())
     }
 
     pub fn add_looping_package(&self, world: &Arc<World>, pkg: ChainConveyorPackage) -> bool {
@@ -1410,19 +1411,49 @@ pub fn handle_connect_packet(player: &Arc<Player>, data: &[u8]) {
 
     let creative = player.gamemode.load() == GameMode::Creative;
     let cost = chain_cost(diff);
-    if connect && !creative {
-        let chain_id = if chain.is_empty() {
-            Item::CHAIN.id
-        } else {
-            chain.item.id
-        };
-        if !take_chains_from_player(player, chain_id, cost, true) {
+    let already_connected = be.has_connection(diff);
+
+    if connect {
+        if already_connected {
             return;
         }
-        take_chains_from_player(player, chain_id, cost, false);
-    }
-
-    if !connect {
+        if creative {
+            if !other.add_connection_to(&world, pos) {
+                return;
+            }
+            if !be.add_connection_to(&world, target_pos) {
+                other.remove_connection_to(&world, pos);
+            }
+        } else {
+            let valid_chain = chain.is_empty()
+                || chain.item.id == Item::CHAIN.id
+                || pumpkin_data::mods::item_in_modded_tag(chain.item, "c:chains");
+            if !valid_chain {
+                return;
+            }
+            let chain_id = if chain.is_empty() {
+                Item::CHAIN.id
+            } else {
+                chain.item.id
+            };
+            if !take_chains_from_player(player, chain_id, cost, true) {
+                return;
+            }
+            if !other.add_connection_to(&world, pos) {
+                return;
+            }
+            if !be.add_connection_to(&world, target_pos) {
+                other.remove_connection_to(&world, pos);
+                return;
+            }
+            take_chains_from_player(player, chain_id, cost, false);
+        }
+    } else {
+        if !already_connected {
+            return;
+        }
+        other.remove_connection_to(&world, pos);
+        be.remove_connection_to(&world, target_pos);
         if !creative {
             let mut refund = cost;
             while refund > 0 {
@@ -1442,18 +1473,6 @@ pub fn handle_connect_packet(player: &Arc<Player>, data: &[u8]) {
             1.0,
             1.0,
         );
-    }
-
-    if connect {
-        if !other.add_connection_to(&world, pos) {
-            return;
-        }
-        if !be.add_connection_to(&world, target_pos) {
-            other.remove_connection_to(&world, pos);
-        }
-    } else {
-        other.remove_connection_to(&world, pos);
-        be.remove_connection_to(&world, target_pos);
     }
 }
 

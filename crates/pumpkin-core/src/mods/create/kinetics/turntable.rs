@@ -5,8 +5,10 @@ use std::sync::atomic::Ordering;
 
 use pumpkin_data::{BlockId, BlockState};
 
+use crate::block::registry::BlockActionResult;
 use crate::block::{
     BlockBehaviour, BlockMetadata, OnEntityCollisionArgs, PathComputationType, PlacedArgs,
+    UseWithItemArgs,
 };
 
 /// Create's `TurntableBlock`.
@@ -22,6 +24,10 @@ impl BlockBehaviour for TurntableBlock {
     /// `KineticBlock.onPlace`: the block looks for what turns it.
     fn placed(&self, args: PlacedArgs<'_>) {
         super::reset(args.world, args.position);
+    }
+
+    fn use_with_item(&self, args: UseWithItemArgs<'_>) -> BlockActionResult {
+        super::blocks::wrenched(&args)
     }
 
     /// `entityInside`: what stands on a turning turntable turns with it. A

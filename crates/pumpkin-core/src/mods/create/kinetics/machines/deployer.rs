@@ -1234,7 +1234,7 @@ impl BlockBehaviour for DeployerBlock {
             }
             return wrench::use_on(&args);
         }
-        if !on_hand {
+        if !on_hand || crate::mods::is_item(args.item_stack, "create:mechanical_arm") {
             return BlockActionResult::PassToDefaultBlockAction;
         }
         let hand = if matches!(args.equipment_slot, EquipmentSlot::OffHand(_)) {

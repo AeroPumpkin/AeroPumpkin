@@ -4348,7 +4348,7 @@ pub fn handle_interact(player: &Arc<Player>, data: &[u8]) {
     else {
         return;
     };
-    let (max_dist_sq, global_pos, action) = {
+    let (global_pos, action) = {
         let mut data = contraption
             .data
             .lock()
@@ -4356,9 +4356,19 @@ pub fn handle_interact(player: &Arc<Player>, data: &[u8]) {
         if data.disassembled {
             return;
         }
-        let bounds_extra =
-            f64::from((data.bounds[3] - data.bounds[0]).max(data.bounds[4] - data.bounds[1]));
+        let bounds_extra = f64::from(
+            (data.bounds[3] - data.bounds[0])
+                .max(data.bounds[4] - data.bounds[1])
+                .max(data.bounds[5] - data.bounds[2]),
+        );
         let max_dist = 4.5 + 10.0 + bounds_extra;
+        if player
+            .position()
+            .squared_distance_to_vec(&contraption.entity.pos.load())
+            > max_dist * max_dist
+        {
+            return;
+        }
         let local_center = Vector3::new(
             f64::from(local_pos.0.x) + 0.5,
             f64::from(local_pos.0.y) + 0.5,
@@ -4376,11 +4386,7 @@ pub fn handle_interact(player: &Arc<Player>, data: &[u8]) {
         // 1. Contraption Controls toggle.
         if let Some(ctrl_idx) = data.controls.iter().position(|c| c.local_pos == local_pos) {
             if matches!(data.kind, ContraptionKind::Elevator { .. }) {
-                (
-                    max_dist * max_dist,
-                    global_pos,
-                    InteractAction::ElevatorControl,
-                )
+                (global_pos, InteractAction::ElevatorControl)
             } else {
                 let filter = data.controls[ctrl_idx].filter.clone();
                 let all_items: Vec<ItemStack> =
@@ -4401,7 +4407,6 @@ pub fn handle_interact(player: &Arc<Player>, data: &[u8]) {
                 }
                 let any_enabled = updates.last().is_some_and(|(_, enable)| *enable);
                 (
-                    max_dist * max_dist,
                     global_pos,
                     InteractAction::Controls {
                         updates,
@@ -4413,11 +4418,7 @@ pub fn handle_interact(player: &Arc<Player>, data: &[u8]) {
             && !wrench::is_wrench(&held)
         {
             // 2. Seat click on a moving contraption.
-            (
-                max_dist * max_dist,
-                global_pos,
-                InteractAction::Seat(seat_idx),
-            )
+            (global_pos, InteractAction::Seat(seat_idx))
         } else if let Some(actor) = data
             .actors
             .iter_mut()
@@ -4426,23 +4427,14 @@ pub fn handle_interact(player: &Arc<Player>, data: &[u8]) {
             // 3. Moving Deployer interaction (wrench toggles mode; otherwise swaps held item).
             if wrench::is_wrench(&held) {
                 actor.deployer_punch = !actor.deployer_punch;
-                (
-                    max_dist * max_dist,
-                    global_pos,
-                    InteractAction::DeployerMode,
-                )
+                (global_pos, InteractAction::DeployerMode)
             } else {
                 let prev = std::mem::replace(&mut actor.held_item, held);
-                (
-                    max_dist * max_dist,
-                    global_pos,
-                    InteractAction::DeployerSwap(prev),
-                )
+                (global_pos, InteractAction::DeployerSwap(prev))
             }
         } else if let Some((inventory, title, open_sound)) = storage_to_open(&data, local_pos) {
             // 4. Mounted container open.
             (
-                max_dist * max_dist,
                 global_pos,
                 InteractAction::Storage(inventory, title, open_sound),
             )
@@ -4450,13 +4442,6 @@ pub fn handle_interact(player: &Arc<Player>, data: &[u8]) {
             return;
         }
     };
-    if player
-        .position()
-        .squared_distance_to_vec(&contraption.entity.pos.load())
-        > max_dist_sq
-    {
-        return;
-    }
     match action {
         InteractAction::ElevatorControl => {
             play_named_sound(

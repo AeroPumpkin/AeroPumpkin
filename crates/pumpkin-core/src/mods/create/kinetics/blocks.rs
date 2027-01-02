@@ -741,7 +741,7 @@ impl CreativeMotorBlockEntity {
             .generated
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) =
-            nbt.get_int("ScrollValue").unwrap_or(0);
+            nbt.get_int("ScrollValue").unwrap_or(DEFAULT_MOTOR_SPEED);
         *motor
             .kinetic
             .lock()
@@ -1797,7 +1797,7 @@ impl BlockBehaviour for CreativeMotorBlock {
         let Some(motor) = entity.as_any().downcast_ref::<CreativeMotorBlockEntity>() else {
             return;
         };
-        let value = args.settings.value.max(1);
+        let value = args.settings.value.max(0);
         if (args.settings.row, args.settings.value) != motor.settings() {
             feedback_sound(args.world, args.position);
         }

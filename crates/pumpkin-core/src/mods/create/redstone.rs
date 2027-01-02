@@ -618,7 +618,9 @@ pub(in crate::mods) fn diode_set_placed_by(args: &PlayerPlacedArgs<'_>) {
 
 /// `DiodeBlock.onRemove`.
 pub(in crate::mods) fn diode_state_replaced(args: &OnStateReplacedArgs<'_>) {
-    if !args.moved && Block::from_state_id(args.old_state_id) != args.block {
+    if !args.moved
+        && Block::from_state_id(args.world.get_block_state_id(args.position)) != args.block
+    {
         update_target(args.world, args.position, args.old_state_id, args.block);
     }
 }

@@ -146,7 +146,7 @@ impl BlockBehaviour for StickerBlock {
     fn update_entity_movement_after_fall_on(&self, args: UpdateEntityMovementAfterFallOnArgs<'_>) {
         let entity = args.entity;
         let base = entity.get_entity();
-        let pos = base.block_pos.load();
+        let pos = base.block_pos.load().down();
         let world = base.world.load();
         let state = world.get_block_state_id(&pos);
         if super::facing_of(state) != Some(BlockDirection::Up) || base.is_sneaking() {

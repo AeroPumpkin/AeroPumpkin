@@ -538,8 +538,19 @@ impl CrushingWheelControllerBlockEntity {
         let processing_speed = (speed / divisor).clamp(0.25, 20.0);
         inventory.remaining_time -= processing_speed;
         if inventory.remaining_time < 20.0 && !inventory.applied_recipe {
+            let input_copy = inventory.stacks[0].clone();
+            let remainder =
+                crate::mods::create::kinetics::machines::crafter::crafting_remaining_item(
+                    &input_copy,
+                );
             if let Some(recipe) = Self::find_recipe(&inventory.stacks[0]) {
                 apply_recipe(&mut inventory, recipe);
+                if let Some(rem) = remainder {
+                    let rem_stack = rem.copy_with_count(input_copy.item_count);
+                    if let Some(empty_slot) = inventory.stacks.iter_mut().find(|s| s.is_empty()) {
+                        *empty_slot = rem_stack;
+                    }
+                }
             } else {
                 inventory.clear();
             }
@@ -588,7 +599,11 @@ impl CrushingWheelControllerBlockEntity {
             drop(inventory);
             for stack in stacks {
                 if let Some(item) = world.drop_stack_at(*out_pos, *out_speed, stack) {
-                    self.lock_bypass().push(item.get_entity().entity_id);
+                    let mut bypass = self.lock_bypass();
+                    if bypass.len() >= 64 {
+                        bypass.remove(0);
+                    }
+                    bypass.push(item.get_entity().entity_id);
                 }
             }
             self.send_data(world);
@@ -922,6 +937,13 @@ impl BlockBehaviour for CrushingWheelBlock {
 
     fn placed(&self, args: PlacedArgs<'_>) {
         kinetics::reset(args.world, args.position);
+    }
+
+    fn use_with_item(
+        &self,
+        args: crate::block::UseWithItemArgs<'_>,
+    ) -> crate::block::registry::BlockActionResult {
+        super::blocks::wrenched(&args)
     }
 
     /// `onRemove`: the controllers beside it go with it.

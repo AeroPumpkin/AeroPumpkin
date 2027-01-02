@@ -557,6 +557,11 @@ impl BlockEntity for PoweredShaftBlockEntity {
         Some(nbt)
     }
 
+    fn on_block_replaced(self: Arc<Self>, world: &Arc<World>, _position: &BlockPos) {
+        let entity: Arc<dyn BlockEntity> = self;
+        kinetics::removed(world, &entity);
+    }
+
     fn as_any(&self) -> &dyn Any {
         self
     }
@@ -584,14 +589,7 @@ impl BlockBehaviour for PoweredShaftBlock {
         kinetics::reset(args.world, args.position);
     }
 
-    fn on_state_replaced(&self, args: OnStateReplacedArgs<'_>) {
-        let new_block = Block::from_state_id(args.world.get_block_state_id(args.position));
-        if new_block.id != args.block.id
-            && let Some(be) = args.world.get_block_entity(args.position)
-        {
-            kinetics::removed(args.world, &be);
-        }
-    }
+    fn on_state_replaced(&self, _args: OnStateReplacedArgs<'_>) {}
 
     fn use_with_item(&self, args: UseWithItemArgs<'_>) -> BlockActionResult {
         if wrench::is_wrench(args.item_stack) {
@@ -698,6 +696,11 @@ impl BlockEntity for FlywheelBlockEntity {
         Some(nbt)
     }
 
+    fn on_block_replaced(self: Arc<Self>, world: &Arc<World>, _position: &BlockPos) {
+        let entity: Arc<dyn BlockEntity> = self;
+        kinetics::removed(world, &entity);
+    }
+
     fn as_any(&self) -> &dyn Any {
         self
     }
@@ -736,14 +739,7 @@ impl BlockBehaviour for FlywheelBlock {
         kinetics::reset(args.world, args.position);
     }
 
-    fn on_state_replaced(&self, args: OnStateReplacedArgs<'_>) {
-        let new_block = Block::from_state_id(args.world.get_block_state_id(args.position));
-        if new_block.id != args.block.id
-            && let Some(be) = args.world.get_block_entity(args.position)
-        {
-            kinetics::removed(args.world, &be);
-        }
-    }
+    fn on_state_replaced(&self, _args: OnStateReplacedArgs<'_>) {}
 
     fn use_with_item(&self, args: UseWithItemArgs<'_>) -> BlockActionResult {
         if wrench::is_wrench(args.item_stack) {
