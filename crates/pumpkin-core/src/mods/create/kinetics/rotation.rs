@@ -427,7 +427,7 @@ pub fn kinetically_equivalent(from: BlockStateId, to: BlockStateId) -> bool {
     from_block == to_block
         && rotation(from_block, from).map(|it| it.axis) == rotation(to_block, to).map(|it| it.axis)
         // `BeltBlock.areStatesKineticallyEquivalent`: the part stays too.
-        && (from_block.name != "create:belt"
+        && (!super::belt::is_belt_block(from_block.name)
             || pumpkin_data::mods::state_prop(from, "part")
                 == pumpkin_data::mods::state_prop(to, "part"))
         // `EncasedCogwheelBlock`: which ends carry a shaft stays too.
@@ -847,7 +847,7 @@ pub fn potential_neighbours(world: &Arc<World>, position: &BlockPos) -> Vec<Bloc
     // `addPropagationLocations`: a small cog's diagonals in the plane it
     // turns in, a large one's all of them. `canPropagateDiagonally`: a belt
     // on a slope meets its next segment diagonally.
-    let sloped_belt = block.name == "create:belt"
+    let sloped_belt = super::belt::is_belt_block(block.name)
         && matches!(
             pumpkin_data::mods::state_prop(state.id, "slope"),
             Some("upward" | "downward")

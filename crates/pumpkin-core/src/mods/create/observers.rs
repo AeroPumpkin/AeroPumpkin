@@ -79,6 +79,7 @@ fn has_observable_target(world: &World, pos: &BlockPos, side: BlockDirection) ->
         || matches!(
             name,
             "create:belt"
+                | crate::mods::dndecor::BELT
                 | "create:chain_conveyor"
                 | "create:fluid_pipe"
                 | "create:encased_fluid_pipe"

@@ -836,7 +836,7 @@ const DYED: [&str; 16] = [
     "black",
 ];
 
-fn is_belt_block(name: &str) -> bool {
+pub(in crate::mods::create) fn is_belt_block(name: &str) -> bool {
     name == BELT || name == crate::mods::dndecor::BELT
 }
 

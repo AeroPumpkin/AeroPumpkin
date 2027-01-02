@@ -911,6 +911,7 @@ fn has_direct_input_world(world: &World, pos: &BlockPos) -> bool {
     matches!(
         world.get_block(pos).name,
         "create:belt"
+            | crate::mods::dndecor::BELT
             | "create:depot"
             | "create:weighted_ejector"
             | "create:chute"
@@ -1045,7 +1046,7 @@ impl<const BRASS: bool> BlockBehaviour for TunnelBlock<BRASS> {
         };
         let below = args.position.down();
         let (b, s) = world.get_block_and_state(&below);
-        b.name == "create:belt" && mods::state_prop(s.id, "slope") == Some("horizontal")
+        belt::is_belt_block(b.name) && mods::state_prop(s.id, "slope") == Some("horizontal")
     }
 
     fn on_place(&self, args: OnPlaceArgs<'_>) -> BlockStateId {
@@ -1064,7 +1065,7 @@ impl<const BRASS: bool> BlockBehaviour for TunnelBlock<BRASS> {
     fn placed(&self, args: PlacedArgs<'_>) {
         // Auto-case uncased belt below (Create's `BeltTunnelItem`).
         let below = args.position.down();
-        if args.world.get_block(&below).name == "create:belt" {
+        if belt::is_belt_block(args.world.get_block(&below).name) {
             belt::set_casing_at(args.world, &below, BRASS);
         }
         if args.world.get_block_entity(args.position).is_none() {
@@ -1108,7 +1109,7 @@ impl<const BRASS: bool> BlockBehaviour for TunnelBlock<BRASS> {
     fn on_neighbor_update(&self, args: OnNeighborUpdateArgs<'_>) {
         let below = args.position.down();
         let (b, s) = args.world.get_block_and_state(&below);
-        if b.name != "create:belt" || mods::state_prop(s.id, "slope") != Some("horizontal") {
+        if !belt::is_belt_block(b.name) || mods::state_prop(s.id, "slope") != Some("horizontal") {
             args.world
                 .break_block(args.position, None, BlockFlags::NOTIFY_ALL);
         }

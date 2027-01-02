@@ -1521,7 +1521,9 @@ fn default_source_for_block(world: &World, pos: &BlockPos) -> Option<&'static st
         "create:stockpile_switch" => Some("create:fill_level"),
         "create:content_observer" => Some("create:count_items"),
         "create:elevator_contact" => Some("create:current_floor"),
-        "create:belt" | "create:depot" | "create:weighted_ejector" => Some("create:item_names"),
+        "create:belt" | crate::mods::dndecor::BELT | "create:depot" | "create:weighted_ejector" => {
+            Some("create:item_names")
+        }
         "create:andesite_tunnel" | "create:brass_tunnel" => Some("create:accumulate_items"),
         "create:factory_gauge" => Some("create:gauge_status"),
         "create:track_station" => Some("create:train_status"),

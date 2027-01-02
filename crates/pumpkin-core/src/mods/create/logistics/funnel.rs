@@ -212,38 +212,42 @@ impl FunnelBlockEntity {
         funnel
     }
 
-    /// `FunnelBlockEntity.determineCurrentMode`.
-    fn determine_mode(&self, world: &Arc<World>) -> Mode {
+    /// `FunnelBlockEntity.determineCurrentMode`, returning `(mode, cacheable)`.
+    /// Inline (`retracted`/`extended`) belt funnels depend on live belt
+    /// movement direction, which can change without bumping `chunk_block_version`.
+    fn determine_mode(&self, world: &Arc<World>) -> (Mode, bool) {
         let state = world.get_block_state_id(&self.position);
         if !is_funnel(state) {
-            return Mode::Invalid;
+            return (Mode::Invalid, true);
         }
         if mods::state_prop(state, "powered") == Some("true") {
-            return Mode::Paused;
+            return (Mode::Paused, true);
         }
         if is_belt_funnel(state) {
             match belt_funnel_shape(state) {
-                Some("pulling") => return Mode::TakingFromBelt,
-                Some("pushing") => return Mode::PushingToBelt,
+                Some("pulling") => return (Mode::TakingFromBelt, true),
+                Some("pushing") => return (Mode::PushingToBelt, true),
                 _ => {}
             }
             if let Some(movement) = belt::movement_facing_at(world, &self.position.down()) {
-                return if Some(movement) == funnel_facing(state) {
+                let mode = if Some(movement) == funnel_facing(state) {
                     Mode::PushingToBelt
                 } else {
                     Mode::TakingFromBelt
                 };
+                return (mode, false);
             }
-            return Mode::Invalid;
+            return (Mode::Invalid, false);
         }
         if is_regular_funnel(state) {
-            return if mods::state_prop(state, "extracting") == Some("true") {
+            let mode = if mods::state_prop(state, "extracting") == Some("true") {
                 Mode::Extract
             } else {
                 Mode::Collect
             };
+            return (mode, true);
         }
-        Mode::Invalid
+        (Mode::Invalid, true)
     }
 
     /// `supportsAmountOnFilter`.
@@ -320,7 +324,7 @@ impl FunnelBlockEntity {
         simulate: bool,
     ) -> ItemStack {
         let state = world.get_block_state_id(&self.position);
-        if !self.accepts(state, stack) || self.determine_mode(world) == Mode::Paused {
+        if !self.accepts(state, stack) || self.determine_mode(world).0 == Mode::Paused {
             return stack.clone();
         }
         let Some(inv_pos) = self.target_inventory_pos(state) else {
@@ -570,9 +574,13 @@ impl BlockEntity for FunnelBlockEntity {
         {
             m
         } else {
-            let m = self.determine_mode(world);
-            self.cached_mode.store(m as u8, Ordering::Relaxed);
-            self.cached_chunk_ver.store(chunk_ver, Ordering::Relaxed);
+            let (m, cacheable) = self.determine_mode(world);
+            if cacheable {
+                self.cached_mode.store(m as u8, Ordering::Relaxed);
+                self.cached_chunk_ver.store(chunk_ver, Ordering::Relaxed);
+            } else {
+                self.cached_chunk_ver.store(u64::MAX, Ordering::Relaxed);
+            }
             m
         };
         if mode == Mode::Paused {
@@ -741,7 +749,7 @@ pub fn try_exporting_to_belt_funnel(
 pub fn is_on_valid_belt(world: &World, pos: &BlockPos) -> bool {
     let below = pos.down();
     let below_state = world.get_block_state_id(&below);
-    if Block::from_state_id(below_state).name == "create:belt" {
+    if belt::is_belt_block(Block::from_state_id(below_state).name) {
         return belt::can_transport(below_state);
     }
     belt::can_support_belt_funnels(world, &below)
@@ -758,7 +766,7 @@ pub fn shape_for_position(
     let perpendicular = if extracting { "pushing" } else { "pulling" };
     let below = pos.down();
     let below_state = world.get_block_state_id(&below);
-    if Block::from_state_id(below_state).name != "create:belt" {
+    if !belt::is_belt_block(Block::from_state_id(below_state).name) {
         return perpendicular;
     }
     let Some(belt_facing) = mods::state_prop(below_state, "facing")
@@ -1350,7 +1358,7 @@ impl BlockBehaviour for BeltFunnelBlock {
                 "extended" => "retracted",
                 "retracted" => {
                     let below = args.world.get_block_state_id(&args.position.down());
-                    if Block::from_state_id(below).name == "create:belt"
+                    if belt::is_belt_block(Block::from_state_id(below).name)
                         && mods::state_prop(below, "slope") != Some("horizontal")
                     {
                         "retracted"

@@ -226,7 +226,7 @@ impl PointKind {
                 "create:depot" | "create:weighted_ejector" | "create:track_station"
             ),
             Self::Belt => {
-                name == "create:belt"
+                belt::is_belt_block(name)
                     && belt::can_transport(state)
                     && !matches!(
                         world.get_block(&pos.up()).name,
