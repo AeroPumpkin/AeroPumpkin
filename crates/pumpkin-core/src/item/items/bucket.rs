@@ -237,6 +237,24 @@ pub(crate) fn try_pickup_fluid_at(
         });
     }
 
+    if let Some(fluid_id) = crate::mods::create::fluids::source_fluid_at(world, &block_pos) {
+        let bucket_key = match fluid_id {
+            "create:honey" => Some("create:honey_bucket"),
+            "create:chocolate" => Some("create:chocolate_bucket"),
+            _ => None,
+        };
+        if let Some(key) = bucket_key
+            && let Some(bucket_item) = Item::from_registry_key(key)
+        {
+            world.set_block_state(
+                &block_pos,
+                Block::AIR.default_state.id,
+                BlockFlags::NOTIFY_ALL,
+            );
+            return Some(bucket_item);
+        }
+    }
+
     None
 }
 
@@ -262,6 +280,8 @@ fn try_pickup_bucket_item(
 pub(crate) fn should_evaporate_in_nether(item: &Item, world: &World, pos: &BlockPos) -> bool {
     item.id != Item::LAVA_BUCKET.id
         && item.id != Item::POWDER_SNOW_BUCKET.id
+        && item.registry_key != "create:honey_bucket"
+        && item.registry_key != "create:chocolate_bucket"
         && world.water_evaporates(pos)
 }
 
@@ -327,6 +347,10 @@ fn empty_contents(
     }
     let fluid_block = if item.id == Item::LAVA_BUCKET.id {
         &Block::LAVA
+    } else if item.registry_key == "create:honey_bucket" {
+        Block::from_registry_key("create:honey").unwrap_or(&Block::WATER)
+    } else if item.registry_key == "create:chocolate_bucket" {
+        Block::from_registry_key("create:chocolate").unwrap_or(&Block::WATER)
     } else {
         &Block::WATER
     };

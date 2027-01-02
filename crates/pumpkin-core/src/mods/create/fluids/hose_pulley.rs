@@ -38,10 +38,20 @@ const MAX_RANGE: i32 = 128;
 /// `CFluids.hosePulleyBlockThreshold` default (10000 -> infinite water/lava).
 const INFINITE_THRESHOLD: usize = 10_000;
 
+struct CachedDrainPool {
+    root: BlockPos,
+    fluid_id: &'static str,
+    infinite: bool,
+    /// Remaining drainable source positions sorted ascending by `(y, dist_sq)`
+    /// so `.pop()` returns the highest/farthest source block in O(1).
+    targets: Vec<BlockPos>,
+}
+
 struct HoseState {
     offset: f32,
     is_moving: bool,
     infinite: bool,
+    drain_cache: Option<CachedDrainPool>,
 }
 
 impl Default for HoseState {
@@ -50,6 +60,7 @@ impl Default for HoseState {
             offset: 0.0,
             is_moving: false,
             infinite: false,
+            drain_cache: None,
         }
     }
 }
@@ -126,6 +137,69 @@ impl HosePulleyBlockEntity {
         self.position.down_height(off.max(1))
     }
 
+    /// `HosePulleyBlockEntity.canOperate`: only interacts with world fluid when
+    /// extended (`offset > 0`) and not currently moving.
+    fn can_operate(&self) -> bool {
+        let s = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        s.offset > 0.0 && !s.is_moving
+    }
+
+    fn pull_cached(
+        &self,
+        world: &Arc<World>,
+        root: BlockPos,
+        simulate: bool,
+    ) -> Option<(&'static str, bool)> {
+        let fluid_id = source_fluid_at(world, &root)?;
+        let mut s = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let cache_valid = s.drain_cache.as_ref().is_some_and(|c| {
+            c.root == root && c.fluid_id == fluid_id && (c.infinite || !c.targets.is_empty())
+        });
+        if !cache_valid {
+            s.drain_cache = Some(build_drain_pool(world, root, fluid_id));
+        }
+        let cache = s.drain_cache.as_mut()?;
+        if cache.infinite {
+            return Some((fluid_id, true));
+        }
+        while let Some(&pos) = cache.targets.last() {
+            if source_fluid_at(world, &pos) == Some(fluid_id) {
+                if !simulate {
+                    cache.targets.pop();
+                    drop(s);
+                    world.set_block_state(
+                        &pos,
+                        Block::AIR.default_state.id,
+                        BlockFlags::NOTIFY_ALL,
+                    );
+                }
+                return Some((fluid_id, false));
+            }
+            cache.targets.pop();
+        }
+        // Cache emptied; rebuild once if root still has fluid.
+        let rebuilt = build_drain_pool(world, root, fluid_id);
+        let infinite = rebuilt.infinite;
+        s.drain_cache = Some(rebuilt);
+        let cache = s.drain_cache.as_mut()?;
+        if infinite {
+            return Some((fluid_id, true));
+        }
+        let pos = *cache.targets.last()?;
+        if !simulate {
+            cache.targets.pop();
+            drop(s);
+            world.set_block_state(&pos, Block::AIR.default_state.id, BlockFlags::NOTIFY_ALL);
+        }
+        Some((fluid_id, false))
+    }
+
     fn sync(&self, world: &Arc<World>) {
         if let Some(be) = world.get_block_entity(&self.position) {
             world.update_block_entity(&be);
@@ -175,64 +249,97 @@ impl FluidHandler for HoseFluidHandler {
     }
 
     fn fill(&self, resource: &FluidStack, simulate: bool) -> i32 {
-        if resource.is_empty() || source_block_state_for(&resource.id).is_none() {
+        let cur = self.pulley.tank.fluid();
+        if !cur.is_empty() && !cur.same_fluid(resource) {
             return 0;
         }
-        let moving = self
-            .pulley
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .is_moving;
-        if moving {
+        let Some(state_id) = source_block_state_for(&resource.id) else {
+            return 0;
+        };
+        if resource.is_empty() {
             return 0;
         }
-        let filled = self.pulley.tank.fill(resource, simulate);
-        if !simulate && self.pulley.tank.fluid().amount >= 1000 {
-            let root = self.pulley.root_pos();
-            if let Some(state_id) = source_block_state_for(&resource.id)
-                && deposit_fluid_block(&self.world, root, &resource.id, state_id)
-            {
-                let _ = self.pulley.tank.drain(1000, false);
+        // Mirror `HosePulleyFluidHandler.fill`: buffer in internal tank even while
+        // moving, and deposit 1000 mB whenever `can_operate()` and total >= 1000.
+        let mut diff = resource.amount;
+        let total_after = diff + cur.amount;
+        let mut remaining = resource.clone();
+        let deposited_mb = if self.pulley.can_operate()
+            && total_after >= 1000
+            && deposit_fluid_block(
+                &self.world,
+                self.pulley.root_pos(),
+                &resource.id,
+                state_id,
+                simulate,
+            ) {
+            if !simulate {
+                self.pulley
+                    .state
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .drain_cache = None;
+            }
+            remaining.amount = (remaining.amount - 1000).max(0);
+            diff -= 1000;
+            1000
+        } else {
+            0
+        };
+        if simulate {
+            return if diff <= 0 {
+                resource.amount
+            } else {
+                self.pulley.tank.fill(&remaining, true) + deposited_mb
+            };
+        }
+        if diff <= 0 {
+            let _ = self.pulley.tank.drain(-diff, false);
+            self.pulley.sync(&self.world);
+            resource.amount
+        } else {
+            let filled = self.pulley.tank.fill(&remaining, false) + deposited_mb;
+            if filled > 0 {
                 self.pulley.sync(&self.world);
             }
+            filled
         }
-        filled
     }
 
     fn drain(&self, max_drain: i32, simulate: bool) -> FluidStack {
         if max_drain <= 0 {
             return FluidStack::EMPTY;
         }
-        let moving = self
-            .pulley
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .is_moving;
-        if moving {
-            return FluidStack::EMPTY;
+        if self.pulley.tank.fluid().amount >= 1000 {
+            return self.pulley.tank.drain(max_drain, simulate);
         }
-        if self.pulley.tank.fluid().amount >= max_drain {
+        if !self.pulley.can_operate() {
             return self.pulley.tank.drain(max_drain, simulate);
         }
         let root = self.pulley.root_pos();
-        let Some((fluid_id, infinite)) = pull_fluid_block(&self.world, root, simulate) else {
+        let Some((fluid_id, infinite)) = self.pulley.pull_cached(&self.world, root, simulate)
+        else {
             return self.pulley.tank.drain(max_drain, simulate);
         };
+        let cur = self.pulley.tank.fluid();
+        if !cur.is_empty() && !cur.matches_id(fluid_id) {
+            return self.pulley.tank.drain(max_drain, simulate);
+        }
+        let available = 1000 + cur.amount;
+        let drained = max_drain.min(available);
         if !simulate {
             self.pulley
                 .state
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .infinite = infinite;
+            let leftover = available - drained;
             self.pulley
                 .tank
-                .fill(&FluidStack::new(fluid_id, 1000), false);
+                .set_fluid(&FluidStack::new(fluid_id, leftover));
             self.pulley.sync(&self.world);
-            return self.pulley.tank.drain(max_drain, false);
         }
-        FluidStack::new(fluid_id, max_drain.min(1000))
+        FluidStack::new(fluid_id, drained)
     }
 
     fn drain_matching(&self, resource: &FluidStack, simulate: bool) -> FluidStack {
@@ -251,30 +358,25 @@ impl FluidHandler for HoseFluidHandler {
     }
 }
 
-/// Drains the highest/farthest source block in the fluid pool connected to `root`
-/// (up to 4096 BFS nodes per pull; marks infinite for huge water/lava bodies).
-fn pull_fluid_block(
-    world: &Arc<World>,
-    root: BlockPos,
-    simulate: bool,
-) -> Option<(&'static str, bool)> {
-    let fluid_id = source_fluid_at(world, &root)?;
+/// Discovers connected source blocks from `root` once and caches them sorted
+/// ascending by `(y, dist_sq)` so pulling pops the highest/farthest block in O(1).
+fn build_drain_pool(world: &Arc<World>, root: BlockPos, fluid_id: &'static str) -> CachedDrainPool {
     let allow_infinite = matches!(fluid_id, "minecraft:water" | "minecraft:lava");
     let mut visited = HashSet::from([root]);
     let mut queue = VecDeque::from([root]);
-    let mut best = root;
-    let mut best_key = (root.0.y, 0i32);
+    let mut found: Vec<(BlockPos, (i32, i32))> = Vec::new();
 
     while let Some(pos) = queue.pop_front() {
         let dist_sq =
             (pos.0.x - root.0.x).pow(2) + (pos.0.y - root.0.y).pow(2) + (pos.0.z - root.0.z).pow(2);
-        let key = (pos.0.y, dist_sq);
-        if key > best_key {
-            best_key = key;
-            best = pos;
-        }
+        found.push((pos, (pos.0.y, dist_sq)));
         if visited.len() >= INFINITE_THRESHOLD {
-            return Some((fluid_id, allow_infinite));
+            return CachedDrainPool {
+                root,
+                fluid_id,
+                infinite: allow_infinite,
+                targets: Vec::new(),
+            };
         }
         if !allow_infinite && visited.len() >= 4096 {
             break;
@@ -299,10 +401,13 @@ fn pull_fluid_block(
             }
         }
     }
-    if !simulate {
-        world.set_block_state(&best, Block::AIR.default_state.id, BlockFlags::NOTIFY_ALL);
+    found.sort_by_key(|&(_, key)| key);
+    CachedDrainPool {
+        root,
+        fluid_id,
+        infinite: false,
+        targets: found.into_iter().map(|(p, _)| p).collect(),
     }
-    Some((fluid_id, false))
 }
 
 /// Fills the lowest/closest empty space in the basin below `root` with `state_id`.
@@ -311,6 +416,7 @@ fn deposit_fluid_block(
     root: BlockPos,
     fluid_id: &str,
     state_id: BlockStateId,
+    simulate: bool,
 ) -> bool {
     let canon = canonical_fluid(fluid_id);
     let mut visited = HashSet::from([root]);
@@ -357,7 +463,9 @@ fn deposit_fluid_block(
         }
     }
     if let Some((target, _)) = best {
-        world.set_block_state(&target, state_id, BlockFlags::NOTIFY_ALL);
+        if !simulate {
+            world.set_block_state(&target, state_id, BlockFlags::NOTIFY_ALL);
+        }
         true
     } else {
         false
@@ -412,6 +520,9 @@ impl BlockEntity for HosePulleyBlockEntity {
                 }
             }
             s.is_moving = (s.offset - prev).abs() > 1e-5;
+            if s.is_moving {
+                s.drain_cache = None;
+            }
             s.is_moving
         };
         if changed {

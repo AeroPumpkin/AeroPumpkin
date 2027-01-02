@@ -563,35 +563,52 @@ impl KineticEntity for KineticBlockEntity {
     }
 }
 
-/// The bracket currently attached to a `KineticBlockEntity`, if any.
+/// The bracket currently attached to a `KineticBlockEntity` or `FluidPipeBlockEntity`, if any.
 pub(in crate::mods::create) fn bracket_of(entity: &Arc<dyn BlockEntity>) -> Option<BlockStateId> {
-    let kinetic = entity.as_any().downcast_ref::<KineticBlockEntity>()?;
-    *kinetic
-        .bracket
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
+    if let Some(kinetic) = entity.as_any().downcast_ref::<KineticBlockEntity>() {
+        return *kinetic
+            .bracket
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+    }
+    if let Some(pipe) = entity
+        .as_any()
+        .downcast_ref::<crate::mods::create::fluids::pipe::FluidPipeBlockEntity>()
+    {
+        return pipe.bracket();
+    }
+    None
 }
 
-/// Replaces the bracket on a `KineticBlockEntity`, returning `(changed, previous)`.
+/// Replaces the bracket on a `KineticBlockEntity` or `FluidPipeBlockEntity`,
+/// returning `(changed, previous)`.
 pub(in crate::mods::create) fn set_bracket(
     world: &Arc<World>,
     entity: &Arc<dyn BlockEntity>,
     bracket: Option<BlockStateId>,
 ) -> Option<(bool, Option<BlockStateId>)> {
-    let kinetic = entity.as_any().downcast_ref::<KineticBlockEntity>()?;
-    let mut slot = kinetic
-        .bracket
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if *slot == bracket {
-        return Some((false, None));
+    if let Some(kinetic) = entity.as_any().downcast_ref::<KineticBlockEntity>() {
+        let mut slot = kinetic
+            .bracket
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if *slot == bracket {
+            return Some((false, None));
+        }
+        let previous = std::mem::replace(&mut *slot, bracket);
+        drop(slot);
+        kinetic.redraw_bracket.store(true, Ordering::Relaxed);
+        world.update_block_entity(entity);
+        world.update_neighbors(&kinetic.position, None);
+        return Some((true, previous));
     }
-    let previous = std::mem::replace(&mut *slot, bracket);
-    drop(slot);
-    kinetic.redraw_bracket.store(true, Ordering::Relaxed);
-    world.update_block_entity(entity);
-    world.update_neighbors(&kinetic.position, None);
-    Some((true, previous))
+    if let Some(pipe) = entity
+        .as_any()
+        .downcast_ref::<crate::mods::create::fluids::pipe::FluidPipeBlockEntity>()
+    {
+        return pipe.set_bracket(world, entity, bracket);
+    }
+    None
 }
 
 /// Which way a face points along its own axis.

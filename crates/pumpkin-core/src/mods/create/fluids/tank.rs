@@ -151,8 +151,10 @@ impl BoilerData {
     }
 
     fn read_nbt(c: &NbtCompound) -> Self {
+        let water_supply = c.get_float("Supply").unwrap_or(0.0);
         Self {
-            water_supply: c.get_float("Supply").unwrap_or(0.0),
+            water_supply,
+            supply_over_time: [water_supply; 10],
             active_heat: c.get_int("ActiveHeat").unwrap_or(0),
             passive_heat: c.get_bool("PassiveHeat").unwrap_or(false),
             attached_engines: c.get_int("Engines").unwrap_or(0),
@@ -445,11 +447,18 @@ impl FluidTankBlockEntity {
             passive_heat = false;
         }
         let now_active = engines > 0 || whistles > 0 || vents > 0;
-        {
+        let boiler_changed = {
             let mut s = self
                 .state
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let prev = (
+                s.boiler.attached_engines,
+                s.boiler.attached_whistles,
+                s.boiler.attached_vents,
+                s.boiler.active_heat,
+                s.boiler.passive_heat,
+            );
             s.boiler.attached_engines = engines;
             s.boiler.attached_whistles = whistles;
             s.boiler.attached_vents = vents;
@@ -459,10 +468,36 @@ impl FluidTankBlockEntity {
             if now_active {
                 s.window = false;
             }
-        }
+            prev != (engines, whistles, vents, active_heat, passive_heat)
+        };
         if now_active != was_active {
             apply_multiblock_shapes(world, self.position, w, h, !now_active);
             self.sync(world);
+        } else if boiler_changed {
+            self.sync(world);
+        }
+    }
+
+    /// Notifies comparators adjacent to every block in this tank multiblock.
+    fn notify_comparators(&self, world: &Arc<World>) {
+        let (w, h) = {
+            let s = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            (s.width.max(1), s.height.max(1))
+        };
+        for dx in 0..w {
+            for dz in 0..w {
+                for dy in 0..h {
+                    let p = BlockPos::new(
+                        self.position.0.x + dx,
+                        self.position.0.y + dy,
+                        self.position.0.z + dz,
+                    );
+                    world.update_neighbors(&p, None);
+                }
+            }
         }
     }
 
@@ -673,7 +708,8 @@ impl FluidTankBlockEntity {
                                 s.window = window;
                                 s.boiler.needs_heat_update = true;
                                 drop(s);
-                                part.active_tick.store(true, std::sync::atomic::Ordering::Relaxed);
+                                part.active_tick
+                                    .store(true, std::sync::atomic::Ordering::Relaxed);
                                 part.tank.set_capacity(cap);
                                 part.tank.set_fluid(&total_fluid);
                             } else {
@@ -681,7 +717,8 @@ impl FluidTankBlockEntity {
                                 s.width = 1;
                                 s.height = 1;
                                 drop(s);
-                                part.active_tick.store(false, std::sync::atomic::Ordering::Relaxed);
+                                part.active_tick
+                                    .store(false, std::sync::atomic::Ordering::Relaxed);
                                 part.tank.set_capacity(CAPACITY_PER_BLOCK);
                                 part.tank.set_fluid(&FluidStack::EMPTY);
                             }
@@ -739,7 +776,8 @@ impl FluidTankBlockEntity {
                         s.update_connectivity = true;
                         s.boiler = BoilerData::default();
                         drop(s);
-                        part.active_tick.store(true, std::sync::atomic::Ordering::Relaxed);
+                        part.active_tick
+                            .store(true, std::sync::atomic::Ordering::Relaxed);
                         part.tank.set_capacity(CAPACITY_PER_BLOCK);
                         if self.creative {
                             part.tank.set_fluid(&remaining_fluid);
@@ -926,6 +964,16 @@ impl FluidHandler for TankFluidHandler {
         if tank != 0 {
             return FluidStack::EMPTY;
         }
+        let boiler_active = self
+            .controller
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .boiler
+            .is_active();
+        if boiler_active {
+            return FluidStack::EMPTY;
+        }
         let f = self.controller.tank.fluid();
         if self.controller.creative && !f.is_empty() {
             return FluidStack::new(&f.id, self.controller.tank.capacity());
@@ -974,7 +1022,7 @@ impl FluidHandler for TankFluidHandler {
         let filled = self.controller.tank.fill(resource, simulate);
         if !simulate && filled > 0 {
             self.controller.sync(&self.world);
-            self.world.update_neighbors(&self.controller.position, None);
+            self.controller.notify_comparators(&self.world);
         }
         filled
     }
@@ -996,7 +1044,7 @@ impl FluidHandler for TankFluidHandler {
         let drained = self.controller.tank.drain(max_drain, simulate);
         if !simulate && !drained.is_empty() {
             self.controller.sync(&self.world);
-            self.world.update_neighbors(&self.controller.position, None);
+            self.controller.notify_comparators(&self.world);
         }
         drained
     }
@@ -1071,7 +1119,8 @@ impl BlockEntity for FluidTankBlockEntity {
             self.form_multiblock(world);
         }
         if !is_controller && !needs_form && !self.is_controller() {
-            self.active_tick.store(false, std::sync::atomic::Ordering::Relaxed);
+            self.active_tick
+                .store(false, std::sync::atomic::Ordering::Relaxed);
             return;
         }
         self.tick_boiler(world);
@@ -1346,25 +1395,53 @@ impl<const CREATIVE: bool> BlockBehaviour for FluidTankBlock<CREATIVE> {
                 ctrl.tank
                     .set_fluid(&FluidStack::new(&fluid.id, ctrl.tank.capacity()));
                 ctrl.sync(args.world);
+                ctrl.notify_comparators(args.world);
                 return BlockActionResult::Success;
             }
             let filled = ctrl.tank.fill(&fluid, false);
             if filled > 0 {
                 if !is_creative_player {
-                    *args.item_stack = empty_container;
+                    if args.item_stack.item_count == 1 {
+                        *args.item_stack = empty_container;
+                    } else {
+                        args.item_stack.decrement(1);
+                        pumpkin_inventory::screen_handler::offer_or_drop_stack(
+                            args.player.as_ref(),
+                            empty_container,
+                        );
+                    }
                 }
                 ctrl.sync(args.world);
+                ctrl.notify_comparators(args.world);
                 return BlockActionResult::Success;
             }
         } else {
             let stored = ctrl.tank.fluid();
+            if CREATIVE
+                && args.item_stack.item.id == pumpkin_data::item::Item::BUCKET.id
+                && !stored.is_empty()
+            {
+                ctrl.tank.set_fluid(&FluidStack::EMPTY);
+                ctrl.sync(args.world);
+                ctrl.notify_comparators(args.world);
+                return BlockActionResult::Success;
+            }
             if let Some((filled_item, cost)) = fill_item_with_fluid(args.item_stack, &stored) {
                 if !CREATIVE {
                     let _ = ctrl.tank.drain(cost, false);
                     ctrl.sync(args.world);
+                    ctrl.notify_comparators(args.world);
                 }
                 if !is_creative_player {
-                    *args.item_stack = filled_item;
+                    if args.item_stack.item_count == 1 {
+                        *args.item_stack = filled_item;
+                    } else {
+                        args.item_stack.decrement(1);
+                        pumpkin_inventory::screen_handler::offer_or_drop_stack(
+                            args.player.as_ref(),
+                            filled_item,
+                        );
+                    }
                 }
                 return BlockActionResult::Success;
             }

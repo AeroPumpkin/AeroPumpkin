@@ -7,26 +7,31 @@
 //! `OpenEndedPipe`, `VanillaFluidTargets`) (Create 6.0.10, MIT licensed).
 
 use std::any::Any;
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use pumpkin_data::block_properties::{Axis, BeeNestLikeProperties};
 use pumpkin_data::fluid::Fluid;
+use pumpkin_data::item::Item;
 use pumpkin_data::item_stack::ItemStack;
+use pumpkin_data::sound::{Sound, SoundCategory};
 use pumpkin_data::{
     Block, BlockDirection, BlockId, BlockStateId, FacingExt, HorizontalFacingExt, mods,
 };
+use pumpkin_inventory::screen_handler::offer_or_drop_stack;
 use pumpkin_nbt::compound::NbtCompound;
 use pumpkin_nbt::tag::NbtTag;
+use pumpkin_util::GameMode;
 use pumpkin_util::math::position::BlockPos;
 use pumpkin_util::math::vector2::Vector2;
+use pumpkin_util::math::vector3::Vector3;
 use pumpkin_world::tick::TickPriority;
 use pumpkin_world::world::BlockFlags;
 
 use super::{
-    FluidHandler, FluidStack, canonical_fluid, fluid_from_item, fluid_handler_at,
-    has_fluid_handler_at, source_block_state_for, source_fluid_at,
+    FluidHandler, FluidStack, canonical_fluid, fluid_handler_at, has_fluid_handler_at,
+    source_block_state_for, source_fluid_at,
 };
 use crate::block::entities::BlockEntity;
 use crate::block::registry::BlockActionResult;
@@ -133,6 +138,8 @@ pub struct FluidPipeBlockEntity {
     kind: &'static str,
     visual: Mutex<PipeFlowVisual>,
     has_visual: AtomicBool,
+    bracket: Mutex<Option<BlockStateId>>,
+    redraw_bracket: AtomicBool,
 }
 
 impl FluidPipeBlockEntity {
@@ -143,12 +150,74 @@ impl FluidPipeBlockEntity {
             kind: static_pipe_kind(kind),
             visual: Mutex::new(PipeFlowVisual::default()),
             has_visual: AtomicBool::new(false),
+            bracket: Mutex::new(None),
+            redraw_bracket: AtomicBool::new(false),
         }
     }
 
     #[must_use]
-    pub fn read(_nbt: &NbtCompound, position: BlockPos, kind: &str) -> Self {
-        Self::new(position, kind)
+    pub fn read(nbt: &NbtCompound, position: BlockPos, kind: &str) -> Self {
+        let be = Self::new(position, kind);
+        if be.kind == FLUID_PIPE
+            && let Some(bracket) = nbt
+                .get_compound("Bracket")
+                .and_then(crate::mods::create::contraption::entity::nbt_to_block_state)
+        {
+            *be.bracket
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(bracket);
+        }
+        be
+    }
+
+    #[must_use]
+    pub(in crate::mods::create) fn bracket(&self) -> Option<BlockStateId> {
+        *self
+            .bracket
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    pub(in crate::mods::create) fn set_bracket(
+        &self,
+        world: &Arc<World>,
+        entity: &Arc<dyn BlockEntity>,
+        bracket: Option<BlockStateId>,
+    ) -> Option<(bool, Option<BlockStateId>)> {
+        if self.kind != FLUID_PIPE {
+            return None;
+        }
+        let mut slot = self
+            .bracket
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if *slot == bracket {
+            return Some((false, None));
+        }
+        let previous = std::mem::replace(&mut *slot, bracket);
+        drop(slot);
+        self.redraw_bracket.store(true, Ordering::Relaxed);
+        world.update_block_entity(entity);
+        world.update_neighbors(&self.position, None);
+        Some((true, previous))
+    }
+
+    fn write_data(&self, nbt: &mut NbtCompound, client_packet: bool) {
+        self.visual
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .write_nbt(nbt);
+        if self.kind == FLUID_PIPE {
+            if let Some(bracket) = self.bracket()
+                && let NbtTag::Compound(comp) =
+                    crate::mods::create::contraption::entity::block_state_to_nbt(bracket)
+            {
+                nbt.put_compound("Bracket", comp);
+            }
+            if client_packet && self.redraw_bracket.swap(false, Ordering::Relaxed) {
+                nbt.put_bool("Redraw", true);
+            }
+        }
     }
 
     fn note_flow(
@@ -210,10 +279,7 @@ impl BlockEntity for FluidPipeBlockEntity {
     }
 
     fn write_nbt(&self, nbt: &mut NbtCompound) {
-        self.visual
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .write_nbt(nbt);
+        self.write_data(nbt, false);
     }
 
     fn from_nbt(nbt: &NbtCompound, position: BlockPos) -> Self
@@ -225,8 +291,24 @@ impl BlockEntity for FluidPipeBlockEntity {
 
     fn chunk_data_nbt(&self) -> Option<NbtCompound> {
         let mut nbt = NbtCompound::new();
-        self.write_nbt(&mut nbt);
+        self.write_data(&mut nbt, true);
         Some(nbt)
+    }
+
+    fn on_block_replaced(self: Arc<Self>, world: &Arc<World>, position: &BlockPos) {
+        if let Some(bracket) = self
+            .bracket
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+            && let Some(item) = Item::from_registry_key(Block::from_state_id(bracket).name)
+        {
+            world.drop_stack_at(
+                position.to_centered_f64(),
+                Vector3::default(),
+                ItemStack::new(1, item),
+            );
+        }
     }
 
     fn as_any(&self) -> &dyn Any {
@@ -238,6 +320,8 @@ impl BlockEntity for FluidPipeBlockEntity {
 pub struct SmartFluidPipeBlockEntity {
     position: BlockPos,
     filtering: FilteringBehaviour,
+    visual: Mutex<PipeFlowVisual>,
+    has_visual: AtomicBool,
 }
 
 impl SmartFluidPipeBlockEntity {
@@ -246,6 +330,8 @@ impl SmartFluidPipeBlockEntity {
         Self {
             position,
             filtering: FilteringBehaviour::new(),
+            visual: Mutex::new(PipeFlowVisual::default()),
+            has_visual: AtomicBool::new(false),
         }
     }
 
@@ -260,13 +346,26 @@ impl SmartFluidPipeBlockEntity {
     #[must_use]
     pub fn allows_fluid(&self, fluid: &FluidStack) -> bool {
         let filter = self.filtering.filter();
-        if filter.is_empty() || fluid.is_empty() {
-            return true;
+        crate::mods::create::logistics::filter::test_fluid(&filter, fluid)
+    }
+
+    fn note_flow(
+        &self,
+        world: &Arc<World>,
+        fluid: &FluidStack,
+        inbound: Option<BlockDirection>,
+        outbound: Option<BlockDirection>,
+        pressure: f32,
+    ) {
+        self.has_visual.store(true, Ordering::Relaxed);
+        let changed = self
+            .visual
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .note(fluid, inbound, outbound, pressure);
+        if changed {
+            self.sync(world);
         }
-        if let Some((expected, _)) = fluid_from_item(&filter) {
-            return expected.same_fluid(fluid);
-        }
-        true
     }
 
     fn sync(&self, world: &Arc<World>) {
@@ -285,8 +384,33 @@ impl BlockEntity for SmartFluidPipeBlockEntity {
         self.position
     }
 
+    fn needs_tick(&self) -> bool {
+        self.has_visual.load(Ordering::Relaxed)
+    }
+
+    fn tick(&self, world: &Arc<World>) {
+        let (cleared, active) = {
+            let mut v = self
+                .visual
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let cleared = v.tick();
+            (cleared, v.ttl > 0)
+        };
+        if !active {
+            self.has_visual.store(false, Ordering::Relaxed);
+        }
+        if cleared {
+            self.sync(world);
+        }
+    }
+
     fn write_nbt(&self, nbt: &mut NbtCompound) {
         self.filtering.write_nbt(nbt);
+        self.visual
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .write_nbt(nbt);
     }
 
     fn from_nbt(nbt: &NbtCompound, position: BlockPos) -> Self
@@ -305,11 +429,7 @@ impl BlockEntity for SmartFluidPipeBlockEntity {
     fn on_block_replaced(self: Arc<Self>, world: &Arc<World>, position: &BlockPos) {
         let f = self.filtering.filter();
         if crate::mods::create::logistics::filter::is_filter_item(&f) {
-            world.drop_stack_at(
-                position.to_centered_f64(),
-                pumpkin_util::math::vector3::Vector3::default(),
-                f,
-            );
+            world.drop_stack_at(position.to_centered_f64(), Vector3::default(), f);
         }
     }
 
@@ -318,11 +438,28 @@ impl BlockEntity for SmartFluidPipeBlockEntity {
     }
 }
 
+#[derive(Clone, Copy)]
+struct ValvePointer {
+    value: f32,
+    target: f32,
+    speed: f32,
+}
+
+impl Default for ValvePointer {
+    fn default() -> Self {
+        Self {
+            value: 0.0,
+            target: 0.0,
+            speed: 0.0,
+        }
+    }
+}
+
 /// Create's `FluidValveBlockEntity`: opens when speed > 0, closes when speed <= 0.
 pub struct FluidValveBlockEntity {
     position: BlockPos,
     kinetic: KineticCell,
-    pointer: Mutex<f32>,
+    pointer: Mutex<ValvePointer>,
 }
 
 impl FluidValveBlockEntity {
@@ -331,7 +468,7 @@ impl FluidValveBlockEntity {
         Self {
             position,
             kinetic: Mutex::new(KineticData::default()),
-            pointer: Mutex::new(0.0),
+            pointer: Mutex::new(ValvePointer::default()),
         }
     }
 
@@ -342,10 +479,14 @@ impl FluidValveBlockEntity {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = kinetics::read_nbt(nbt);
         if let Some(p) = nbt.get_compound("Pointer") {
+            let val = p.get_float("Value").unwrap_or(0.0);
             *be.pointer
                 .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner) =
-                p.get_float("Value").unwrap_or(0.0);
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = ValvePointer {
+                value: val,
+                target: p.get_float("Target").unwrap_or(val),
+                speed: p.get_float("Speed").unwrap_or(0.0),
+            };
         }
         be
     }
@@ -391,56 +532,56 @@ impl BlockEntity for FluidValveBlockEntity {
                 .attend(self.position);
         }
         let speed = self.lock_kinetic().effective_speed();
-        if speed == 0.0 {
-            return;
-        }
-        let target = if speed > 0.0 { 1.0f32 } else { 0.0f32 };
-        let step = (speed.abs() / 16.0 / 20.0).clamp(0.0, 1.0);
-        let new_val = {
+        let chase_speed = (speed.abs() / 16.0 / 20.0).clamp(0.0, 1.0);
+        let desired_target = if speed > 0.0 { 1.0f32 } else { 0.0f32 };
+        let (new_val, params_changed) = {
             let mut ptr = self
                 .pointer
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if (*ptr - target).abs() < 1e-4 {
-                return;
+            let params_changed = (ptr.target - desired_target).abs() > 1e-4
+                || (ptr.speed - chase_speed).abs() > 1e-5;
+            ptr.target = desired_target;
+            ptr.speed = chase_speed;
+            if ptr.speed > 0.0 && (ptr.value - ptr.target).abs() > 1e-4 {
+                if ptr.value < ptr.target {
+                    ptr.value = (ptr.value + ptr.speed).min(ptr.target);
+                } else {
+                    ptr.value = (ptr.value - ptr.speed).max(ptr.target);
+                }
             }
-            if *ptr < target {
-                *ptr = (*ptr + step).min(target);
-            } else {
-                *ptr = (*ptr - step).max(target);
-            }
-            *ptr
+            (ptr.value, params_changed)
         };
         let (block, state) = world.get_block_and_state(&self.position);
+        let mut state_changed = false;
         if block.name == FLUID_VALVE {
-            let want_enabled = if new_val >= 1.0 - 1e-4 {
-                Some(true)
-            } else if new_val <= 1e-4 {
-                Some(false)
-            } else {
-                None
-            };
-            if let Some(enabled) = want_enabled
-                && flag(state.id, "enabled") != enabled
-            {
-                let next = set_props(block, state.id, &[("enabled", bool_str(enabled))]);
-                world.set_block_state(&self.position, next, BlockFlags::NOTIFY_ALL);
+            let state_open = flag(state.id, "enabled");
+            if state_open && new_val <= 1e-4 {
+                let next = set_props(block, state.id, &[("enabled", "false")]);
+                kinetics::switch_to_block_state(world, &self.position, next);
+                state_changed = true;
+            } else if !state_open && new_val >= 1.0 - 1e-4 {
+                let next = set_props(block, state.id, &[("enabled", "true")]);
+                kinetics::switch_to_block_state(world, &self.position, next);
+                state_changed = true;
             }
         }
-        self.sync(world);
+        if params_changed || state_changed {
+            self.sync(world);
+        }
     }
 
     fn write_nbt(&self, nbt: &mut NbtCompound) {
         let data = *self.lock_kinetic();
         kinetics::write_nbt(&data, nbt);
-        let val = *self
+        let p = *self
             .pointer
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut ptr = NbtCompound::new();
-        ptr.put_float("Value", val);
-        ptr.put_float("Target", val);
-        ptr.put_float("Speed", 0.0);
+        ptr.put_float("Value", p.value);
+        ptr.put_float("Target", p.target);
+        ptr.put_float("Speed", p.speed);
         nbt.put_compound("Pointer", ptr);
     }
 
@@ -484,8 +625,8 @@ struct CachedPumpTopology {
 pub struct PumpBlockEntity {
     position: BlockPos,
     kinetic: KineticCell,
-    /// Open-ended pipe pull/push accumulation buffer (1000 mB).
-    open_end_buffer: Mutex<FluidStack>,
+    /// Per-open-end pull/push accumulation buffers (1000 mB each).
+    open_end_buffers: Mutex<HashMap<BlockPos, FluidStack>>,
     /// Earliest `world_age` at which this pump may transfer fluid after a
     /// neighbor change triggered `FluidPropagator.propagateChangedPipe`.
     ready_tick: AtomicI64,
@@ -501,7 +642,7 @@ impl PumpBlockEntity {
         Self {
             position,
             kinetic: Mutex::new(KineticData::default()),
-            open_end_buffer: Mutex::new(FluidStack::EMPTY),
+            open_end_buffers: Mutex::new(HashMap::new()),
             ready_tick: AtomicI64::new(0),
             end_blocks: Mutex::new(None),
             topology: Mutex::new(None),
@@ -689,7 +830,7 @@ impl PumpBlockEntity {
         let mut drained = FluidStack::EMPTY;
         let mut used_source: Option<&Endpoint> = None;
         for src in sources {
-            let preview = drain_endpoint(world, src, &self.open_end_buffer, flow_rate, true);
+            let preview = drain_endpoint(world, src, &self.open_end_buffers, flow_rate, true);
             if preview.is_empty() {
                 continue;
             }
@@ -725,7 +866,7 @@ impl PumpBlockEntity {
                 break;
             }
             let offer = FluidStack::new(&drained.id, per.min(rem));
-            let took = fill_endpoint(world, dst, &self.open_end_buffer, &offer, true);
+            let took = fill_endpoint(world, dst, &self.open_end_buffers, &offer, true);
             accepted_total += took;
             rem -= took;
         }
@@ -734,7 +875,7 @@ impl PumpBlockEntity {
         }
 
         // Execute drain and fill.
-        let actual = drain_endpoint(world, src, &self.open_end_buffer, accepted_total, false);
+        let actual = drain_endpoint(world, src, &self.open_end_buffers, accepted_total, false);
         if actual.is_empty() {
             return;
         }
@@ -745,7 +886,7 @@ impl PumpBlockEntity {
                 break;
             }
             let offer = FluidStack::new(&actual.id, per_exec.min(to_give));
-            let gave = fill_endpoint(world, dst, &self.open_end_buffer, &offer, false);
+            let gave = fill_endpoint(world, dst, &self.open_end_buffers, &offer, false);
             to_give -= gave;
         }
 
@@ -754,6 +895,10 @@ impl PumpBlockEntity {
             if let Some(be) = world.get_block_entity(&pipe_pos) {
                 if let Some(pipe_be) = be.as_any().downcast_ref::<FluidPipeBlockEntity>() {
                     pipe_be.note_flow(world, &actual, in_dir, out_dir, speed);
+                } else if let Some(smart_be) =
+                    be.as_any().downcast_ref::<SmartFluidPipeBlockEntity>()
+                {
+                    smart_be.note_flow(world, &actual, in_dir, out_dir, speed);
                 } else if let Some(copycat_be) =
                     be.as_any()
                         .downcast_ref::<crate::mods::copycats::CopycatsBlockEntity>()
@@ -928,26 +1073,26 @@ fn pipes_allow_fluid(world: &World, pipes: &[PipeTrace], fluid: &FluidStack) -> 
 fn drain_endpoint(
     world: &Arc<World>,
     endpoint: &Endpoint,
-    buffer: &Mutex<FluidStack>,
+    buffers: &Mutex<HashMap<BlockPos, FluidStack>>,
     max_drain: i32,
     simulate: bool,
 ) -> FluidStack {
     match endpoint {
         Endpoint::Handler(h) => h.drain(max_drain, simulate),
-        Endpoint::OpenEnd(pos) => drain_open_end(world, *pos, buffer, max_drain, simulate),
+        Endpoint::OpenEnd(pos) => drain_open_end(world, *pos, buffers, max_drain, simulate),
     }
 }
 
 fn fill_endpoint(
     world: &Arc<World>,
     endpoint: &Endpoint,
-    buffer: &Mutex<FluidStack>,
+    buffers: &Mutex<HashMap<BlockPos, FluidStack>>,
     resource: &FluidStack,
     simulate: bool,
 ) -> i32 {
     match endpoint {
         Endpoint::Handler(h) => h.fill(resource, simulate),
-        Endpoint::OpenEnd(pos) => fill_open_end(world, *pos, buffer, resource, simulate),
+        Endpoint::OpenEnd(pos) => fill_open_end(world, *pos, buffers, resource, simulate),
     }
 }
 
@@ -955,25 +1100,28 @@ fn fill_endpoint(
 fn drain_open_end(
     world: &Arc<World>,
     pos: BlockPos,
-    buffer: &Mutex<FluidStack>,
+    buffers: &Mutex<HashMap<BlockPos, FluidStack>>,
     max_drain: i32,
     simulate: bool,
 ) -> FluidStack {
-    let mut buf = buffer
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if !buf.is_empty() {
-        let take = max_drain.min(buf.amount);
-        let out = FluidStack::new(&buf.id, take);
-        if !simulate {
-            buf.amount -= take;
-            if buf.amount <= 0 {
-                *buf = FluidStack::EMPTY;
+    {
+        let mut map = buffers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(buf) = map.get_mut(&pos)
+            && !buf.is_empty()
+        {
+            let take = max_drain.min(buf.amount);
+            let out = FluidStack::new(&buf.id, take);
+            if !simulate {
+                buf.amount -= take;
+                if buf.amount <= 0 {
+                    map.remove(&pos);
+                }
             }
+            return out;
         }
-        return out;
     }
-    drop(buf);
 
     let (block, state) = world.get_block_and_state(&pos);
     let pulled = if (block.id == Block::BEEHIVE.id || block.id == Block::BEE_NEST.id)
@@ -1035,10 +1183,10 @@ fn drain_open_end(
 
     let take = max_drain.min(pulled.amount);
     if !simulate && pulled.amount > take {
-        *buffer
+        buffers
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) =
-            FluidStack::new(&pulled.id, pulled.amount - take);
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(pos, FluidStack::new(&pulled.id, pulled.amount - take));
     }
     FluidStack::new(&pulled.id, take)
 }
@@ -1090,7 +1238,7 @@ fn try_open_end_spill_collision(world: &Arc<World>, pos: BlockPos, resource: &Fl
 fn fill_open_end(
     world: &Arc<World>,
     pos: BlockPos,
-    buffer: &Mutex<FluidStack>,
+    buffers: &Mutex<HashMap<BlockPos, FluidStack>>,
     resource: &FluidStack,
     simulate: bool,
 ) -> i32 {
@@ -1115,6 +1263,10 @@ fn fill_open_end(
     if !existing_state.replaceable() {
         return 0;
     }
+    // Never void fluid into an existing fluid source block.
+    if source_fluid_at(world, &pos).is_some() {
+        return 0;
+    }
     if let Some((existing_fluid, _)) = super::fluid_state_at(world, &pos)
         && canonical_fluid(existing_fluid) != canonical_fluid(&resource.id)
     {
@@ -1123,24 +1275,27 @@ fn fill_open_end(
     if simulate {
         return resource.amount;
     }
-    let mut buf = buffer
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if buf.is_empty() {
-        *buf = resource.clone();
-    } else if buf.same_fluid(resource) {
-        buf.amount += resource.amount;
-    } else {
-        *buf = resource.clone();
-    }
-    let ready = buf.amount >= 1000;
-    if ready {
-        buf.amount -= 1000;
-        if buf.amount <= 0 {
-            *buf = FluidStack::EMPTY;
+    let ready = {
+        let mut map = buffers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let buf = map.entry(pos).or_insert(FluidStack::EMPTY);
+        if buf.is_empty() {
+            *buf = resource.clone();
+        } else if buf.same_fluid(resource) {
+            buf.amount += resource.amount;
+        } else {
+            *buf = resource.clone();
         }
-    }
-    drop(buf);
+        let ready = buf.amount >= 1000;
+        if ready {
+            buf.amount -= 1000;
+            if buf.amount <= 0 {
+                map.remove(&pos);
+            }
+        }
+        ready
+    };
     if ready {
         world.set_block_state(&pos, place_state, BlockFlags::NOTIFY_ALL);
     }
@@ -1200,6 +1355,12 @@ fn can_connect_pipe(world: &World, pos: &BlockPos, side: BlockDirection) -> bool
     let (block, state) = world.get_block_and_state(&neighbor);
     if is_pipe_like(block) {
         if matches!(block.name, FLUID_PIPE | "copycats:copycat_fluid_pipe") {
+            if block.name == FLUID_PIPE
+                && let Some(be) = world.get_block_entity(&neighbor)
+                && kinetics::blocks::bracket_of(&be).is_some()
+            {
+                return straight_pipe_axis(state.id) == Some(side.to_axis());
+            }
             return true;
         }
         return pipe_open_towards(block, state.id, side.opposite())
@@ -1430,32 +1591,88 @@ impl BlockBehaviour for FluidPipeBlock {
             return BlockActionResult::Success;
         }
         if wrench::is_wrench(args.item_stack) {
-            if args.player.get_entity().is_sneaking() {
-                return wrench::use_on(&args);
-            }
-            if let Some(axis) = straight_pipe_axis(state)
-                && let Some(glass) = Block::from_registry_key(GLASS_FLUID_PIPE)
-            {
-                let next = set_props(
-                    glass,
-                    glass.default_state.id,
-                    &[
-                        ("axis", crate::mods::create::contraption::axis_name(axis)),
-                        ("waterlogged", bool_str(flag(state, "waterlogged"))),
-                    ],
-                );
-                args.world
-                    .set_block_state(args.position, next, BlockFlags::NOTIFY_ALL);
-                args.world
-                    .add_block_entity(Arc::new(FluidPipeBlockEntity::new(
-                        *args.position,
-                        GLASS_FLUID_PIPE,
-                    )));
-                return BlockActionResult::Success;
-            }
+            return wrench_fluid_pipe(&args, state);
         }
         BlockActionResult::PassToDefaultBlockAction
     }
+}
+
+/// `FluidPipeBlock.onWrenched`: removes an attached bracket first, otherwise
+/// converts the pipe along its straight axis (or closest perpendicular axis
+/// for elbows/tees) into a `create:glass_fluid_pipe`.
+fn wrench_fluid_pipe(args: &UseWithItemArgs<'_>, state: BlockStateId) -> BlockActionResult {
+    if args.player.get_entity().is_sneaking() {
+        return wrench::use_on(args);
+    }
+    if let Some(be) = args.world.get_block_entity(args.position)
+        && let Some((true, Some(prev_bracket))) =
+            kinetics::blocks::set_bracket(args.world, &be, None)
+    {
+        let prev_block = Block::from_state_id(prev_bracket);
+        args.world.play_sound_fine(
+            if prev_block.name == "create:metal_bracket" {
+                Sound::BlockMetalBreak
+            } else {
+                Sound::BlockWoodBreak
+            },
+            SoundCategory::Blocks,
+            &args.position.to_centered_f64(),
+            0.75,
+            1.0,
+        );
+        if args.player.gamemode.load() != GameMode::Creative
+            && let Some(prev_item) = Item::from_registry_key(prev_block.name)
+        {
+            offer_or_drop_stack(args.player.as_ref(), ItemStack::new(1, prev_item));
+        }
+        return BlockActionResult::SuccessServer;
+    }
+    let clicked_face = *args.hit.face;
+    let axis = straight_pipe_axis(state).unwrap_or_else(|| {
+        let click = Vector3::new(
+            f64::from(args.hit.cursor_pos.x),
+            f64::from(args.hit.cursor_pos.y),
+            f64::from(args.hit.cursor_pos.z),
+        );
+        let mut closest = f64::MAX;
+        let mut best = BlockDirection::Up;
+        for dir in BlockDirection::all() {
+            if clicked_face.to_axis() != dir.to_axis() {
+                let off = dir.to_offset();
+                let dx = f64::from(off.x) + 0.5 - click.x;
+                let dy = f64::from(off.y) + 0.5 - click.y;
+                let dz = f64::from(off.z) + 0.5 - click.z;
+                let dist_sq = dx * dx + dy * dy + dz * dz;
+                if dist_sq < closest {
+                    closest = dist_sq;
+                    best = dir;
+                }
+            }
+        }
+        best.to_axis()
+    });
+    if clicked_face.to_axis() == axis {
+        return BlockActionResult::Pass;
+    }
+    if let Some(glass) = Block::from_registry_key(GLASS_FLUID_PIPE) {
+        let next = set_props(
+            glass,
+            glass.default_state.id,
+            &[
+                ("axis", crate::mods::create::contraption::axis_name(axis)),
+                ("waterlogged", bool_str(flag(state, "waterlogged"))),
+            ],
+        );
+        args.world
+            .set_block_state(args.position, next, BlockFlags::NOTIFY_ALL);
+        args.world
+            .add_block_entity(Arc::new(FluidPipeBlockEntity::new(
+                *args.position,
+                GLASS_FLUID_PIPE,
+            )));
+        return BlockActionResult::SuccessServer;
+    }
+    BlockActionResult::PassToDefaultBlockAction
 }
 
 /// Create's `EncasedPipeBlock` (`create:encased_fluid_pipe`).
@@ -1762,6 +1979,21 @@ impl BlockBehaviour for SmartFluidPipeBlock {
         }
     }
 
+    fn get_state_for_neighbor_update(
+        &self,
+        args: GetStateForNeighborUpdateArgs<'_>,
+    ) -> BlockStateId {
+        if args.state_id.is_waterlogged() {
+            args.world.schedule_fluid_tick(
+                &Fluid::WATER,
+                *args.position,
+                Fluid::WATER.flow.tick_delay,
+                TickPriority::Normal,
+            );
+        }
+        args.state_id
+    }
+
     fn use_with_item(&self, args: UseWithItemArgs<'_>) -> BlockActionResult {
         if wrench::is_wrench(args.item_stack) {
             return wrench::use_on(&args);
@@ -1799,16 +2031,39 @@ impl BlockMetadata for FluidValveBlock {
 
 impl BlockBehaviour for FluidValveBlock {
     fn on_place(&self, args: OnPlaceArgs<'_>) -> BlockStateId {
+        let sneaking = args.player.get_entity().is_sneaking();
         let looking = args.player.get_entity().get_facing().to_block_direction();
-        let facing = if args.player.get_entity().is_sneaking() {
+        let facing = if sneaking {
             looking
         } else {
             looking.opposite()
         };
-        let preferred = kinetics::blocks::preferred_axis(args.world, args.position)
-            .filter(|a| *a != facing.to_axis());
-        let along_first = preferred.map_or_else(
-            || facing.to_axis() != Axis::X,
+        let preferred_shaft = if sneaking {
+            None
+        } else {
+            kinetics::blocks::preferred_axis(args.world, args.position)
+                .filter(|a| *a != facing.to_axis())
+        };
+        let along_first = preferred_shaft.map_or_else(
+            || {
+                if sneaking {
+                    return facing.to_axis() != Axis::X;
+                }
+                // `FluidValveBlock.prefersConnectionTo(..., shaftAxis=false)`: prefer aligning
+                // the pipe axis (`!along_first`) with adjacent connectable pipes/fluid handlers.
+                let pipe_axis_true = kinetics::rotation::axis_across(facing, false);
+                let pipe_axis_false = kinetics::rotation::axis_across(facing, true);
+                let has_pipe_on = |axis: Axis| {
+                    BlockDirection::all().into_iter().any(|d| {
+                        d.to_axis() == axis && can_connect_pipe(args.world, args.position, d)
+                    })
+                };
+                match (has_pipe_on(pipe_axis_true), has_pipe_on(pipe_axis_false)) {
+                    (true, false) => true,
+                    (false, true) => false,
+                    _ => facing.to_axis() != Axis::X,
+                }
+            },
             |a| kinetics::rotation::axis_across(facing, true) == a,
         );
         set_props(
@@ -1821,6 +2076,21 @@ impl BlockBehaviour for FluidValveBlock {
                 ("waterlogged", bool_str(args.replacing.water_source())),
             ],
         )
+    }
+
+    fn get_state_for_neighbor_update(
+        &self,
+        args: GetStateForNeighborUpdateArgs<'_>,
+    ) -> BlockStateId {
+        if args.state_id.is_waterlogged() {
+            args.world.schedule_fluid_tick(
+                &Fluid::WATER,
+                *args.position,
+                Fluid::WATER.flow.tick_delay,
+                TickPriority::Normal,
+            );
+        }
+        args.state_id
     }
 
     fn placed(&self, args: PlacedArgs<'_>) {

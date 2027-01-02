@@ -8,11 +8,13 @@ use std::any::Any;
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
+use pumpkin_data::block_properties::Axis;
+use pumpkin_data::fluid::Fluid;
 use pumpkin_data::sound::{Sound, SoundCategory};
 use pumpkin_data::{Block, BlockDirection, BlockId, BlockStateId, HorizontalFacingExt, mods};
 use pumpkin_nbt::compound::NbtCompound;
-use pumpkin_util::GameMode;
 use pumpkin_util::math::position::BlockPos;
+use pumpkin_world::tick::TickPriority;
 use pumpkin_world::world::BlockFlags;
 
 use super::tank;
@@ -153,32 +155,69 @@ impl BlockEntity for SteamEngineBlockEntity {
 
     fn tick(&self, world: &Arc<World>) {
         let tank_pos = self.tank_pos(world);
+        let shaft_pos = self.shaft_pos(world);
         // `SteamEngineBlockEntity.isValid` checks `create:fluid_tank` specifically.
-        if world.get_block(&tank_pos).name != tank::FLUID_TANK {
+        let tank_be = if world.get_block(&tank_pos).name == tank::FLUID_TANK {
+            tank::tank_at(world, &tank_pos)
+        } else {
+            None
+        };
+        if tank_be.is_none() {
+            if let Some(shaft_be) = powered_shaft_at(world, &shaft_pos) {
+                shaft_be.clear_if_powered_by(world, self.position);
+            }
             return;
         }
-        let Some(tank_be) = tank::tank_at(world, &tank_pos) else {
+        let Some(tank_be) = tank_be else {
             return;
         };
         let (_, _, eff) = tank_be.boiler_status(world);
-        let shaft_pos = self.shaft_pos(world);
         if world.get_block(&shaft_pos).name == "create:shaft" {
             self.attach_shaft(world);
         }
         let Some(shaft_be) = powered_shaft_at(world, &shaft_pos) else {
             return;
         };
+        let engine_state = world.get_block_state_id(&self.position);
+        let mut facing = engine_outward_dir(engine_state);
+        if facing.to_axis() == Axis::Y {
+            facing = crate::mods::create::decoration::facing_of(engine_state)
+                .unwrap_or(BlockDirection::North);
+        }
         let shaft_state = world.get_block_state_id(&shaft_pos);
         let target_axis = mods::state_prop(shaft_state, "axis");
-        let mut dir = if self.rotation_dir.load(Ordering::Relaxed) == 0 {
+        let eff_clamped = eff.clamp(0.0, 1.0);
+        // `SteamEngineBlockEntity.tick`: matches `GeneratingKineticBlockEntity.convertToDirection`.
+        let mut conveyed = if eff_clamped == 0.0
+            || target_axis == Some("y")
+            || matches!(
+                facing,
+                BlockDirection::East | BlockDirection::Up | BlockDirection::South
+            ) {
             1
         } else {
             -1
         };
         if target_axis == Some("z") {
-            dir = -dir;
+            conveyed = -conveyed;
         }
-        shaft_be.update_from_engine(world, self.position, dir, eff.clamp(0.0, 1.0));
+        if self.rotation_dir.load(Ordering::Relaxed) == 1 {
+            conveyed = -conveyed;
+        }
+        // Auto-flip rotation direction if shaft is already driven in the opposite direction.
+        let shaft_kinetic = *shaft_be.lock_kinetic();
+        let shaft_speed = shaft_kinetic.speed;
+        if shaft_kinetic.source.is_some()
+            && shaft_speed != 0.0
+            && conveyed != 0
+            && (shaft_speed > 0.0) != (conveyed > 0)
+        {
+            let flipped = 1 - self.rotation_dir.load(Ordering::Relaxed).clamp(0, 1);
+            self.rotation_dir.store(flipped, Ordering::Relaxed);
+            conveyed = -conveyed;
+            self.sync(world);
+        }
+        shaft_be.update_from_engine(world, self.position, conveyed, eff_clamped);
     }
 
     fn write_nbt(&self, nbt: &mut NbtCompound) {
@@ -262,6 +301,21 @@ impl BlockBehaviour for SteamEngineBlock {
         {
             eng.attach_shaft(args.world);
         }
+    }
+
+    fn get_state_for_neighbor_update(
+        &self,
+        args: GetStateForNeighborUpdateArgs<'_>,
+    ) -> BlockStateId {
+        if args.state_id.is_waterlogged() {
+            args.world.schedule_fluid_tick(
+                &Fluid::WATER,
+                *args.position,
+                Fluid::WATER.flow.tick_delay,
+                TickPriority::Normal,
+            );
+        }
+        args.state_id
     }
 
     fn on_state_replaced(&self, args: OnStateReplacedArgs<'_>) {
@@ -416,6 +470,19 @@ impl PoweredShaftBlockEntity {
             if let Some(be) = world.get_block_entity(&self.position) {
                 world.update_block_entity(&be);
             }
+        }
+    }
+
+    fn clear_if_powered_by(&self, world: &Arc<World>, engine_pos: BlockPos) {
+        let should_clear = {
+            let s = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            s.engine_pos == Some(engine_pos) && s.engine_efficiency != 0.0
+        };
+        if should_clear {
+            self.update_from_engine(world, engine_pos, 0, 0.0);
         }
     }
 
@@ -767,7 +834,6 @@ pub fn whistle_attached_dir(state: BlockStateId) -> BlockDirection {
 pub struct WhistleBlockEntity {
     position: BlockPos,
     pitch: AtomicI32,
-    sound_cooldown: AtomicI32,
 }
 
 impl WhistleBlockEntity {
@@ -776,7 +842,6 @@ impl WhistleBlockEntity {
         Self {
             position,
             pitch: AtomicI32::new(0),
-            sound_cooldown: AtomicI32::new(0),
         }
     }
 
@@ -822,33 +887,9 @@ impl BlockEntity for WhistleBlockEntity {
         self.position
     }
 
-    fn tick(&self, world: &Arc<World>) {
-        let state = world.get_block_state_id(&self.position);
-        if !flag(state, "powered") {
-            self.sound_cooldown.store(0, Ordering::Relaxed);
-            return;
-        }
-        let cd = self.sound_cooldown.load(Ordering::Relaxed);
-        if cd > 0 {
-            self.sound_cooldown.store(cd - 1, Ordering::Relaxed);
-            return;
-        }
-        let tank_pos = self
-            .position
-            .offset(whistle_attached_dir(state).to_offset());
-        let heated = tank::tank_at(world, &tank_pos).is_some_and(|t| t.boiler_status(world).1);
-        if heated {
-            let pitch = self.pitch.load(Ordering::Relaxed);
-            let freq = 2.0f32.powf(-(pitch as f32) / 12.0);
-            world.play_sound_fine(
-                Sound::BlockNoteBlockFlute,
-                SoundCategory::Blocks,
-                &self.position.to_centered_f64(),
-                0.5,
-                freq.clamp(0.5, 2.0),
-            );
-            self.sound_cooldown.store(10, Ordering::Relaxed);
-        }
+    fn tick(&self, _world: &Arc<World>) {
+        // Sound playback is handled client-side by Create's `WhistleSoundInstance`
+        // based on `powered`, boiler heat, and `Pitch` NBT.
     }
 
     fn write_nbt(&self, nbt: &mut NbtCompound) {
@@ -901,6 +942,14 @@ fn increment_whistle(world: &Arc<World>, base_pos: BlockPos) -> bool {
             if mods::state_prop(state.id, "shape") == Some("single") {
                 let next = set_props(block, state.id, &[("shape", "double"), ("size", size)]);
                 world.set_block_state(&pos, next, BlockFlags::NOTIFY_ALL);
+                let pitch = 2.0f32.powf(-(dy * 2) as f32 / 12.0);
+                world.play_sound_fine(
+                    Sound::BlockNoteBlockXylophone,
+                    SoundCategory::Blocks,
+                    &pos.to_centered_f64(),
+                    0.25,
+                    pitch,
+                );
                 update_whistle_root(world, base_pos);
                 return true;
             }
@@ -922,12 +971,46 @@ fn increment_whistle(world: &Arc<World>, base_pos: BlockPos) -> bool {
                 &[("shape", "single"), ("size", size)],
             );
             world.set_block_state(&pos, next, BlockFlags::NOTIFY_ALL);
+            let pitch = 2.0f32.powf(-(dy * 2 - 1) as f32 / 12.0);
+            world.play_sound_fine(
+                Sound::BlockNoteBlockXylophone,
+                SoundCategory::Blocks,
+                &pos.to_centered_f64(),
+                0.25,
+                pitch,
+            );
             update_whistle_root(world, base_pos);
             return true;
         }
         return false;
     }
     false
+}
+
+/// Cycles a whistle's `size` property (`small -> medium -> large -> small`) and
+/// propagates it up through any stacked extensions.
+fn cycle_whistle_size(world: &Arc<World>, base_pos: BlockPos) {
+    let (block, state) = world.get_block_and_state(&base_pos);
+    if block.name != STEAM_WHISTLE {
+        return;
+    }
+    let next_size = match mods::state_prop(state.id, "size") {
+        Some("small") => "medium",
+        Some("medium") => "large",
+        _ => "small",
+    };
+    let next = set_props(block, state.id, &[("size", next_size)]);
+    world.set_block_state(&base_pos, next, BlockFlags::NOTIFY_ALL);
+    for dy in 1..=MAX_WHISTLE_EXTENSIONS {
+        let p = base_pos.up_height(dy);
+        let (b, s) = world.get_block_and_state(&p);
+        if b.name != STEAM_WHISTLE_EXTENSION {
+            break;
+        }
+        let ns = set_props(b, s.id, &[("size", next_size)]);
+        world.set_block_state(&p, ns, BlockFlags::NOTIFY_ALL);
+    }
+    wrench::rotate_sound(world, &base_pos);
 }
 
 /// Create's `WhistleBlock` (`create:steam_whistle`).
@@ -995,6 +1078,23 @@ impl BlockBehaviour for SteamWhistleBlock {
         update_whistle_root(args.world, *args.position);
     }
 
+    fn get_state_for_neighbor_update(
+        &self,
+        args: GetStateForNeighborUpdateArgs<'_>,
+    ) -> BlockStateId {
+        let attached = whistle_attached_dir(args.state_id);
+        if args.direction == attached {
+            let target = args.position.offset(attached.to_offset());
+            if !matches!(
+                args.world.get_block(&target).name,
+                tank::FLUID_TANK | tank::CREATIVE_FLUID_TANK
+            ) {
+                return Block::AIR.default_state.id;
+            }
+        }
+        args.state_id
+    }
+
     fn on_neighbor_update(&self, args: OnNeighborUpdateArgs<'_>) {
         let state = args.world.get_block_state_id(args.position);
         let powered = block_receives_redstone_power(args.world, args.position);
@@ -1023,33 +1123,12 @@ impl BlockBehaviour for SteamWhistleBlock {
             if args.player.get_entity().is_sneaking() {
                 return wrench::use_on(&args);
             }
-            let state = args.world.get_block_state_id(args.position);
-            let next_size = match mods::state_prop(state, "size") {
-                Some("small") => "medium",
-                Some("medium") => "large",
-                _ => "small",
-            };
-            let next = set_props(args.block, state, &[("size", next_size)]);
-            args.world
-                .set_block_state(args.position, next, BlockFlags::NOTIFY_ALL);
-            // Propagate size to extensions above.
-            for dy in 1..=MAX_WHISTLE_EXTENSIONS {
-                let p = args.position.up_height(dy);
-                let (b, s) = args.world.get_block_and_state(&p);
-                if b.name != STEAM_WHISTLE_EXTENSION {
-                    break;
-                }
-                let ns = set_props(b, s.id, &[("size", next_size)]);
-                args.world.set_block_state(&p, ns, BlockFlags::NOTIFY_ALL);
-            }
-            return BlockActionResult::Success;
+            cycle_whistle_size(args.world, *args.position);
+            return BlockActionResult::SuccessServer;
         }
         if is_item(args.item_stack, STEAM_WHISTLE) && increment_whistle(args.world, *args.position)
         {
-            if args.player.gamemode.load() != GameMode::Creative {
-                args.item_stack.decrement(1);
-            }
-            return BlockActionResult::Success;
+            return BlockActionResult::SuccessServer;
         }
         BlockActionResult::PassToDefaultBlockAction
     }
@@ -1070,7 +1149,10 @@ impl BlockBehaviour for SteamWhistleExtensionBlock {
         args: GetStateForNeighborUpdateArgs<'_>,
     ) -> BlockStateId {
         let (below_block, below_state) = args.world.get_block_and_state(&args.position.down());
-        if !matches!(below_block.name, STEAM_WHISTLE | STEAM_WHISTLE_EXTENSION) {
+        let supported = below_block.name == STEAM_WHISTLE
+            || (below_block.name == STEAM_WHISTLE_EXTENSION
+                && mods::state_prop(below_state.id, "shape") != Some("single"));
+        if !supported {
             return Block::AIR.default_state.id;
         }
         let size = mods::state_prop(below_state.id, "size").unwrap_or("medium");
@@ -1092,16 +1174,46 @@ impl BlockBehaviour for SteamWhistleExtensionBlock {
     }
 
     fn use_with_item(&self, args: UseWithItemArgs<'_>) -> BlockActionResult {
+        if wrench::is_wrench(args.item_stack) {
+            if args.player.get_entity().is_sneaking() {
+                let state = args.world.get_block_state_id(args.position);
+                if args.hit.cursor_pos.y >= 0.5
+                    && mods::state_prop(state, "shape") != Some("single")
+                {
+                    let next = set_props(args.block, state, &[("shape", "single")]);
+                    args.world
+                        .set_block_state(args.position, next, BlockFlags::NOTIFY_ALL);
+                    update_whistle_root(args.world, args.position.down());
+                    crate::mods::glue::play_named_sound(
+                        args.world,
+                        "create:wrench_remove",
+                        SoundCategory::Blocks,
+                        &args.position.to_centered_f64(),
+                        1.0,
+                        rand::random::<f32>() * 0.5 + 0.5,
+                        None,
+                    );
+                    return BlockActionResult::SuccessServer;
+                }
+                return wrench::use_on(&args);
+            }
+            let mut root = *args.position;
+            for _ in 0..=MAX_WHISTLE_EXTENSIONS {
+                root = root.down();
+                if args.world.get_block(&root).name == STEAM_WHISTLE {
+                    cycle_whistle_size(args.world, root);
+                    return BlockActionResult::SuccessServer;
+                }
+            }
+            return BlockActionResult::Pass;
+        }
         if is_item(args.item_stack, STEAM_WHISTLE) {
             let mut root = *args.position;
             for _ in 0..=MAX_WHISTLE_EXTENSIONS {
                 root = root.down();
                 if args.world.get_block(&root).name == STEAM_WHISTLE {
                     if increment_whistle(args.world, root) {
-                        if args.player.gamemode.load() != GameMode::Creative {
-                            args.item_stack.decrement(1);
-                        }
-                        return BlockActionResult::Success;
+                        return BlockActionResult::SuccessServer;
                     }
                     break;
                 }

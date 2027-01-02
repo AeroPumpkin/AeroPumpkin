@@ -352,7 +352,12 @@ impl DispenserBlock {
         } else if item.item.id == Item::BUCKET.id {
             // Empty buckets pick up the fluid in front of the dispenser
             Self::dispense_empty_bucket(ctx, dispenser, item);
-        } else if FilledBucketItem::ids().contains(&item.item.id) {
+        } else if FilledBucketItem::ids().contains(&item.item.id)
+            || matches!(
+                item.item.registry_key,
+                "create:honey_bucket" | "create:chocolate_bucket"
+            )
+        {
             // Filled buckets place their fluid in front of the dispenser
             Self::dispense_filled_bucket(ctx, item);
         } else if item.item.id == Item::FLINT_AND_STEEL.id {

@@ -457,6 +457,48 @@ fn test_filter_stack(filter: &ItemStack, stack: &ItemStack, match_nbt: bool, dep
     test_direct(filter, stack, match_nbt)
 }
 
+/// `FilterItemStack.test(Level, FluidStack)`: tests whether `fluid` matches a
+/// filter item (plain fluid container or `create:filter` list filter).
+#[must_use]
+pub fn test_fluid(filter: &ItemStack, fluid: &crate::mods::create::fluids::FluidStack) -> bool {
+    test_fluid_depth(filter, fluid, 0)
+}
+
+fn test_fluid_depth(
+    filter: &ItemStack,
+    fluid: &crate::mods::create::fluids::FluidStack,
+    depth: usize,
+) -> bool {
+    if filter.is_empty() || fluid.is_empty() {
+        return true;
+    }
+    if depth >= MAX_FILTER_DEPTH {
+        return false;
+    }
+    let has_patch = !filter.patch.is_empty() || !filter.modded.is_empty();
+    if has_patch && is_item(filter, LIST_FILTER) {
+        let has_items = modded_component(filter, FILTER_ITEMS).is_some();
+        let is_blacklist = has_items && modded_bool(filter, FILTER_BLACKLIST);
+        if let Some(NbtTag::List(entries)) = modded_component(filter, FILTER_ITEMS) {
+            for entry in entries {
+                if let NbtTag::Compound(entry) = entry
+                    && let Some(item_nbt) = entry.get_compound("item")
+                    && let Some(listed) = ItemStack::read_item_stack(item_nbt)
+                    && !listed.is_empty()
+                    && test_fluid_depth(&listed, fluid, depth + 1)
+                {
+                    return !is_blacklist;
+                }
+            }
+        }
+        return is_blacklist;
+    }
+    if let Some((expected, _)) = crate::mods::create::fluids::fluid_from_item(filter) {
+        return expected.same_fluid(fluid);
+    }
+    false
+}
+
 /// `FilterItem.testDirect`: exact components when `match_nbt`, otherwise
 /// `ItemHelper.sameItem`.
 fn test_direct(filter: &ItemStack, stack: &ItemStack, match_nbt: bool) -> bool {

@@ -4,6 +4,7 @@
 //! `AllFluids` (Create 6.0.10, MIT licensed).
 
 use std::any::Any;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use pumpkin_data::item::Item;
@@ -17,15 +18,17 @@ use pumpkin_util::math::vector3::Vector3;
 use pumpkin_world::world::BlockFlags;
 
 use super::{
-    FluidHandler, FluidStack, FluidTank, canonical_fluid, fill_item_with_fluid, fluid_from_item,
-    read_tank_list, write_tank_list,
+    FluidHandler, FluidStack, FluidTank, can_item_be_filled, canonical_fluid, fill_item_with_fluid,
+    fluid_from_item, fluid_handler_at, read_tank_list, required_fluid_amount_for_item,
+    write_tank_list,
 };
 use crate::block::entities::BlockEntity;
 use crate::block::registry::BlockActionResult;
 use crate::block::{
     BlockBehaviour, BlockMetadata, GetComparatorOutputArgs, NormalUseArgs, OnStateReplacedArgs,
-    PlacedArgs, UseWithItemArgs,
+    PlacedArgs, UpdateEntityMovementAfterFallOnArgs, UseWithItemArgs,
 };
+use crate::entity::item::ItemEntity;
 use crate::entity::player::Player;
 use crate::item::{ItemBehaviour, ItemMetadata};
 use crate::mods::create::kinetics::belt::{self, TransportedItemStack};
@@ -162,7 +165,8 @@ impl ItemDrainBlockEntity {
     }
 
     fn tick_drain(&self, world: &Arc<World>) {
-        let (eject, changed) = {
+        let mut fluid_changed = false;
+        let (try_eject, changed) = {
             let mut d = self
                 .data
                 .lock()
@@ -173,7 +177,7 @@ impl ItemDrainBlockEntity {
             };
             let mut ticks = d.processing_ticks;
             let mut changed = false;
-            let mut eject: Option<(ItemStack, BlockDirection)> = None;
+            let mut try_eject: Option<(TransportedItemStack, BlockDirection)> = None;
             if ticks > 0 {
                 if ticks > 5 {
                     // Check tank can fit the fluid; stall at 20 if full.
@@ -193,58 +197,96 @@ impl ItemDrainBlockEntity {
                     && self.tank.fill(&fluid, true) >= fluid.amount
                 {
                     let _ = self.tank.fill(&fluid, false);
+                    fluid_changed = true;
                     if out_item.is_empty() {
                         d.processing_ticks = 0;
                         drop(d);
                         self.sync(world);
+                        world.update_neighbors(&self.position, None);
                         return;
                     }
                     held.stack = out_item;
                     changed = true;
                 }
+                d.processing_ticks = ticks;
+                d.held = Some(held);
             } else {
                 held.prev_belt_position = held.belt_position;
                 let prev = held.belt_position;
                 held.belt_position += 0.125;
-                if prev < 0.5 && held.belt_position >= 0.5 && fluid_from_item(&held.stack).is_some()
-                {
-                    held.belt_position = 0.5;
-                    ticks = FILLING_TIME;
-                    changed = true;
-                }
-                if held.belt_position >= 1.0 {
+                if held.belt_position > 1.0 {
+                    held.belt_position = 1.0;
                     let out_dir = held.inserted_from.opposite();
-                    eject = Some((
-                        std::mem::replace(&mut held.stack, ItemStack::EMPTY.clone()),
-                        out_dir,
-                    ));
-                    changed = true;
+                    try_eject = Some((held, out_dir));
+                    d.processing_ticks = 0;
+                } else {
+                    if prev < 0.5
+                        && held.belt_position >= 0.5
+                        && fluid_from_item(&held.stack).is_some()
+                    {
+                        held.belt_position = 0.5;
+                        ticks = FILLING_TIME;
+                        changed = true;
+                    }
+                    d.processing_ticks = ticks;
+                    d.held = Some(held);
                 }
             }
-            d.processing_ticks = if eject.is_some() { 0 } else { ticks };
-            if eject.is_none() {
-                d.held = Some(held);
-            }
-            (eject, changed)
+            (try_eject, changed)
         };
-        if let Some((stack, out_dir)) = eject {
-            let target = self.position.offset(out_dir.to_offset());
-            let mut rem = stack;
-            if let Some(direct) = belt::direct_input_at(world, &target) {
-                rem = belt::handle_insertion_stack(&direct, world, &rem, out_dir, false);
-            }
-            if !rem.is_empty() {
-                let vel = out_dir.to_offset().to_f64() * 0.1;
-                world.drop_stack_at(
-                    self.position.to_centered_f64() + out_dir.to_offset().to_f64() * 0.6,
-                    vel,
-                    rem,
-                );
-            }
+        let mut sync_needed = changed;
+        if let Some((held, out_dir)) = try_eject {
+            sync_needed |= self.try_eject_item(world, held, out_dir);
         }
-        if changed {
+        if sync_needed {
             self.sync(world);
         }
+        if fluid_changed {
+            world.update_neighbors(&self.position, None);
+        }
+    }
+
+    /// Exports an item that reached `belt_position == 1.0`, holding it on the
+    /// drain if the adjacent inventory is full or blocked by a solid cube.
+    fn try_eject_item(
+        &self,
+        world: &Arc<World>,
+        mut held: TransportedItemStack,
+        out_dir: BlockDirection,
+    ) -> bool {
+        let target = self.position.offset(out_dir.to_offset());
+        if let Some(direct) = belt::direct_input_at(world, &target) {
+            let prev_count = held.stack.item_count;
+            let rem = belt::handle_insertion_stack(&direct, world, &held.stack, out_dir, false);
+            if rem.is_empty() {
+                return true;
+            }
+            let partial = rem.item_count != prev_count;
+            if partial {
+                held.stack = rem;
+            }
+            self.data
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .held = Some(held);
+            return partial;
+        }
+        if !world.get_block_state(&target).is_full_cube() {
+            let vel = out_dir.to_offset().to_f64() * 0.125 + Vector3::new(0.0, 0.125, 0.0);
+            world.drop_stack_at(
+                self.position.to_centered_f64()
+                    + out_dir.to_offset().to_f64() * 0.75
+                    + Vector3::new(0.0, 0.375, 0.0),
+                vel,
+                held.stack,
+            );
+            return true;
+        }
+        self.data
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .held = Some(held);
+        false
     }
 }
 
@@ -527,6 +569,37 @@ impl BlockBehaviour for ItemDrainBlock {
     fn get_comparator_output(&self, args: GetComparatorOutputArgs<'_>) -> Option<u8> {
         Some(drain_at(args.world, args.position).map_or(0, |d| d.comparator_level()))
     }
+
+    fn update_entity_movement_after_fall_on(&self, args: UpdateEntityMovementAfterFallOnArgs<'_>) {
+        let Some(item_entity) = args.entity.cast_any().downcast_ref::<ItemEntity>() else {
+            return;
+        };
+        let world = args.entity.get_entity().world.load_full();
+        let pos = args.entity.get_entity().block_pos.load();
+        let drain = drain_at(&world, &pos).or_else(|| drain_at(&world, &pos.down()));
+        let Some(drain) = drain else {
+            return;
+        };
+        let stack = {
+            let s = item_entity
+                .get_item_stack()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if s.is_empty() {
+                return;
+            }
+            s.clone()
+        };
+        if !drain.can_accept_item() {
+            return;
+        }
+        let before = stack.item_count;
+        let rem = drain.insert_direct(&world, &stack, BlockDirection::Up, false);
+        let inserted = before.saturating_sub(rem.item_count);
+        if inserted > 0 {
+            item_entity.consume_or_remove(inserted);
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -538,6 +611,7 @@ pub struct SpoutBlockEntity {
     position: BlockPos,
     tank: FluidTank,
     processing_ticks: Mutex<i32>,
+    send_splash: AtomicBool,
 }
 
 impl SpoutBlockEntity {
@@ -547,6 +621,7 @@ impl SpoutBlockEntity {
             position,
             tank: FluidTank::new(1000),
             processing_ticks: Mutex::new(-1),
+            send_splash: AtomicBool::new(false),
         }
     }
 
@@ -584,33 +659,66 @@ impl SpoutBlockEntity {
         (1.0 + frac * 14.0).floor().clamp(0.0, 15.0) as u8
     }
 
-    /// `AllBlockSpoutingBehaviours`: fills blocks 2 below (dirt->mud, farmland, cauldron).
-    fn tick_block_spouting(&self, world: &Arc<World>) {
+    /// `AllBlockSpoutingBehaviours`: fills blocks 2 below (dirt->mud, cauldron 1-3,
+    /// and `IFluidHandler` blocks such as tanks/basins).
+    fn tick_block_spouting(&self, world: &Arc<World>, prev_ticks: i32) {
         let target = self.position.down_height(2);
         let available = self.tank.fluid();
         if available.is_empty() {
             return;
         }
-        let Some((next_state, cost)) = block_spouting_result(world, &target, &available) else {
-            return;
-        };
-        let mut ticks = self
-            .processing_ticks
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if *ticks == -1 {
-            *ticks = FILLING_TIME;
-            drop(ticks);
-            self.sync(world);
-        } else if *ticks == 5 {
-            *ticks -= 1;
-            drop(ticks);
-            let _ = self.tank.drain(cost, false);
-            world.set_block_state(&target, next_state, BlockFlags::NOTIFY_ALL);
-            self.sync(world);
-            world.update_neighbors(&self.position, None);
+        if prev_ticks == -1 {
+            if can_spout_into_block(world, &target, &available) {
+                *self
+                    .processing_ticks
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = FILLING_TIME;
+                self.sync(world);
+                crate::mods::glue::play_named_sound(
+                    world,
+                    "create:spouting",
+                    SoundCategory::Blocks,
+                    &self.position.to_centered_f64(),
+                    0.75,
+                    0.9 + 0.2 * rand::random::<f32>(),
+                    None,
+                );
+            }
+        } else if prev_ticks == 5 {
+            let cost = execute_block_spouting(world, &target, &available);
+            if cost > 0 {
+                let _ = self.tank.drain(cost, false);
+                self.send_splash.store(true, Ordering::Relaxed);
+                self.sync(world);
+                world.update_neighbors(&self.position, None);
+            }
         }
     }
+}
+
+fn can_spout_into_block(world: &Arc<World>, pos: &BlockPos, available: &FluidStack) -> bool {
+    if block_spouting_result(world, pos, available).is_some() {
+        return true;
+    }
+    if world.get_block(pos).name != SPOUT
+        && let Some(handler) = fluid_handler_at(world, pos, Some(BlockDirection::Up))
+    {
+        return handler.fill(available, true) > 0;
+    }
+    false
+}
+
+fn execute_block_spouting(world: &Arc<World>, pos: &BlockPos, available: &FluidStack) -> i32 {
+    if let Some((next_state, cost)) = block_spouting_result(world, pos, available) {
+        world.set_block_state(pos, next_state, BlockFlags::NOTIFY_ALL);
+        return cost;
+    }
+    if world.get_block(pos).name != SPOUT
+        && let Some(handler) = fluid_handler_at(world, pos, Some(BlockDirection::Up))
+    {
+        return handler.fill(available, false);
+    }
+    0
 }
 
 fn block_spouting_result(
@@ -629,11 +737,29 @@ fn block_spouting_result(
         if block.id == Block::CAULDRON.id && available.amount >= 250 {
             return Some((Block::WATER_CAULDRON.default_state.id, 250));
         }
+        if block.id == Block::WATER_CAULDRON.id && available.amount >= 250 {
+            let cur_level = block.properties(state.id).and_then(|p| {
+                p.to_props().into_iter().find_map(|prop| match prop {
+                    pumpkin_data::Property::Level(l) => Some(l),
+                    _ => None,
+                })
+            });
+            if let Some(level) = cur_level
+                && level < 3
+            {
+                let next_str = (level + 1).to_string();
+                let next = crate::mods::create::decoration::set_props(
+                    block,
+                    state.id,
+                    &[("level", next_str.as_str())],
+                );
+                return Some((next, 250));
+            }
+        }
     }
     if fluid == "minecraft:lava" && block.id == Block::CAULDRON.id && available.amount >= 1000 {
         return Some((Block::LAVA_CAULDRON.default_state.id, 1000));
     }
-    let _ = state;
     None
 }
 
@@ -644,11 +770,14 @@ impl BeltProcessor for SpoutBlockEntity {
         item: &mut TransportedItemStack,
         _space: &BlockPos,
     ) -> (Processing, TransportedResult) {
-        let fluid = self.tank.fluid();
-        if fluid.is_empty() {
+        if !can_item_be_filled(&item.stack) {
             return (Processing::Pass, TransportedResult::DoNothing);
         }
-        if fill_item_with_fluid(&item.stack, &fluid).is_some() {
+        let fluid = self.tank.fluid();
+        if fluid.is_empty() {
+            return (Processing::Hold, TransportedResult::DoNothing);
+        }
+        if required_fluid_amount_for_item(&item.stack, &fluid).is_some() {
             (Processing::Hold, TransportedResult::DoNothing)
         } else {
             (Processing::Pass, TransportedResult::DoNothing)
@@ -661,10 +790,28 @@ impl BeltProcessor for SpoutBlockEntity {
         item: &mut TransportedItemStack,
         _space: &BlockPos,
     ) -> (Processing, TransportedResult) {
+        {
+            let ticks = *self
+                .processing_ticks
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if ticks != -1 && ticks != 5 {
+                return (Processing::Hold, TransportedResult::DoNothing);
+            }
+        }
+        if !can_item_be_filled(&item.stack) {
+            return (Processing::Pass, TransportedResult::DoNothing);
+        }
         let fluid = self.tank.fluid();
-        let Some((filled_stack, cost)) = fill_item_with_fluid(&item.stack, &fluid) else {
+        if fluid.is_empty() {
+            return (Processing::Hold, TransportedResult::DoNothing);
+        }
+        let Some(required) = required_fluid_amount_for_item(&item.stack, &fluid) else {
             return (Processing::Pass, TransportedResult::DoNothing);
         };
+        if required > fluid.amount {
+            return (Processing::Hold, TransportedResult::DoNothing);
+        }
         let mut ticks = self
             .processing_ticks
             .lock()
@@ -673,14 +820,28 @@ impl BeltProcessor for SpoutBlockEntity {
             *ticks = FILLING_TIME;
             drop(ticks);
             self.sync(world);
+            crate::mods::glue::play_named_sound(
+                world,
+                "create:spouting",
+                SoundCategory::Blocks,
+                &self.position.to_centered_f64(),
+                0.75,
+                0.9 + 0.2 * rand::random::<f32>(),
+                None,
+            );
             return (Processing::Hold, TransportedResult::DoNothing);
         }
         if *ticks != 5 {
             return (Processing::Hold, TransportedResult::DoNothing);
         }
-        *ticks -= 1;
+        // Step past 5 so `held` cannot trigger twice in the same cycle.
+        *ticks = 4;
         drop(ticks);
+        let Some((filled_stack, cost)) = fill_item_with_fluid(&item.stack, &fluid) else {
+            return (Processing::Hold, TransportedResult::DoNothing);
+        };
         let _ = self.tank.drain(cost, false);
+        self.send_splash.store(true, Ordering::Relaxed);
         self.sync(world);
         world.update_neighbors(&self.position, None);
 
@@ -763,25 +924,28 @@ impl BlockEntity for SpoutBlockEntity {
     }
 
     fn tick(&self, world: &Arc<World>) {
-        // Count down processing ticks when active.
-        let mut ticks = self
-            .processing_ticks
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if *ticks >= 0 {
-            *ticks -= 1;
-            if *ticks < 0 {
-                *ticks = -1;
+        // Count down processing ticks once per tick, matching Java `SpoutBlockEntity.tick`.
+        let prev_ticks = {
+            let mut ticks = self
+                .processing_ticks
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let cur = *ticks;
+            if *ticks >= 0 {
+                *ticks -= 1;
+                if *ticks < 0 {
+                    *ticks = -1;
+                }
             }
-        }
-        drop(ticks);
+            cur
+        };
         // Only run direct block spouting if no belt/depot sits 2 blocks below.
         let below2 = self.position.down_height(2);
         if !matches!(
             world.get_block(&below2).name,
             "create:belt" | "dndecor:belt" | "create:depot"
         ) {
-            self.tick_block_spouting(world);
+            self.tick_block_spouting(world, prev_ticks);
         }
     }
 
@@ -806,6 +970,9 @@ impl BlockEntity for SpoutBlockEntity {
     fn chunk_data_nbt(&self) -> Option<NbtCompound> {
         let mut nbt = NbtCompound::new();
         self.write_nbt(&mut nbt);
+        if self.send_splash.swap(false, Ordering::Relaxed) {
+            nbt.put_bool("Splash", true);
+        }
         Some(nbt)
     }
 

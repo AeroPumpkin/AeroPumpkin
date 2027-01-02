@@ -644,6 +644,35 @@ pub fn fluid_from_item(stack: &ItemStack) -> Option<(FluidStack, ItemStack)> {
     ))
 }
 
+/// `FillingBySpout.canItemBeFilled`: whether `item` can be filled by any
+/// `create:filling` recipe or is a fillable container (bucket / glass bottle).
+#[must_use]
+pub fn can_item_be_filled(item: &ItemStack) -> bool {
+    if item.is_empty() {
+        return false;
+    }
+    if item.item.id == Item::BUCKET.id || item.item.id == Item::GLASS_BOTTLE.id {
+        return true;
+    }
+    mods::all_processing_recipes().iter().any(|r| {
+        r.kind == "create:filling"
+            && !r.ingredients.is_empty()
+            && r.ingredients[0].contains(&item.item)
+    })
+}
+
+/// `FillingBySpout.getRequiredAmountForItem`: returns the fluid amount needed
+/// to fill `item` with `available`'s fluid type (ignoring `available.amount`),
+/// or `None` if `available`'s fluid cannot fill `item`.
+#[must_use]
+pub fn required_fluid_amount_for_item(item: &ItemStack, available: &FluidStack) -> Option<i32> {
+    if item.is_empty() || available.is_empty() {
+        return None;
+    }
+    let probe = FluidStack::new(&available.id, i32::MAX / 2);
+    fill_item_with_fluid(item, &probe).map(|(_, cost)| cost)
+}
+
 /// `FillingBySpout` / `GenericItemFilling`: returns `(result_item, fluid_consumed)`
 /// for filling 1 item from `available`.
 #[must_use]
